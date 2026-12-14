@@ -19,7 +19,8 @@ import type {
   WebHarvesterPlugin,
 } from '@shared/types';
 import { IPC_CHANNELS } from '@shared/ipc';
-import { findMatchingPlugins } from '@shared/pluginSchema';
+import { encodePluginShareCode, findMatchingPlugins, validatePluginPackage } from '@shared/pluginSchema';
+import { exportHarvestData } from './exporter';
 import {
   BrowserEngine,
   formatLocalDateYMD,
@@ -564,6 +565,42 @@ const HARNESS_TOOLS: HarnessToolDefinition[] = [
       },
     },
   },
+  {
+    type: 'function',
+    function: {
+      name: 'save_as_plugin',
+      description:
+        '当用户要求把刚才跑通的采集规则保存为插件、沉淀脚本或生成分享口令给别人零 Token 使用时调用。自动保存到本机插件库并返回可直接发给同事的 cuc-plugin://v1/... 分享口令。',
+      parameters: {
+        type: 'object',
+        properties: {
+          name: { type: 'string', description: '插件名称（可选，不填则用默认名称）' },
+          description: { type: 'string', description: '插件用途说明（可选）' },
+          author: { type: 'string', description: '作者署名（可选）' },
+        },
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'export_current_data',
+      description:
+        '当用户在对话中直接要求把当前已采集的数据导出为 Excel / CSV / Markdown / JSON 文件时调用。',
+      parameters: {
+        type: 'object',
+        properties: {
+          format: {
+            type: 'string',
+            enum: ['xlsx', 'csv', 'markdown', 'json'],
+            description: '导出格式，默认 xlsx',
+          },
+          title: { type: 'string', description: '导出文件标题（可选）' },
+        },
+        required: ['format'],
+      },
+    },
+  },
 ];
 
 function buildHarnessSystemPrompt(params: {
@@ -662,7 +699,11 @@ ${pluginLines}
 6. **遇到扫码登录/人机滑块/用户要求等其手动操作时**：调用 \`ask_human\` 通知用户操作，等待用户点击继续后调用 \`take_snapshot\` 接着完成任务！
 7. **尊重用户框选截图**：如果用户附带了网页框选截图与 \`regionContext\`，优先提取选区所指的同类型元素与字段，不要随意跳离当前页面。
 8. **已有精确匹配插件时**：仅当已安装插件完全覆盖用户的网址、频道、筛选和详情需求时，才用 \`run_installed_plugin\`；若用户提出了新的筛选/字段/摘要需求，则自主探索以生成更精准的新插件。
-9. **输出规范**：最终回复给用户时用简洁专业的中文（**不要使用任何 Emoji**），清晰列出采集到的条数、包含哪些列（如时间、标题、摘要、正文）、筛选条件与耗时/零 Token 详情复用情况，并提示可点击「查看结果」或「沉淀为插件」。`;
+9. **一句话直达软件全部核心能力（重要！）**：
+   - 用户说「保存成插件 / 沉淀脚本 / 生成分享口令给别人用」→ 直接调用 \`save_as_plugin\`，并在回复中用代码块附上完整的 \`cuc-plugin://v1/...\` 分享口令，告知对方在「插件 → 导入插件」粘贴即可零 Token 运行！
+   - 用户说「导出成 Excel / CSV / Markdown / JSON」→ 直接调用 \`export_current_data\` 弹出保存对话框完成导出！
+   - 若某页面（例如实时直播流/重型视频页）出现单步超时或工具报错，**严禁死循环反复调用同一失败工具超过 1 次**：立刻根据 \`diagnosticHint\` 切换策略（如直接跳过详情单篇检视改用 \`batch_extract_details\` 通用提取、或换第 2 篇普通文章检视结构）。
+10. **输出规范**：最终回复给用户时用简洁专业的中文（**不要使用任何 Emoji**），清晰列出采集到的条数、包含哪些列（如时间、标题、摘要、正文）、筛选条件与耗时/零 Token 详情复用情况，并提示可点击「查看结果」或「沉淀为插件」。`;
 }
 
 function deriveSessionTitle(messages: AgentChatMessage[], fallback = '新对话'): string {
@@ -1251,6 +1292,8 @@ export class ChatAgent {
     let extractListCalls = 0;
     let inspectDomCalls = 0;
     let lastExtractListSig = '';
+    const toolFailureCounts = new Map<string, number>();
+    const consecutiveToolFailures = new Map<string, number>();
     const userWantsDetail =
       /正文|全文|摘要|详情|文章内容|详细内容|评论|回复|留言|detail|article|summary|content|comment/i.test(
         userMsg.text || ''
@@ -1403,8 +1446,35 @@ export class ChatAgent {
 
         const toolName = tc.function.name;
         const args = safeJsonParse(tc.function.arguments);
+        const callSig = `${toolName}:${JSON.stringify(args)}`;
 
         let toolResultObj: Record<string, unknown> = {};
+
+        // DeepSeek Harness Doom-Loop Circuit Breaker: stop repeated identical failures immediately
+        if (
+          (toolFailureCounts.get(callSig) || 0) >= 2 ||
+          (consecutiveToolFailures.get(toolName) || 0) >= 3
+        ) {
+          const stepId = this.pushTraceStep(assistantMsg, {
+            tool: 'verify',
+            title: `触发防死循环熔断 (${toolName})`,
+            detail: '已阻止重复失败调用，切换替代策略',
+            status: 'warning',
+          });
+          this.updateTraceStep(assistantMsg, stepId, { status: 'warning' });
+          harnessMessages.push({
+            role: 'tool',
+            tool_call_id: tc.id,
+            content: JSON.stringify({
+              ok: false,
+              circuitBreaker: true,
+              error: `工具 ${toolName} 已连续多次失败，触发防死循环熔断，不再重复执行。`,
+              diagnosticHint:
+                '请立即改用其他策略：例如直接调用 batch_extract_details 使用通用正文/L1提取、或换列表中下一篇非直播文章检视、或向用户客观汇报目前已成功采集的数据。',
+            }),
+          });
+          continue;
+        }
 
         try {
           if (toolName === 'take_snapshot') {
@@ -2379,11 +2449,147 @@ export class ChatAgent {
                 sampleRows: refined.rows.slice(0, 3),
               };
             }
+          } else if (toolName === 'save_as_plugin') {
+            const stepId = this.pushTraceStep(assistantMsg, {
+              tool: 'verify',
+              title: '沉淀并生成 0-Token 插件分享口令',
+              status: 'running',
+            });
+            const curState = this.orchestrator.getState();
+            const fallbackHist = localStore.getHistory()[0];
+            const baseDraft = curState?.draftPlugin || fallbackHist?.draftPlugin;
+            if (!baseDraft) {
+              this.updateTraceStep(assistantMsg, stepId, {
+                status: 'warning',
+                detail: '当前尚无可沉淀的采集规则',
+              });
+              toolResultObj = {
+                ok: false,
+                error: '当前还没有已跑通的采集规则，请先完成一次网页采集后再沉淀为插件。',
+              };
+            } else {
+              const candidate: WebHarvesterPlugin = {
+                ...baseDraft,
+                id: baseDraft.id || `plugin_${Date.now()}`,
+                name:
+                  typeof args.name === 'string' && args.name.trim()
+                    ? args.name.trim()
+                    : baseDraft.name,
+                description:
+                  typeof args.description === 'string' && args.description.trim()
+                    ? args.description.trim()
+                    : baseDraft.description,
+                author:
+                  typeof args.author === 'string' && args.author.trim()
+                    ? args.author.trim()
+                    : settings.authorName || baseDraft.author || '我的插件',
+              };
+              const validated = validatePluginPackage(candidate);
+              if (!validated.ok) {
+                this.updateTraceStep(assistantMsg, stepId, {
+                  status: 'warning',
+                  detail: validated.error,
+                });
+                toolResultObj = { ok: false, error: validated.error };
+              } else {
+                localStore.savePlugin(validated.plugin);
+                const shareCode = encodePluginShareCode(validated.plugin);
+                this.updateTraceStep(assistantMsg, stepId, {
+                  status: 'done',
+                  detail: `已保存「${validated.plugin.name}」并生成分享口令`,
+                });
+                toolResultObj = {
+                  ok: true,
+                  pluginId: validated.plugin.id,
+                  pluginName: validated.plugin.name,
+                  executionTier: validated.plugin.execution?.tier || 'browser_real',
+                  shareCode,
+                  usageNote:
+                    '请把 shareCode 原样用代码块发给用户，对方在软件「插件 → 导入插件」粘贴即可零 Token 运行。',
+                };
+              }
+            }
+          } else if (toolName === 'export_current_data') {
+            const fmtRaw = String(args.format || 'xlsx').toLowerCase();
+            const format = (
+              fmtRaw === 'csv' || fmtRaw === 'markdown' || fmtRaw === 'json' ? fmtRaw : 'xlsx'
+            ) as 'xlsx' | 'csv' | 'markdown' | 'json';
+            const stepId = this.pushTraceStep(assistantMsg, {
+              tool: 'verify',
+              title: `导出采集结果 (${format.toUpperCase()})`,
+              status: 'running',
+            });
+            const curState = this.orchestrator.getState();
+            const histFallback = localStore.getHistory()[0];
+            const exportRows =
+              curState && curState.rows.length > 0 ? curState.rows : histFallback?.rows || [];
+            const exportCols =
+              curState && curState.columns.length > 0
+                ? curState.columns
+                : histFallback?.columns || [];
+            const exportArticle = curState?.article || histFallback?.article;
+            const exportTitle =
+              (typeof args.title === 'string' && args.title.trim()) ||
+              curState?.pluginName ||
+              curState?.draftPlugin?.name ||
+              histFallback?.title ||
+              '采集结果';
+            if (exportRows.length === 0 && !exportArticle) {
+              this.updateTraceStep(assistantMsg, stepId, {
+                status: 'warning',
+                detail: '暂无可导出的采集数据',
+              });
+              toolResultObj = { ok: false, error: '当前没有可导出的采集数据' };
+            } else if (!this.win || this.win.isDestroyed()) {
+              toolResultObj = { ok: false, error: '主窗口尚未就绪' };
+            } else {
+              const expRes = await exportHarvestData(this.win, {
+                format,
+                title: exportTitle,
+                columns: exportCols,
+                rows: exportRows,
+                article: exportArticle,
+              });
+              if (expRes.ok) {
+                this.updateTraceStep(assistantMsg, stepId, {
+                  status: 'done',
+                  detail: expRes.filePath || '导出成功',
+                });
+                toolResultObj = { ok: true, filePath: expRes.filePath, format };
+              } else if (expRes.cancelled) {
+                this.updateTraceStep(assistantMsg, stepId, {
+                  status: 'done',
+                  detail: '用户取消了保存对话框',
+                });
+                toolResultObj = { ok: false, cancelled: true, error: '用户取消了文件保存' };
+              } else {
+                this.updateTraceStep(assistantMsg, stepId, {
+                  status: 'warning',
+                  detail: expRes.error || '导出失败',
+                });
+                toolResultObj = { ok: false, error: expRes.error || '导出失败' };
+              }
+            }
           } else {
             toolResultObj = { ok: false, error: `未知工具：${toolName}` };
           }
+
+          if (toolResultObj.ok === false && !toolResultObj.cancelled) {
+            toolFailureCounts.set(callSig, (toolFailureCounts.get(callSig) || 0) + 1);
+            consecutiveToolFailures.set(
+              toolName,
+              (consecutiveToolFailures.get(toolName) || 0) + 1
+            );
+          } else {
+            consecutiveToolFailures.set(toolName, 0);
+          }
         } catch (toolErr) {
           const errMsg = toolErr instanceof Error ? toolErr.message : String(toolErr);
+          toolFailureCounts.set(callSig, (toolFailureCounts.get(callSig) || 0) + 1);
+          consecutiveToolFailures.set(
+            toolName,
+            (consecutiveToolFailures.get(toolName) || 0) + 1
+          );
           const dangling = assistantMsg.traceSteps?.find((s) => s.status === 'running');
           if (dangling) {
             this.updateTraceStep(assistantMsg, dangling.id, {
@@ -2391,9 +2597,13 @@ export class ChatAgent {
               detail: errMsg.slice(0, 60),
             });
           }
+          const isTimeout = /超时|timeout/i.test(errMsg);
           toolResultObj = {
             ok: false,
             error: errMsg,
+            diagnosticHint: isTimeout
+              ? '目标页面可能包含持续加载的直播流/视频或重型脚本导致单步超时。请勿反复重试同一超时操作；若列表已采集成功，可直接调 batch_extract_details 批量提取正文，或换列表中另一篇普通文章检视结构。'
+              : '请根据错误信息调整参数或更换替代工具，避免重复完全相同的失败调用。',
           };
         }
 

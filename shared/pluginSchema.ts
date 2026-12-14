@@ -50,6 +50,80 @@ export function deriveUrlPattern(rawUrl: string): string {
   }
 }
 
+export const PLUGIN_SHARE_PREFIX = 'cuc-plugin://v1/';
+
+function utf8ToBase64Url(str: string): string {
+  const bytes = new TextEncoder().encode(str);
+  let binary = '';
+  for (let i = 0; i < bytes.length; i += 1) {
+    binary += String.fromCharCode(bytes[i]);
+  }
+  const b64 =
+    typeof btoa === 'function'
+      ? btoa(binary)
+      : Buffer.from(bytes).toString('base64');
+  return b64.replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+function base64UrlToUtf8(b64url: string): string {
+  const padded =
+    b64url.replace(/-/g, '+').replace(/_/g, '/') +
+    '='.repeat((4 - (b64url.length % 4)) % 4);
+  if (typeof atob === 'function') {
+    const binary = atob(padded);
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i += 1) {
+      bytes[i] = binary.charCodeAt(i);
+    }
+    return new TextDecoder().decode(bytes);
+  }
+  return Buffer.from(padded, 'base64').toString('utf-8');
+}
+
+/**
+ * Encodes a validated declarative plugin into a compact, zero-secret share code
+ * (`cuc-plugin://v1/...`) that can be pasted directly into WeChat / Feishu / Slack.
+ */
+export function encodePluginShareCode(plugin: WebHarvesterPlugin): string {
+  const validated = validatePluginPackage(plugin);
+  const clean = validated.ok ? validated.plugin : plugin;
+  const json = JSON.stringify(clean);
+  return `${PLUGIN_SHARE_PREFIX}${utf8ToBase64Url(json)}`;
+}
+
+/**
+ * Decodes either a `cuc-plugin://v1/...` share code (even embedded inside chat text)
+ * or raw `.whplugin.json` JSON text.
+ */
+export function decodePluginShareInput(
+  rawText: string
+): { ok: true; parsed: unknown; format: 'share_code' | 'json' } | { ok: false; error: string } {
+  const trimmed = (rawText || '').trim();
+  if (!trimmed) {
+    return { ok: false, error: '请输入插件分享口令或 JSON 代码' };
+  }
+
+  const shareMatch = trimmed.match(/cuc-plugin:\/\/v1\/([A-Za-z0-9_-]+)/);
+  if (shareMatch?.[1]) {
+    try {
+      const jsonStr = base64UrlToUtf8(shareMatch[1]);
+      const parsed = JSON.parse(jsonStr);
+      return { ok: true, parsed, format: 'share_code' };
+    } catch {
+      return { ok: false, error: '分享口令已损坏或不完整，请重新复制完整口令' };
+    }
+  }
+
+  try {
+    return { ok: true, parsed: JSON.parse(trimmed), format: 'json' };
+  } catch {
+    return {
+      ok: false,
+      error: '无法识别的格式：请粘贴以 cuc-plugin://v1/ 开头的分享口令或完整 JSON 插件代码',
+    };
+  }
+}
+
 /**
  * Strictly validates an imported `.whplugin.json` object (declarative-only, no executable JS).
  */

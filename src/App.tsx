@@ -18,7 +18,7 @@ import type {
   StartHarvestRequest,
   WebHarvesterPlugin,
 } from '@shared/types';
-import { BUILTIN_STARTER_PLUGINS } from '@shared/pluginSchema';
+import { BUILTIN_STARTER_PLUGINS, encodePluginShareCode } from '@shared/pluginSchema';
 import { TopBar } from './components/TopBar';
 import { BrowserStagePane } from './components/BrowserStagePane';
 import { ResultStagePane } from './components/ResultStagePane';
@@ -899,10 +899,16 @@ export const App: React.FC = () => {
   const handleCopyPluginJson = useCallback(
     async (plugin: WebHarvesterPlugin) => {
       try {
-        await navigator.clipboard.writeText(JSON.stringify(plugin, null, 2));
-        pushToast('success', '已复制插件分享码', '对方在插件页点击「粘贴代码导入」即可使用');
+        const shareCode = encodePluginShareCode(plugin);
+        const shareText = `【cuc robot AI 零 Token 采集插件】${plugin.name}\n复制本条消息到软件「插件 → 导入插件」即可免 Token 一键运行：\n${shareCode}`;
+        await navigator.clipboard.writeText(shareText);
+        pushToast(
+          'success',
+          '已复制插件分享口令',
+          '直接发给微信/飞书好友，对方粘贴即可 0 Token 运行'
+        );
       } catch {
-        pushToast('error', '复制分享码失败');
+        pushToast('error', '复制分享口令失败');
       }
     },
     [pushToast]
@@ -1311,6 +1317,7 @@ export const App: React.FC = () => {
         <ImportPluginJsonModal
           onClose={() => setShowImportJsonModal(false)}
           onImportJson={handleImportPluginJson}
+          onImportFile={handleImportPluginFile}
         />
       )}
 

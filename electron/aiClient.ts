@@ -152,50 +152,80 @@ async function callChatCompletion(
     temperature: options?.temperature ?? 0.1,
   };
 
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 90_000);
+  const invokeOnce = async (): Promise<ChatCompletionResult> => {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 90_000);
 
-  try {
-    const resp = await fetch(endpoint, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${settings.apiKey}`,
-      },
-      body: JSON.stringify(body),
-      signal: controller.signal,
-    });
+    try {
+      const resp = await fetch(endpoint, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${settings.apiKey}`,
+        },
+        body: JSON.stringify(body),
+        signal: controller.signal,
+      });
 
-    const text = await resp.text();
-    if (!resp.ok) {
-      throw new Error(`模型 API 返回错误 (${resp.status}): ${text.slice(0, 300)}`);
-    }
+      const text = await resp.text();
+      if (!resp.ok) {
+        const err = new Error(`模型 API 返回错误 (${resp.status}): ${text.slice(0, 300)}`) as Error & {
+          status?: number;
+        };
+        err.status = resp.status;
+        throw err;
+      }
 
-    const parsed = JSON.parse(text) as {
-      choices?: Array<{ message?: { content?: string; reasoning_content?: string } }>;
-      usage?: {
-        prompt_tokens?: number;
-        completion_tokens?: number;
-        total_tokens?: number;
+      const parsed = JSON.parse(text) as {
+        choices?: Array<{ message?: { content?: string; reasoning_content?: string } }>;
+        usage?: {
+          prompt_tokens?: number;
+          completion_tokens?: number;
+          total_tokens?: number;
+        };
       };
-    };
 
-    const content = parsed.choices?.[0]?.message?.content || '';
-    const usage: TokenUsage = {
-      promptTokens: parsed.usage?.prompt_tokens ?? 0,
-      completionTokens: parsed.usage?.completion_tokens ?? 0,
-      totalTokens: parsed.usage?.total_tokens ?? 0,
-      aiCalls: 1,
-    };
+      const content = parsed.choices?.[0]?.message?.content || '';
+      const usage: TokenUsage = {
+        promptTokens: parsed.usage?.prompt_tokens ?? 0,
+        completionTokens: parsed.usage?.completion_tokens ?? 0,
+        totalTokens: parsed.usage?.total_tokens ?? 0,
+        aiCalls: 1,
+      };
 
-    if (!content.trim()) {
-      throw new Error('模型返回内容为空，请重试或增大 max_tokens。');
+      if (!content.trim()) {
+        throw new Error('模型返回内容为空，请重试或增大 max_tokens。');
+      }
+
+      return { content, usage };
+    } finally {
+      clearTimeout(timer);
     }
+  };
 
-    return { content, usage };
-  } finally {
-    clearTimeout(timer);
+  const retryDelays = [1200, 2600];
+  let lastErr: unknown;
+  for (let attempt = 0; attempt <= retryDelays.length; attempt++) {
+    try {
+      return await invokeOnce();
+    } catch (err) {
+      lastErr = err;
+      const status = (err as { status?: number })?.status;
+      const msg = err instanceof Error ? err.message : String(err);
+      const transient =
+        status === 429 ||
+        status === 502 ||
+        status === 503 ||
+        status === 504 ||
+        /fetch failed|ECONNRESET|ETIMEDOUT|socket hang up|502|503|504/i.test(msg);
+      if (attempt < retryDelays.length && transient) {
+        await new Promise((r) => setTimeout(r, retryDelays[attempt]));
+        continue;
+      }
+      throw err;
+    }
   }
+  throw lastErr;
 }
 
 export async function testAiConnection(
@@ -1186,7 +1216,7 @@ export async function callHarnessStep(params: {
   };
 
   const invokeWithRetry = async (payloadMsgs: HarnessMessage[]): Promise<HarnessStepResult> => {
-    const retryDelays = [1500, 3000];
+    const retryDelays = [1200, 2600, 4500];
     let lastErr: unknown;
     for (let attempt = 0; attempt <= retryDelays.length; attempt++) {
       try {

@@ -2,7 +2,7 @@ import { app, BrowserWindow, ipcMain, Menu, nativeImage, shell } from 'electron'
 import fs from 'node:fs';
 import path from 'node:path';
 import { IPC_CHANNELS } from '@shared/ipc';
-import { validatePluginPackage } from '@shared/pluginSchema';
+import { decodePluginShareInput, validatePluginPackage } from '@shared/pluginSchema';
 import type {
   AppSettings,
   BrowserBounds,
@@ -288,8 +288,11 @@ function registerIpcHandlers(): void {
   });
   ipcMain.handle(IPC_CHANNELS.PLUGINS_IMPORT_JSON, (_event, jsonText: string) => {
     try {
-      const parsed = JSON.parse(jsonText);
-      const validated = validatePluginPackage(parsed);
+      const decoded = decodePluginShareInput(jsonText);
+      if (!decoded.ok) {
+        return { ok: false, error: decoded.error };
+      }
+      const validated = validatePluginPackage(decoded.parsed);
       if (!validated.ok) {
         return { ok: false, error: validated.error };
       }
@@ -298,7 +301,7 @@ function registerIpcHandlers(): void {
     } catch (err) {
       return {
         ok: false,
-        error: `JSON 格式无效：${err instanceof Error ? err.message : String(err)}`,
+        error: `插件格式无效：${err instanceof Error ? err.message : String(err)}`,
       };
     }
   });

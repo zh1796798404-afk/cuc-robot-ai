@@ -1,15 +1,18 @@
 import React, { useMemo, useState } from 'react';
 import { Banner, Button, Modal, TextArea } from '@douyinfe/semi-ui-19';
-import { validatePluginPackage } from '@shared/pluginSchema';
+import { IconUpload } from '@douyinfe/semi-icons';
+import { decodePluginShareInput, validatePluginPackage } from '@shared/pluginSchema';
 
 interface ImportPluginJsonModalProps {
   onClose: () => void;
   onImportJson: (jsonText: string) => Promise<boolean>;
+  onImportFile?: () => Promise<void> | void;
 }
 
 export const ImportPluginJsonModal: React.FC<ImportPluginJsonModalProps> = ({
   onClose,
   onImportJson,
+  onImportFile,
 }) => {
   const [jsonText, setJsonText] = useState('');
   const [isImporting, setIsImporting] = useState(false);
@@ -17,15 +20,11 @@ export const ImportPluginJsonModal: React.FC<ImportPluginJsonModalProps> = ({
   const preview = useMemo(() => {
     const trimmed = jsonText.trim();
     if (!trimmed) return null;
-    try {
-      const parsed = JSON.parse(trimmed);
-      return validatePluginPackage(parsed);
-    } catch {
-      return {
-        ok: false as const,
-        error: 'JSON 格式不完整或存在语法错误，请确认已完整复制插件代码',
-      };
+    const decoded = decodePluginShareInput(trimmed);
+    if (!decoded.ok) {
+      return { ok: false as const, error: decoded.error };
     }
+    return validatePluginPackage(decoded.parsed);
   }, [jsonText]);
 
   const handlePasteFromClipboard = async () => {
@@ -48,23 +47,41 @@ export const ImportPluginJsonModal: React.FC<ImportPluginJsonModalProps> = ({
     }
   };
 
+  const handleChooseFile = async () => {
+    if (!onImportFile) return;
+    onClose();
+    await onImportFile();
+  };
+
   return (
     <Modal
       visible
-      title="粘贴插件代码导入"
+      title="导入零 Token 插件"
       width={560}
       centered
       maskClosable
       onCancel={onClose}
       footer={
         <div className="flex items-center justify-between gap-2">
-          <Button
-            theme="borderless"
-            type="tertiary"
-            onClick={handlePasteFromClipboard}
-          >
-            从剪贴板读取
-          </Button>
+          <div className="flex items-center gap-1.5">
+            <Button
+              theme="borderless"
+              type="tertiary"
+              onClick={handlePasteFromClipboard}
+            >
+              粘贴剪贴板
+            </Button>
+            {onImportFile && (
+              <Button
+                theme="light"
+                type="tertiary"
+                icon={<IconUpload size="small" />}
+                onClick={() => void handleChooseFile()}
+              >
+                选择 .whplugin.json 文件
+              </Button>
+            )}
+          </div>
           <div className="flex items-center gap-2">
             <Button theme="light" type="tertiary" onClick={onClose}>
               取消
@@ -83,11 +100,19 @@ export const ImportPluginJsonModal: React.FC<ImportPluginJsonModalProps> = ({
       }
     >
       <div className="space-y-3">
+        <div className="text-[12.5px] text-[rgba(28,31,35,0.62)] leading-[1.55]">
+          直接粘贴别人发来的{' '}
+          <code className="font-mono-code rounded bg-[#f4f5f5] px-1.5 py-0.5 text-[11.5px] text-[#0064fa]">
+            cuc-plugin://v1/...
+          </code>{' '}
+          分享口令或 JSON 代码（支持整段聊天记录自动识别），也可左下角选择本地文件导入。导入后无需消耗大模型 Token 即可运行。
+        </div>
+
         <TextArea
-          rows={9}
+          rows={7}
           value={jsonText}
           onChange={(val) => setJsonText(val)}
-          placeholder={'粘贴 .whplugin.json 插件代码...'}
+          placeholder={'粘贴分享口令（cuc-plugin://v1/...）或 .whplugin.json 插件代码...'}
           autoFocus
         />
 
@@ -108,7 +133,7 @@ export const ImportPluginJsonModal: React.FC<ImportPluginJsonModalProps> = ({
                     preview.plugin.extract.pageType === 'list'
                       ? `列表采集（${preview.plugin.extract.fields?.length ?? 0} 个字段）`
                       : '正文提取'
-                  } · 纯声明式规则`
+                  } · 已安全脱敏，纯声明式零 Token 规则`
                 : preview.error
             }
           />

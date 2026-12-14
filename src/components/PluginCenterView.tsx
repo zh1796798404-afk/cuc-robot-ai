@@ -112,20 +112,12 @@ export const PluginCenterView: React.FC<PluginCenterViewProps> = ({
           />
           <Button
             size="small"
-            theme="light"
-            type="tertiary"
-            onClick={onOpenImportPluginJson}
-          >
-            粘贴代码导入
-          </Button>
-          <Button
-            size="small"
             theme="solid"
             type="primary"
             icon={<IconUpload size="small" />}
-            onClick={onImportPluginFile}
+            onClick={onOpenImportPluginJson}
           >
-            导入 .whplugin.json
+            导入插件
           </Button>
         </div>
       </div>
@@ -192,10 +184,10 @@ export const PluginCenterView: React.FC<PluginCenterViewProps> = ({
                             size="small"
                             theme="borderless"
                             type="tertiary"
-                            icon={<IconExport size="small" />}
-                            onClick={() => onExportPluginFile(plugin)}
+                            icon={<IconCopy size="small" />}
+                            onClick={() => onCopyPluginJson(plugin)}
                           >
-                            导出分享
+                            复制分享口令
                           </Button>
                         </div>
 
@@ -214,10 +206,10 @@ export const PluginCenterView: React.FC<PluginCenterViewProps> = ({
                                 指定网址运行
                               </Dropdown.Item>
                               <Dropdown.Item
-                                icon={<IconCopy />}
-                                onClick={() => onCopyPluginJson(plugin)}
+                                icon={<IconExport />}
+                                onClick={() => onExportPluginFile(plugin)}
                               >
-                                复制分享码 (JSON)
+                                导出 .whplugin.json 文件
                               </Dropdown.Item>
                               <Dropdown.Item
                                 icon={<IconCode />}

@@ -188,7 +188,7 @@ export const PackagePluginModal: React.FC<PackagePluginModalProps> = ({
             icon={<IconCopy />}
             onClick={() => onCopyPluginJson(buildPluginPayload())}
           >
-            复制分享码
+            复制分享口令
           </Button>
           <div className="flex items-center gap-2">
             <Button
