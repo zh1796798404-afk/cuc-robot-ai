@@ -1873,8 +1873,9 @@ export class ChatAgent {
               enteredDetailInspection = true;
               inspectDomCalls = 0;
               const detailUrl = normalizeTargetUrl(rows[rowIndex][linkKey]);
-              await this.browserEngine.navigate(detailUrl, 20_000);
-              await this.browserEngine.smoothScroll(1, true);
+              await this.browserEngine.navigate(detailUrl, 18_000);
+              // Best-effort scroll: never abort detail inspection on heavy streaming/liveblog pages
+              await this.browserEngine.smoothScroll(1, true).catch(() => {});
               const snap = await this.browserEngine.takeInteractiveSnapshot();
 
               if (settings.useVision) {

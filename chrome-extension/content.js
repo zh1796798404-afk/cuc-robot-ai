@@ -963,15 +963,17 @@
 
     const results = [];
     const seenSel = new Set();
+    const scrollScanDeadline = performance.now() + 350;
 
     for (const el of ordered) {
+      if (performance.now() > scrollScanDeadline) break;
       if (!isScrollableEl(el, 200, 160, 30)) continue;
       const selector = buildUniqueSelector(el, { rejectRoot: true, maxClasses: 2 });
       if (!selector || seenSel.has(selector)) continue;
       seenSel.add(selector);
 
       const inModal = Boolean(activeModalEl && (activeModalEl === el || activeModalEl.contains(el)));
-      const textSample = (el.innerText || '').replace(/\s+/g, ' ').trim().slice(0, 180);
+      const textSample = (el.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 180);
       results.push({
         el,
         selector,
@@ -1402,14 +1404,16 @@
     const commentsInfo = detectCommentsCandidate(activeModalEl || document, activeModalEl);
     const commentsContainerEl = commentsInfo?.containerEl || null;
 
-    // Part A: Base page inspection (prioritize activeModal nodes first; scan cap 3600)
+    // Part A: Base page inspection (prioritize activeModal nodes first; time-budgeted to prevent freezes on giant liveblogs)
     const groupMap = new Map();
     const orderedEls = [];
     const seenScan = new Set();
+    const maxScanNodes = 2400;
+    const scanDeadline = performance.now() + 1100;
 
     const pushScanNodes = (nodes) => {
       for (const n of nodes) {
-        if (orderedEls.length >= 3600) break;
+        if (orderedEls.length >= maxScanNodes) break;
         if (!seenScan.has(n)) {
           seenScan.add(n);
           orderedEls.push(n);
@@ -1423,13 +1427,15 @@
     pushScanNodes(Array.from(document.querySelectorAll('tr, li, article, section, div')));
 
     for (const el of orderedEls) {
+      if (performance.now() > scanDeadline) break;
       if (!el.parentElement) continue;
       if (el.id && el.id.startsWith('__wh-')) continue;
       if (el.closest('nav, header, footer, script, style, noscript')) continue;
+      // Fast textContent length check BEFORE getBoundingClientRect() to avoid forced layout thrashing
+      const rawText = (el.textContent || '').replace(/\s+/g, ' ').trim();
+      if (rawText.length < 10) continue;
       const rect = el.getBoundingClientRect();
       if (rect.width < 120 || rect.height < 18 || rect.height > 1600) continue;
-      const text = (el.innerText || '').replace(/\s+/g, ' ').trim();
-      if (text.length < 10) continue;
 
       const tag = el.tagName.toLowerCase();
       const classes = stableClasses(el, 3);
@@ -2179,6 +2185,79 @@
       window.dispatchEvent(new Event('scroll'));
       await sleep(stepDelayMs);
     }
+  }
+
+  function performScrollStep(params = {}) {
+    const direction = params.direction === 'up' ? 'up' : 'down';
+    const sign = direction === 'up' ? -1 : 1;
+    const selector =
+      typeof params.selector === 'string' && params.selector.trim()
+        ? params.selector.trim()
+        : undefined;
+    const { el: targetEl, scrolledTarget } = findAutoScrollTarget(selector);
+
+    if (params.returnToTop) {
+      if (targetEl) {
+        if (typeof targetEl.scrollTo === 'function') {
+          targetEl.scrollTo({ top: 0, behavior: 'auto' });
+        } else {
+          targetEl.scrollTop = 0;
+        }
+        targetEl.dispatchEvent(new Event('scroll'));
+      } else {
+        window.scrollTo({ top: 0, behavior: 'auto' });
+      }
+      window.dispatchEvent(new Event('scroll'));
+      return getScrollPosition(targetEl, scrolledTarget);
+    }
+
+    if (params.toBottom) {
+      const stepIndex = Math.max(1, Number(params.stepIndex) || 1);
+      const totalSteps = Math.max(stepIndex, Number(params.totalSteps) || 3);
+      if (targetEl) {
+        const maxTop = Math.max(0, (targetEl.scrollHeight || 0) - (targetEl.clientHeight || 0));
+        const curTop = targetEl.scrollTop || 0;
+        const nextTop =
+          stepIndex >= totalSteps
+            ? maxTop
+            : Math.round(curTop + ((maxTop - curTop) * stepIndex) / totalSteps);
+        if (typeof targetEl.scrollTo === 'function') {
+          targetEl.scrollTo({ top: nextTop, behavior: 'auto' });
+        } else {
+          targetEl.scrollTop = nextTop;
+        }
+        targetEl.dispatchEvent(new Event('scroll'));
+      } else {
+        const docH = Math.max(
+          document.documentElement.scrollHeight || 0,
+          document.body?.scrollHeight || 0
+        );
+        const maxY = Math.max(0, docH - window.innerHeight);
+        const curY = window.scrollY || 0;
+        const nextY =
+          stepIndex >= totalSteps
+            ? maxY
+            : Math.round(curY + ((maxY - curY) * stepIndex) / totalSteps);
+        window.scrollTo({ top: nextY, behavior: 'auto' });
+      }
+      window.dispatchEvent(new Event('scroll'));
+      return getScrollPosition(targetEl, scrolledTarget);
+    }
+
+    if (targetEl) {
+      const delta = Math.max(240, Math.floor((targetEl.clientHeight || 400) * 0.72)) * sign;
+      if (typeof targetEl.scrollBy === 'function') {
+        targetEl.scrollBy({ top: delta, behavior: 'auto' });
+      } else {
+        targetEl.scrollTop += delta;
+      }
+      targetEl.dispatchEvent(new Event('scroll'));
+    } else {
+      const delta = Math.max(320, Math.floor(window.innerHeight * 0.72)) * sign;
+      window.scrollBy({ top: delta, behavior: 'auto' });
+    }
+    window.dispatchEvent(new Event('scroll'));
+    return getScrollPosition(targetEl, scrolledTarget);
   }
 
   async function performScrollPage(
@@ -3601,6 +3680,9 @@
             params.text !== undefined ? params.text : params.value,
             params.submit !== undefined ? Boolean(params.submit) : true
           );
+
+        case 'scroll_step':
+          return performScrollStep(params || {});
 
         case 'scroll_page':
           return await performScrollPage(

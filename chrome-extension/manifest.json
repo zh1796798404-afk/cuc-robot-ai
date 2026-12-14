@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "cuc robot AI 浏览器桥接",
-  "version": "1.0.3",
+  "version": "1.0.4",
   "description": "连接本机 cuc robot AI版桌面客户端，直接采集你当前 Chrome 标签页内容并沉淀零 Token 插件。",
   "permissions": [
     "tabs",

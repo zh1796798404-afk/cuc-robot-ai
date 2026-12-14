@@ -3,6 +3,8 @@ export const CHROME_BRIDGE_HOST = '127.0.0.1';
 
 export type BridgeRpcMethod =
   | 'get_active_tab'
+  | 'create_tab'
+  | 'close_tab'
   | 'navigate'
   | 'go_back'
   | 'go_forward'

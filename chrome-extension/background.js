@@ -16,6 +16,20 @@ function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+function withTimeout(promise, ms, label = '操作') {
+  let timer = null;
+  return Promise.race([
+    promise.finally(() => {
+      if (timer !== null) clearTimeout(timer);
+    }),
+    new Promise((_, reject) => {
+      timer = setTimeout(() => {
+        reject(new Error(`${label} 超时 (${Math.round(ms / 1000)}s)`));
+      }, ms);
+    }),
+  ]);
+}
+
 function randomBetween(min, max) {
   const lo = Math.max(200, Math.min(min, max));
   const hi = Math.max(lo, max);
@@ -247,7 +261,20 @@ async function findCurrentWebTabSafe() {
   return lastActiveWebTab;
 }
 
-async function resolveTargetTab({ forNavigate = false, allowMissing = false } = {}) {
+async function resolveTargetTab({ forNavigate = false, allowMissing = false, tabId = undefined } = {}) {
+  // 0. Explicit tabId targeting (used by parallel multi-tab workers)
+  if (typeof tabId === 'number' && Number.isFinite(tabId)) {
+    try {
+      const explicit = await chrome.tabs.get(tabId);
+      if (explicit && typeof explicit.id === 'number') {
+        return explicit;
+      }
+    } catch {
+      if (allowMissing) return null;
+      throw new Error(`指定的 Chrome 标签页 (${tabId}) 已关闭或不存在`);
+    }
+  }
+
   // 1. Active tab of the last focused normal window
   let activeFallbackTab = null;
   try {
@@ -336,6 +363,8 @@ function pushTabUpdate(tab) {
 
 // ---------------------------------------------------------------------------
 // Content script injection & messaging (strictly declarative, zero eval)
+// Uses injectImmediately: true so heavy/streaming pages (e.g. liveblogs/video)
+// never hang waiting for document_idle.
 // ---------------------------------------------------------------------------
 async function ensureContentScript(tabId) {
   const tab = await chrome.tabs.get(tabId);
@@ -344,53 +373,135 @@ async function ensureContentScript(tabId) {
   }
 
   try {
-    const pingResp = await chrome.tabs.sendMessage(tabId, { type: '__bridge_ping' });
+    const pingResp = await withTimeout(
+      chrome.tabs.sendMessage(tabId, { type: '__bridge_ping' }),
+      2200,
+      'content script ping'
+    );
     if (pingResp && pingResp.ok && pingResp.loaded) {
       return;
     }
   } catch {
-    // Not injected yet — proceed to inject local content.js
+    // Not injected yet or tab just navigated — inject immediately below
   }
 
   try {
-    await chrome.scripting.executeScript({
-      target: { tabId },
-      files: ['content.js'],
-    });
+    await withTimeout(
+      chrome.scripting.executeScript({
+        target: { tabId },
+        files: ['content.js'],
+        injectImmediately: true,
+      }),
+      6000,
+      '注入页面桥接脚本'
+    );
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     throw new Error(`无法在当前标签页加载桥接脚本：${msg}`);
   }
 }
 
-async function sendToContent(tabId, type, params = {}) {
-  await ensureContentScript(tabId);
-  const resp = await chrome.tabs.sendMessage(tabId, { type, params });
-  if (!resp) {
-    throw new Error('页面桥接脚本未返回响应，请刷新标签页后重试');
+async function sendToContent(tabId, type, params = {}, timeoutMs = 14000) {
+  let lastErr = null;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      await ensureContentScript(tabId);
+      const resp = await withTimeout(
+        chrome.tabs.sendMessage(tabId, { type, params }),
+        timeoutMs,
+        `页面脚本 ${type}`
+      );
+      if (!resp) {
+        throw new Error('页面桥接脚本未返回响应，请刷新标签页后重试');
+      }
+      if (!resp.ok) {
+        throw new Error(resp.error || '页面脚本执行失败');
+      }
+      return resp.result;
+    } catch (err) {
+      lastErr = err;
+      const msg = err instanceof Error ? err.message : String(err);
+      const isTransientChannel =
+        /receiving end does not exist|message port closed|message channel closed|could not establish connection/i.test(
+          msg
+        );
+      if (attempt === 0 && isTransientChannel) {
+        await sleep(350);
+        continue;
+      }
+      throw err;
+    }
   }
-  if (!resp.ok) {
-    throw new Error(resp.error || '页面脚本执行失败');
+  throw lastErr || new Error('页面脚本执行失败');
+}
+
+/**
+ * Service-Worker-driven smooth scroll (immune to Chromium background/occluded tab setTimeout throttling!).
+ */
+async function runServiceWorkerScroll(tabId, params = {}) {
+  const direction = params.direction === 'up' ? 'up' : 'down';
+  const times = Math.max(1, Math.min(8, Math.floor(Number(params.times) || 2)));
+  const returnToTop = Boolean(params.returnToTop);
+  const toBottom = Boolean(params.toBottom);
+  const selector =
+    typeof params.selector === 'string' && params.selector.trim()
+      ? params.selector.trim()
+      : undefined;
+
+  let lastPos = { scrollY: 0, scrollHeight: 0, atBottom: false, scrolledTarget: 'window' };
+  const totalSteps = toBottom ? 3 : times;
+  for (let i = 0; i < totalSteps; i++) {
+    lastPos = await sendToContent(
+      tabId,
+      'scroll_step',
+      {
+        direction,
+        selector,
+        toBottom,
+        stepIndex: i + 1,
+        totalSteps,
+      },
+      6000
+    );
+    await sleep(toBottom ? 320 : 260);
   }
-  return resp.result;
+
+  if (returnToTop) {
+    lastPos = await sendToContent(
+      tabId,
+      'scroll_step',
+      {
+        direction: 'up',
+        selector,
+        returnToTop: true,
+      },
+      6000
+    );
+    await sleep(220);
+  }
+
+  return lastPos;
 }
 
 // ---------------------------------------------------------------------------
-// Navigation & interactive settle helpers
+// Navigation & interactive settle helpers (early interactive exit for liveblogs)
 // ---------------------------------------------------------------------------
-async function waitForTabSettle(tabId, timeoutMs = 20000, requireUpdateFirst = false) {
-  const capMs = Math.max(3000, Number(timeoutMs) || 20000);
+async function waitForTabSettle(tabId, timeoutMs = 15000, requireUpdateFirst = false) {
+  const capMs = Math.max(3000, Math.min(18000, Number(timeoutMs) || 15000));
   await new Promise((resolve) => {
     let settled = false;
     let sawLoading = !requireUpdateFirst;
     let settleTimer = null;
     let maxTimer = null;
+    let probeInterval = null;
+    const startTs = Date.now();
 
     const finish = () => {
       if (settled) return;
       settled = true;
       if (settleTimer) clearTimeout(settleTimer);
       if (maxTimer) clearTimeout(maxTimer);
+      if (probeInterval) clearInterval(probeInterval);
       chrome.tabs.onUpdated.removeListener(onUpdated);
       resolve();
     };
@@ -416,6 +527,42 @@ async function waitForTabSettle(tabId, timeoutMs = 20000, requireUpdateFirst = f
 
     chrome.tabs.onUpdated.addListener(onUpdated);
     maxTimer = setTimeout(finish, capMs);
+
+    // Early readiness probe: heavy streaming pages (live video/ads) stay "loading"
+    // long after DOM interactive text is already painted. Settle once interactive + text >= 250!
+    probeInterval = setInterval(async () => {
+      if (settled || Date.now() - startTs < 2400) return;
+      try {
+        const t = await chrome.tabs.get(tabId);
+        if (!t || isRestrictedUrl(t.url)) return;
+        if (t.status === 'complete' && sawLoading) {
+          scheduleSettle(250);
+          return;
+        }
+        const probed = await withTimeout(
+          chrome.scripting.executeScript({
+            target: { tabId },
+            injectImmediately: true,
+            func: () => ({
+              ready: document.readyState,
+              len: (document.body?.textContent || '').replace(/\s+/g, ' ').trim().length,
+            }),
+          }),
+          1800,
+          'dom readiness probe'
+        );
+        const info = probed?.[0]?.result;
+        if (
+          info &&
+          (info.ready === 'interactive' || info.ready === 'complete') &&
+          info.len >= 250
+        ) {
+          scheduleSettle(450);
+        }
+      } catch {
+        // Ignore probe errors during active navigation transitions
+      }
+    }, 950);
 
     if (!requireUpdateFirst) {
       chrome.tabs
@@ -621,7 +768,7 @@ async function runPreActionsOnTab(tabId, preActions) {
       const ms = Math.min(15000, Math.max(100, Number(action.ms) || 1000));
       await sleep(ms);
     } else if (action.type === 'scroll') {
-      await sendToContent(tabId, 'scroll_page', {
+      await runServiceWorkerScroll(tabId, {
         direction: 'down',
         times: action.count ?? 2,
         returnToTop: false,
@@ -705,7 +852,7 @@ async function executePaginationStepOnTab(tabId, pagination, prevCount = 0) {
     }));
     const beforeHeight = Number(beforeState?.scrollHeight || 0);
 
-    await sendToContent(tabId, 'scroll_page', {
+    await runServiceWorkerScroll(tabId, {
       direction: 'down',
       times: 2,
       returnToTop: false,
@@ -797,13 +944,36 @@ async function executePaginationStepOnTab(tabId, pagination, prevCount = 0) {
 async function dispatchRpc(method, params = {}) {
   switch (method) {
     case 'get_active_tab': {
-      const tab = await resolveTargetTab({ allowMissing: true });
+      const tab = await resolveTargetTab({ allowMissing: true, tabId: params.tabId });
       if (!tab || !isRegularWebUrl(tab.url)) {
         return null;
       }
       const info = toBridgeTabInfo(tab);
-      lastActiveWebTab = info;
+      if (params.tabId === undefined) lastActiveWebTab = info;
       return info;
+    }
+
+    case 'create_tab': {
+      const targetUrl = normalizeTargetUrl(params.url);
+      if (!targetUrl) {
+        throw new Error('请输入有效的 http/https 目标网址');
+      }
+      const timeoutMs = Number(params.timeoutMs) || 15000;
+      const created = await chrome.tabs.create({
+        url: targetUrl,
+        active: Boolean(params.active),
+      });
+      await waitForTabSettle(created.id, timeoutMs, false);
+      const finalTab = await chrome.tabs.get(created.id);
+      return toBridgeTabInfo(finalTab);
+    }
+
+    case 'close_tab': {
+      const targetTabId = Number(params.tabId);
+      if (Number.isFinite(targetTabId)) {
+        await chrome.tabs.remove(targetTabId).catch(() => {});
+      }
+      return { ok: true };
     }
 
     case 'navigate': {
@@ -811,8 +981,11 @@ async function dispatchRpc(method, params = {}) {
       if (!targetUrl) {
         throw new Error('请输入有效的 http/https 目标网址');
       }
-      const timeoutMs = Number(params.timeoutMs) || 20000;
-      const existingTab = await resolveTargetTab({ forNavigate: true });
+      const timeoutMs = Number(params.timeoutMs) || 15000;
+      const existingTab = await resolveTargetTab({
+        forNavigate: true,
+        tabId: params.tabId,
+      });
       let targetTabId;
 
       if (existingTab && typeof existingTab.id === 'number') {
@@ -827,7 +1000,7 @@ async function dispatchRpc(method, params = {}) {
       }
 
       const finalTab = await chrome.tabs.get(targetTabId);
-      pushTabUpdate(finalTab);
+      if (params.tabId === undefined) pushTabUpdate(finalTab);
       return toBridgeTabInfo(finalTab);
     }
 
@@ -918,15 +1091,15 @@ async function dispatchRpc(method, params = {}) {
     }
 
     case 'take_interactive_snapshot': {
-      const tab = await resolveTargetTab();
-      const snapshot = await sendToContent(tab.id, 'take_interactive_snapshot');
-      pushTabUpdate(tab);
+      const tab = await resolveTargetTab({ tabId: params.tabId });
+      const snapshot = await sendToContent(tab.id, 'take_interactive_snapshot', {}, 15000);
+      if (params.tabId === undefined) pushTabUpdate(tab);
       return snapshot;
     }
 
     case 'inspect_dom': {
-      const tab = await resolveTargetTab();
-      return await sendToContent(tab.id, 'inspect_dom', params || {});
+      const tab = await resolveTargetTab({ tabId: params.tabId });
+      return await sendToContent(tab.id, 'inspect_dom', params || {}, 15000);
     }
 
     case 'click_by_uid': {
@@ -1062,26 +1235,18 @@ async function dispatchRpc(method, params = {}) {
     }
 
     case 'scroll_page': {
-      const tab = await resolveTargetTab();
-      return await sendToContent(tab.id, 'scroll_page', {
-        direction: params.direction === 'up' ? 'up' : 'down',
-        times: params.times ?? 2,
-        returnToTop: Boolean(params.returnToTop),
-        toBottom: Boolean(params.toBottom),
-        ...(typeof params.selector === 'string' && params.selector.trim()
-          ? { selector: params.selector.trim() }
-          : {}),
-      });
+      const tab = await resolveTargetTab({ tabId: params.tabId });
+      return await runServiceWorkerScroll(tab.id, params || {});
     }
 
     case 'execute_plugin_extract': {
-      const tab = await resolveTargetTab();
+      const tab = await resolveTargetTab({ tabId: params.tabId });
       const rule = params.extract || params.rule || params;
-      return await sendToContent(tab.id, 'execute_plugin_extract', { rule });
+      return await sendToContent(tab.id, 'execute_plugin_extract', { rule }, 15000);
     }
 
     case 'extract_detail_article': {
-      const tab = await resolveTargetTab();
+      const tab = await resolveTargetTab({ tabId: params.tabId });
       const preActions = params.options?.preActions || params.preActions;
       if (Array.isArray(preActions) && preActions.length > 0) {
         await runPreActionsOnTab(tab.id, preActions).catch(() => {});
