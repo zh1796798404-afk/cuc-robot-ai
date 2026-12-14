@@ -238,15 +238,16 @@ export const App: React.FC = () => {
       prevStatusRef.current = nextState.status;
       setHarvestState(nextState);
 
-      if (prevStatus !== 'running' && nextState.status === 'running') {
+      if (
+        prevStatus !== 'running' &&
+        nextState.status === 'running' &&
+        nextState.url &&
+        nextState.url !== 'about:blank'
+      ) {
         setActiveView('browser');
       }
 
-      const hasDataNow = Boolean(
-        nextState.rows.length > 0 ||
-          nextState.article ||
-          nextState.status === 'completed'
-      );
+      const hasDataNow = Boolean(nextState.rows.length > 0 || nextState.article);
       if (hasDataNow && lastLiveRunIdRef.current !== nextState.runId) {
         lastLiveRunIdRef.current = nextState.runId;
         setSelectedResultRunId(nextState.runId);
@@ -265,12 +266,14 @@ export const App: React.FC = () => {
         void refreshPlugins();
         const count =
           nextState.article && nextState.rows.length === 0 ? 1 : nextState.rows.length;
-        const unit = nextState.article && nextState.rows.length === 0 ? '篇' : '条';
-        const tokenHint =
-          nextState.mode === 'plugin' || nextState.tokenUsage.totalTokens === 0
-            ? '消耗 0 Token'
-            : `消耗 ${nextState.tokenUsage.totalTokens.toLocaleString()} Tokens`;
-        pushToast('success', `采集完成，共 ${count} ${unit}`, tokenHint);
+        if (count > 0) {
+          const unit = nextState.article && nextState.rows.length === 0 ? '篇' : '条';
+          const tokenHint =
+            nextState.mode === 'plugin' || nextState.tokenUsage.totalTokens === 0
+              ? '消耗 0 Token'
+              : `消耗 ${nextState.tokenUsage.totalTokens.toLocaleString()} Tokens`;
+          pushToast('success', `采集完成，共 ${count} ${unit}`, tokenHint);
+        }
       } else if (prevStatus !== 'failed' && nextState.status === 'failed') {
         pushToast('error', '采集任务未能完成', nextState.error);
       }
@@ -1142,12 +1145,7 @@ export const App: React.FC = () => {
       });
     }
 
-    if (
-      harvestState &&
-      (harvestState.rows.length > 0 ||
-        harvestState.article ||
-        harvestState.status === 'completed')
-    ) {
+    if (harvestState && (harvestState.rows.length > 0 || harvestState.article)) {
       const existingHistory = map.get(harvestState.runId);
       map.set(harvestState.runId, {
         source: 'live',
