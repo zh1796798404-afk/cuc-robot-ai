@@ -83,6 +83,14 @@ export const TopBar: React.FC<TopBarProps> = ({
           <Radio value="plugins">
             <span>插件{pluginCount > 0 ? ` (${pluginCount})` : ''}</span>
           </Radio>
+          <Radio value="schedules">
+            <span className="inline-flex items-center gap-1.5">
+              {scheduleRunning && (
+                <span className="h-1.5 w-1.5 rounded-full bg-[#3bb346] animate-pulse" />
+              )}
+              <span>定时{scheduleCount > 0 ? ` (${scheduleCount})` : ''}</span>
+            </span>
+          </Radio>
         </RadioGroup>
       </div>
 

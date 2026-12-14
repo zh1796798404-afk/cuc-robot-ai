@@ -5,6 +5,7 @@ import type {
   AppSettings,
   ChatSession,
   HarvestHistoryItem,
+  ScheduleTask,
   WebHarvesterPlugin,
 } from '@shared/types';
 import { BUILTIN_STARTER_PLUGINS } from '@shared/pluginSchema';
@@ -202,6 +203,21 @@ class LocalStore {
     const sessions = this.getChatSessions().filter((s) => s.id !== sessionId);
     this.writeJson('chat-sessions.json', sessions);
     return sessions;
+  }
+
+  getSchedules(): ScheduleTask[] {
+    const raw = this.readJson<ScheduleTask[]>('schedules.json', []);
+    return Array.isArray(raw) ? raw : [];
+  }
+
+  saveSchedules(tasks: ScheduleTask[]): ScheduleTask[] {
+    // Strip transient in-flight worker progress before writing to disk
+    const sanitized = tasks.map(({ activeWorkers: _unused, ...rest }) => ({
+      ...rest,
+      lastStatus: rest.lastStatus === 'running' ? ('idle' as const) : rest.lastStatus,
+    }));
+    this.writeJson('schedules.json', sanitized);
+    return tasks;
   }
 }
 

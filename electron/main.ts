@@ -10,6 +10,7 @@ import type {
   ColumnDef,
   EnrichDetailRequest,
   ExportDataRequest,
+  ScheduleTask,
   SendChatMessageRequest,
   StartHarvestRequest,
   WebHarvesterPlugin,
@@ -18,6 +19,7 @@ import { ChromeBridgeServer } from './chromeBridgeServer';
 import { BrowserEngine } from './browserEngine';
 import { HarvestOrchestrator } from './harvestOrchestrator';
 import { ChatAgent } from './chatAgent';
+import { SchedulerService } from './schedulerService';
 import { localStore } from './store';
 import { refineRowsWithAi, testAiConnection } from './aiClient';
 import {
@@ -30,7 +32,8 @@ let mainWindow: BrowserWindow | null = null;
 const chromeBridgeServer = new ChromeBridgeServer();
 const browserEngine = new BrowserEngine(chromeBridgeServer);
 const orchestrator = new HarvestOrchestrator(browserEngine);
-const chatAgent = new ChatAgent(browserEngine, orchestrator);
+const schedulerService = new SchedulerService(chromeBridgeServer);
+const chatAgent = new ChatAgent(browserEngine, orchestrator, schedulerService);
 let ipcRegistered = false;
 
 function resolveAppIcon(): Electron.NativeImage | undefined {
@@ -82,6 +85,7 @@ function createMainWindow(): BrowserWindow {
   mainWindow = win;
   browserEngine.attach(win);
   orchestrator.attachWindow(win);
+  schedulerService.attachWindow(win);
   chatAgent.attachWindow(win);
 
   win.once('ready-to-show', () => {
@@ -317,6 +321,26 @@ function registerIpcHandlers(): void {
     }
     return exportHarvestData(mainWindow, req);
   });
+
+  // Scheduled & parallel multi-tab tasks
+  ipcMain.handle(IPC_CHANNELS.SCHEDULES_LIST, () => schedulerService.listTasks());
+  ipcMain.handle(IPC_CHANNELS.SCHEDULES_SAVE, (_event, task: ScheduleTask) =>
+    schedulerService.saveTask(task)
+  );
+  ipcMain.handle(IPC_CHANNELS.SCHEDULES_DELETE, (_event, taskId: string) =>
+    schedulerService.deleteTask(taskId)
+  );
+  ipcMain.handle(
+    IPC_CHANNELS.SCHEDULES_TOGGLE,
+    (_event, taskId: string, enabled: boolean) =>
+      schedulerService.toggleTask(taskId, enabled)
+  );
+  ipcMain.handle(IPC_CHANNELS.SCHEDULES_RUN_NOW, (_event, taskId: string) =>
+    schedulerService.runTaskNow(taskId)
+  );
+  ipcMain.handle(IPC_CHANNELS.SCHEDULES_STOP, (_event, taskId: string) =>
+    schedulerService.stopTaskRun(taskId)
+  );
 }
 
 function setupApplicationMenu(): void {
@@ -355,6 +379,7 @@ app.setName('cuc robot AI版');
 app.whenReady().then(() => {
   setupApplicationMenu();
   chromeBridgeServer.start();
+  schedulerService.start();
   registerIpcHandlers();
   createMainWindow();
 
@@ -366,6 +391,7 @@ app.whenReady().then(() => {
 });
 
 app.on('before-quit', () => {
+  schedulerService.stop();
   chromeBridgeServer.stop();
 });
 

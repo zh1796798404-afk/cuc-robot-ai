@@ -8,7 +8,7 @@ import type {
   WebHarvesterPlugin,
 } from '@shared/types';
 
-export type MainView = 'browser' | 'result' | 'plugins';
+export type MainView = 'browser' | 'result' | 'plugins' | 'schedules';
 
 export type ToastLevel = 'success' | 'info' | 'warning' | 'error';
 

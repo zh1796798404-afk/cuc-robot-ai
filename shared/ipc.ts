@@ -14,6 +14,7 @@ import type {
   HarvestHistoryItem,
   HarvestRunState,
   PickedElementInfo,
+  ScheduleTask,
   SendChatMessageRequest,
   StartHarvestRequest,
   WebHarvesterPlugin,
@@ -85,6 +86,15 @@ export const IPC_CHANNELS = {
   HISTORY_LIST: 'history:list',
   HISTORY_DELETE: 'history:delete',
   EXPORT_DATA: 'export:data',
+
+  // Scheduled & parallel multi-tab tasks
+  SCHEDULES_LIST: 'schedules:list',
+  SCHEDULES_SAVE: 'schedules:save',
+  SCHEDULES_DELETE: 'schedules:delete',
+  SCHEDULES_TOGGLE: 'schedules:toggle',
+  SCHEDULES_RUN_NOW: 'schedules:runNow',
+  SCHEDULES_STOP: 'schedules:stop',
+  SCHEDULES_UPDATE_EVENT: 'schedules:updateEvent',
 } as const;
 
 export interface HarvesterAPI {
@@ -183,4 +193,13 @@ export interface HarvesterAPI {
   exportData: (
     req: ExportDataRequest
   ) => Promise<{ ok: boolean; filePath?: string; cancelled?: boolean; error?: string }>;
+
+  // Scheduled & parallel multi-tab tasks
+  listSchedules: () => Promise<ScheduleTask[]>;
+  saveSchedule: (task: ScheduleTask) => Promise<ScheduleTask[]>;
+  deleteSchedule: (taskId: string) => Promise<ScheduleTask[]>;
+  toggleSchedule: (taskId: string, enabled: boolean) => Promise<ScheduleTask[]>;
+  runScheduleNow: (taskId: string) => Promise<ScheduleTask[]>;
+  stopScheduleRun: (taskId: string) => Promise<ScheduleTask[]>;
+  onSchedulesUpdate: (cb: (tasks: ScheduleTask[]) => void) => () => void;
 }

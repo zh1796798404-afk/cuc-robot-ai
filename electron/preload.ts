@@ -15,6 +15,7 @@ import type {
   ExportDataRequest,
   HarvestRunState,
   PickedElementInfo,
+  ScheduleTask,
   SendChatMessageRequest,
   StartHarvestRequest,
   WebHarvesterPlugin,
@@ -170,6 +171,22 @@ const api: HarvesterAPI = {
   listHistory: () => ipcRenderer.invoke(IPC_CHANNELS.HISTORY_LIST),
   deleteHistory: (runId: string) => ipcRenderer.invoke(IPC_CHANNELS.HISTORY_DELETE, runId),
   exportData: (req: ExportDataRequest) => ipcRenderer.invoke(IPC_CHANNELS.EXPORT_DATA, req),
+
+  // Scheduled & parallel multi-tab tasks
+  listSchedules: () => ipcRenderer.invoke(IPC_CHANNELS.SCHEDULES_LIST),
+  saveSchedule: (task: ScheduleTask) => ipcRenderer.invoke(IPC_CHANNELS.SCHEDULES_SAVE, task),
+  deleteSchedule: (taskId: string) => ipcRenderer.invoke(IPC_CHANNELS.SCHEDULES_DELETE, taskId),
+  toggleSchedule: (taskId: string, enabled: boolean) =>
+    ipcRenderer.invoke(IPC_CHANNELS.SCHEDULES_TOGGLE, taskId, enabled),
+  runScheduleNow: (taskId: string) => ipcRenderer.invoke(IPC_CHANNELS.SCHEDULES_RUN_NOW, taskId),
+  stopScheduleRun: (taskId: string) => ipcRenderer.invoke(IPC_CHANNELS.SCHEDULES_STOP, taskId),
+  onSchedulesUpdate: (cb: (tasks: ScheduleTask[]) => void) => {
+    const listener = (_event: Electron.IpcRendererEvent, tasks: ScheduleTask[]) => cb(tasks);
+    ipcRenderer.on(IPC_CHANNELS.SCHEDULES_UPDATE_EVENT, listener);
+    return () => {
+      ipcRenderer.removeListener(IPC_CHANNELS.SCHEDULES_UPDATE_EVENT, listener);
+    };
+  },
 };
 
 contextBridge.exposeInMainWorld('harvesterAPI', api);

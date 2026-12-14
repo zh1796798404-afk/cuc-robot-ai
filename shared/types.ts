@@ -382,3 +382,71 @@ export interface ExportDataRequest {
   rows: Record<string, string>[];
   article?: ArticleResult;
 }
+
+export type ScheduleFrequency =
+  | 'manual'
+  | 'interval_15m'
+  | 'interval_30m'
+  | 'interval_1h'
+  | 'interval_4h'
+  | 'daily'
+  | 'weekly';
+
+export interface ScheduleTarget {
+  id: string;
+  label: string;
+  mode: 'plugin' | 'ai_url';
+  pluginId?: string;
+  url?: string;
+  prompt?: string;
+  maxItems?: number;
+  fetchDetail?: boolean;
+}
+
+export interface ScheduleWorkerProgress {
+  targetId: string;
+  label: string;
+  url: string;
+  tabLabel: string;
+  status: 'queued' | 'running' | 'completed' | 'failed';
+  stage: string;
+  rowCount: number;
+  detailCount: number;
+  tokenUsed: number;
+  elapsedMs: number;
+  runId?: string;
+  error?: string;
+}
+
+export interface ScheduleTask {
+  id: string;
+  name: string;
+  enabled: boolean;
+  frequency: ScheduleFrequency;
+  dailyTime?: string; // "HH:MM"
+  weekDays?: number[]; // 0 (Sun) .. 6 (Sat)
+  concurrency: number; // 1..4 parallel tabs/agents
+  notifyOnComplete: boolean;
+  targets: ScheduleTarget[];
+  createdAt: string;
+  updatedAt: string;
+  lastRunAt?: string;
+  nextRunAt?: string;
+  lastStatus?: 'idle' | 'running' | 'completed' | 'partial' | 'failed';
+  lastSummary?: string;
+  lastRunIds?: string[];
+  runCount: number;
+  activeWorkers?: ScheduleWorkerProgress[];
+}
+
+export interface ParallelBatchResult {
+  taskId: string;
+  title: string;
+  totalTargets: number;
+  succeededCount: number;
+  failedCount: number;
+  totalRows: number;
+  totalTokens: number;
+  elapsedMs: number;
+  workers: ScheduleWorkerProgress[];
+}

@@ -15,6 +15,7 @@ import type {
   ExportDataRequest,
   HarvestHistoryItem,
   HarvestRunState,
+  ScheduleTask,
   StartHarvestRequest,
   WebHarvesterPlugin,
 } from '@shared/types';
@@ -23,6 +24,7 @@ import { TopBar } from './components/TopBar';
 import { BrowserStagePane } from './components/BrowserStagePane';
 import { ResultStagePane } from './components/ResultStagePane';
 import { PluginCenterView } from './components/PluginCenterView';
+import { ScheduleView } from './components/ScheduleView';
 import { AgentChatPane } from './components/AgentChatPane';
 import { SettingsView } from './components/SettingsView';
 import { PackagePluginModal } from './components/PackagePluginModal';
@@ -62,6 +64,8 @@ export const App: React.FC = () => {
   const [settings, setSettings] = useState<AppSettings | null>(null);
   const [plugins, setPlugins] = useState<WebHarvesterPlugin[]>(BUILTIN_STARTER_PLUGINS);
   const [history, setHistory] = useState<HarvestHistoryItem[]>([]);
+  const [schedules, setSchedules] = useState<ScheduleTask[]>([]);
+  const [scheduleModalOpen, setScheduleModalOpen] = useState(false);
   const [harvestState, setHarvestState] = useState<HarvestRunState | null>(null);
   const [browserState, setBrowserState] = useState<BrowserState>(INITIAL_BROWSER_STATE);
   const [engineStatus, setEngineStatus] =
@@ -195,6 +199,7 @@ export const App: React.FC = () => {
       api.getHarvestState().catch(() => null),
       api.listChatSessions().catch(() => null),
       api.getBrowserEngineStatus().catch(() => null),
+      api.listSchedules().catch(() => []),
     ]).then(
       ([
         loadedSettings,
@@ -203,6 +208,7 @@ export const App: React.FC = () => {
         loadedHarvest,
         loadedChatSessions,
         loadedEngine,
+        loadedSchedules,
       ]) => {
         if (!mounted) return;
         if (loadedSettings) setSettings(loadedSettings);
@@ -220,6 +226,9 @@ export const App: React.FC = () => {
         if (loadedEngine) {
           setEngineStatus(loadedEngine);
           prevChromeConnectedRef.current = loadedEngine.connected;
+        }
+        if (loadedSchedules) {
+          setSchedules(loadedSchedules);
         }
       }
     );
@@ -308,6 +317,13 @@ export const App: React.FC = () => {
       setChatSessions(nextState.sessions);
     });
 
+    const unsubSchedules = api.onSchedulesUpdate((nextTasks) => {
+      setSchedules(nextTasks);
+      if (nextTasks.some((t) => t.lastStatus === 'completed' || t.lastStatus === 'partial')) {
+        void refreshHistory();
+      }
+    });
+
     const unsubRegion = api.onRegionCaptured((attachment) => {
       setRegionCaptureActive(false);
       setPendingImages((prev) => [...prev.slice(-3), attachment]);
@@ -322,6 +338,7 @@ export const App: React.FC = () => {
       unsubSwitchPrompt();
       unsubChat();
       unsubChatSessions();
+      unsubSchedules();
       unsubRegion();
       api.setBrowserVisible(false).catch(() => {});
     };
@@ -355,6 +372,7 @@ export const App: React.FC = () => {
 
   const hasAnyModalOpen = Boolean(
     showSettingsSheet ||
+      scheduleModalOpen ||
       packagingDraft ||
       showImportJsonModal ||
       enrichModalOpen ||
@@ -1006,6 +1024,72 @@ export const App: React.FC = () => {
     [pushToast]
   );
 
+  // Scheduled & parallel multi-tab callbacks
+  const handleSaveSchedule = useCallback(
+    async (task: ScheduleTask) => {
+      const api = window.harvesterAPI;
+      if (!api) return;
+      const updated = await api.saveSchedule(task);
+      setSchedules(updated);
+      pushToast('success', `已保存任务「${task.name}」`);
+    },
+    [pushToast]
+  );
+
+  const handleDeleteSchedule = useCallback(
+    async (taskId: string) => {
+      const api = window.harvesterAPI;
+      if (!api) return;
+      const updated = await api.deleteSchedule(taskId);
+      setSchedules(updated);
+      pushToast('info', '已删除定时任务');
+    },
+    [pushToast]
+  );
+
+  const handleToggleSchedule = useCallback(
+    async (taskId: string, enabled: boolean) => {
+      const api = window.harvesterAPI;
+      if (!api) return;
+      const updated = await api.toggleSchedule(taskId, enabled);
+      setSchedules(updated);
+      pushToast('info', enabled ? '已启用定时自动触发' : '已暂停定时自动触发');
+    },
+    [pushToast]
+  );
+
+  const handleRunScheduleNow = useCallback(
+    async (taskId: string) => {
+      const api = window.harvesterAPI;
+      if (!api) return;
+      const updated = await api.runScheduleNow(taskId);
+      setSchedules(updated);
+      pushToast('info', '已启动多标签页并行采集', '各个站点将独立并行抓取并保存至「结果」页');
+    },
+    [pushToast]
+  );
+
+  const handleStopScheduleRun = useCallback(
+    async (taskId: string) => {
+      const api = window.harvesterAPI;
+      if (!api) return;
+      const updated = await api.stopScheduleRun(taskId);
+      setSchedules(updated);
+      pushToast('info', '已停止当前并行采集任务');
+    },
+    [pushToast]
+  );
+
+  const handleOpenScheduleResultRun = useCallback(
+    async (runId: string) => {
+      await refreshHistory();
+      setReadingDetail(null);
+      setSelectedResultRunId(runId);
+      setActiveView('result');
+    },
+    [refreshHistory]
+  );
+
   // Settings callbacks (inside SideSheet)
   const handleSaveSettings = useCallback(
     async (patch: Partial<AppSettings>) => {
@@ -1169,6 +1253,8 @@ export const App: React.FC = () => {
         harvestStatus={harvestState?.status ?? 'idle'}
         resultCount={resultItems.length}
         pluginCount={plugins.length}
+        scheduleCount={schedules.length}
+        scheduleRunning={schedules.some((s) => s.lastStatus === 'running')}
         hasApiKey={Boolean(settings?.apiKey?.trim())}
         engineMode={engineStatus.mode}
         chromeConnected={engineStatus.connected}
@@ -1243,6 +1329,21 @@ export const App: React.FC = () => {
               onDeletePlugin={handleDeletePlugin}
               onImportPluginFile={handleImportPluginFile}
               onOpenImportPluginJson={() => setShowImportJsonModal(true)}
+            />
+          )}
+
+          {activeView === 'schedules' && (
+            <ScheduleView
+              tasks={schedules}
+              plugins={plugins}
+              modalOpen={scheduleModalOpen}
+              onChangeModalOpen={setScheduleModalOpen}
+              onSaveTask={handleSaveSchedule}
+              onDeleteTask={handleDeleteSchedule}
+              onToggleTask={handleToggleSchedule}
+              onRunTaskNow={handleRunScheduleNow}
+              onStopTaskRun={handleStopScheduleRun}
+              onOpenResultRun={(runId) => void handleOpenScheduleResultRun(runId)}
             />
           )}
         </main>

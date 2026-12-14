@@ -14,6 +14,8 @@ import type {
   PluginPaginationRule,
   PluginPreAction,
   PluginRowFilter,
+  ScheduleFrequency,
+  ScheduleTarget,
   SendChatMessageRequest,
   TokenUsage,
   WebHarvesterPlugin,
@@ -21,6 +23,7 @@ import type {
 import { IPC_CHANNELS } from '@shared/ipc';
 import { encodePluginShareCode, findMatchingPlugins, validatePluginPackage } from '@shared/pluginSchema';
 import { exportHarvestData } from './exporter';
+import type { SchedulerService } from './schedulerService';
 import {
   BrowserEngine,
   formatLocalDateYMD,
@@ -601,6 +604,92 @@ const HARNESS_TOOLS: HarnessToolDefinition[] = [
       },
     },
   },
+  {
+    type: 'function',
+    function: {
+      name: 'run_parallel_harvest',
+      description:
+        '【多 Agent / 多标签页并行采集】当用户要求同时采集多个网页、并发打开多个标签页分别采集时调用。每个目标会在独立标签页中并行执行（已安装插件走 0-Token L1/浏览器，新网页由独立 AI Agent 并行分析采集），每个站点结果独立存入「结果」工作台不互相覆盖。',
+      parameters: {
+        type: 'object',
+        properties: {
+          title: { type: 'string', description: '本次并发批次名称（例如“早间3站点并行采集”）' },
+          concurrency: {
+            type: 'integer',
+            description: '同时打开的并行标签页数量（1-4，默认 3）',
+          },
+          targets: {
+            type: 'array',
+            description: '要并行采集的目标站点列表（至少 2 个，也可 1 个）',
+            items: {
+              type: 'object',
+              properties: {
+                label: { type: 'string', description: '目标名称（如“联合早报”）' },
+                plugin_id: {
+                  type: 'string',
+                  description: '如已安装对应 0-Token 插件可传 plugin_id（可选）',
+                },
+                url: { type: 'string', description: '目标网址（https://...）' },
+                prompt: { type: 'string', description: '该网页的采集要求（如“前5条新闻和正文”）' },
+                max_items: { type: 'integer', description: '最多采集条数（默认 10）' },
+                fetch_detail: { type: 'boolean', description: '是否同时抓详情正文（默认 false）' },
+              },
+            },
+          },
+        },
+        required: ['targets'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'create_schedule_task',
+      description:
+        '【创建定时采集/多标签页周期并行任务】当用户要求定时采集（如“每天早上8点”“每小时”“每周一三五”）或建立长期多站点并行任务组时调用。立即持久化保存并自动生效，重启客户端不丢失。',
+      parameters: {
+        type: 'object',
+        properties: {
+          name: { type: 'string', description: '定时任务名称' },
+          frequency: {
+            type: 'string',
+            enum: ['manual', 'interval_15m', 'interval_30m', 'interval_1h', 'interval_4h', 'daily', 'weekly'],
+            description: '触发频率：daily=每天定时，interval_1h=每小时，weekly=每周定时，manual=仅手动一键并发',
+          },
+          daily_time: {
+            type: 'string',
+            description: '每天/每周的触发时间（24小时制 HH:MM，如 "08:00"）',
+          },
+          week_days: {
+            type: 'array',
+            items: { type: 'integer' },
+            description: '仅 weekly 时有效：周日=0，周一=1 … 周六=6',
+          },
+          concurrency: { type: 'integer', description: '并行标签页数量（1-4，默认 3）' },
+          run_immediately: {
+            type: 'boolean',
+            description: '创建后是否立刻试跑一次，默认 false',
+          },
+          targets: {
+            type: 'array',
+            description: '定时任务包含的采集站点列表（支持 1 至多个站点并行）',
+            items: {
+              type: 'object',
+              properties: {
+                label: { type: 'string' },
+                plugin_id: { type: 'string' },
+                url: { type: 'string' },
+                prompt: { type: 'string' },
+                max_items: { type: 'integer' },
+                fetch_detail: { type: 'boolean' },
+              },
+            },
+          },
+        },
+        required: ['name', 'frequency', 'targets'],
+      },
+    },
+  },
 ];
 
 function buildHarnessSystemPrompt(params: {
@@ -702,6 +791,8 @@ ${pluginLines}
 9. **一句话直达软件全部核心能力（重要！）**：
    - 用户说「保存成插件 / 沉淀脚本 / 生成分享口令给别人用」→ 直接调用 \`save_as_plugin\`，并在回复中用代码块附上完整的 \`cuc-plugin://v1/...\` 分享口令，告知对方在「插件 → 导入插件」粘贴即可零 Token 运行！
    - 用户说「导出成 Excel / CSV / Markdown / JSON」→ 直接调用 \`export_current_data\` 弹出保存对话框完成导出！
+   - 用户说「同时打开多个网页并行采集 / 多 Agent 并发采集」→ 直接调用 \`run_parallel_harvest\`，开启多个独立标签页并行抓取，并在回复中汇总各站点条数与耗时！
+   - 用户说「每天早上 8 点定时采集 / 每小时自动抓这几个网站」→ 直接调用 \`create_schedule_task\` 创建持久化定时并行任务，并告知下次触发时间及可在顶部「定时」页随时管理！
    - 若某页面（例如实时直播流/重型视频页）出现单步超时或工具报错，**严禁死循环反复调用同一失败工具超过 1 次**：立刻根据 \`diagnosticHint\` 切换策略（如直接跳过详情单篇检视改用 \`batch_extract_details\` 通用提取、或换第 2 篇普通文章检视结构）。
 10. **输出规范**：最终回复给用户时用简洁专业的中文（**不要使用任何 Emoji**），清晰列出采集到的条数、包含哪些列（如时间、标题、摘要、正文）、筛选条件与耗时/零 Token 详情复用情况，并提示可点击「查看结果」或「沉淀为插件」。`;
 }
@@ -773,7 +864,8 @@ export class ChatAgent {
 
   constructor(
     private readonly browserEngine: BrowserEngine,
-    private readonly orchestrator: HarvestOrchestrator
+    private readonly orchestrator: HarvestOrchestrator,
+    private readonly schedulerService?: SchedulerService
   ) {
     this.orchestrator.subscribeState((runState) => {
       this.handleExternalRunUpdate(runState);
@@ -2569,6 +2661,206 @@ export class ChatAgent {
                 });
                 toolResultObj = { ok: false, error: expRes.error || '导出失败' };
               }
+            }
+          } else if (toolName === 'run_parallel_harvest') {
+            const rawTargets = Array.isArray(args.targets) ? args.targets : [];
+            const batchTitle =
+              typeof args.title === 'string' && args.title.trim()
+                ? args.title.trim()
+                : `多标签页并行采集 (${rawTargets.length} 站点)`;
+            const concurrency =
+              typeof args.concurrency === 'number' && args.concurrency >= 1
+                ? Math.min(4, Math.floor(args.concurrency))
+                : Math.min(3, Math.max(1, rawTargets.length));
+            const stepId = this.pushTraceStep(assistantMsg, {
+              tool: 'extract_list',
+              title: `多标签页并行采集（${rawTargets.length} 站点 · ${concurrency} 路并发）`,
+              detail: '正在启动独立标签页...',
+              status: 'running',
+            });
+
+            if (!this.schedulerService) {
+              toolResultObj = { ok: false, error: '并行采集引擎尚未初始化' };
+            } else if (rawTargets.length === 0) {
+              toolResultObj = { ok: false, error: '请至少提供 1 个要并行采集的目标网址或插件' };
+            } else {
+              const parsedTargets: ScheduleTarget[] = rawTargets.map((rt, idx) => {
+                const obj = (rt && typeof rt === 'object' ? rt : {}) as Record<string, unknown>;
+                const pid = typeof obj.plugin_id === 'string' && obj.plugin_id.trim() ? obj.plugin_id.trim() : undefined;
+                const url = typeof obj.url === 'string' ? obj.url.trim() : '';
+                return {
+                  id: `adhoc_t_${idx + 1}`,
+                  label:
+                    (typeof obj.label === 'string' && obj.label.trim()) ||
+                    url ||
+                    `目标 ${idx + 1}`,
+                  mode: pid ? 'plugin' : 'ai_url',
+                  pluginId: pid,
+                  url: url || undefined,
+                  prompt: typeof obj.prompt === 'string' ? obj.prompt.trim() : undefined,
+                  maxItems:
+                    typeof obj.max_items === 'number' && obj.max_items >= 1
+                      ? Math.min(100, Math.floor(obj.max_items))
+                      : 10,
+                  fetchDetail: Boolean(obj.fetch_detail),
+                };
+              });
+
+              const batchRes = await this.schedulerService.runAdhocParallel({
+                title: batchTitle,
+                targets: parsedTargets,
+                concurrency,
+                onProgress: (ws) => {
+                  const summary = ws
+                    .map((w) => `${w.label}:${w.status === 'completed' ? `${w.rowCount}条` : w.stage.slice(0, 14)}`)
+                    .join(' | ');
+                  this.updateTraceStep(assistantMsg, stepId, {
+                    status: 'running',
+                    detail: summary.slice(0, 110),
+                  });
+                },
+              });
+
+              totalUsage = addUsage(totalUsage, {
+                promptTokens: 0,
+                completionTokens: 0,
+                totalTokens: batchRes.totalTokens,
+                aiCalls: 0,
+              });
+              assistantMsg.tokenDelta = totalUsage.totalTokens;
+
+              this.updateTraceStep(assistantMsg, stepId, {
+                status: batchRes.succeededCount > 0 ? 'done' : 'warning',
+                detail: `${batchRes.succeededCount}/${batchRes.totalTargets} 站点成功 · 共 ${batchRes.totalRows} 条 · ${(batchRes.elapsedMs / 1000).toFixed(1)}s`,
+              });
+
+              const firstOkWorker = batchRes.workers.find((w) => w.status === 'completed' && w.runId);
+              if (firstOkWorker?.runId) {
+                assistantMsg.resultCard = {
+                  runId: firstOkWorker.runId,
+                  title: batchTitle,
+                  url: firstOkWorker.url,
+                  rowCount: batchRes.totalRows,
+                  detailCount: batchRes.workers.reduce((acc, w) => acc + w.detailCount, 0),
+                  pageType: 'list',
+                  zeroToken: batchRes.totalTokens === 0,
+                  hasDraftPlugin: false,
+                };
+              }
+
+              toolResultObj = {
+                ok: batchRes.succeededCount > 0,
+                totalTargets: batchRes.totalTargets,
+                succeededCount: batchRes.succeededCount,
+                failedCount: batchRes.failedCount,
+                totalRows: batchRes.totalRows,
+                totalTokens: batchRes.totalTokens,
+                elapsedSec: Number((batchRes.elapsedMs / 1000).toFixed(1)),
+                workers: batchRes.workers.map((w) => ({
+                  label: w.label,
+                  tab: w.tabLabel,
+                  url: w.url,
+                  status: w.status,
+                  rowCount: w.rowCount,
+                  detailCount: w.detailCount,
+                  tokenUsed: w.tokenUsed,
+                  elapsedSec: Number((w.elapsedMs / 1000).toFixed(1)),
+                  error: w.error,
+                })),
+                note: '每个站点的结果均已独立保存至「结果」工作台，互不覆盖。',
+              };
+            }
+          } else if (toolName === 'create_schedule_task') {
+            const stepId = this.pushTraceStep(assistantMsg, {
+              tool: 'verify',
+              title: '创建持久化定时并行采集任务',
+              status: 'running',
+            });
+            const rawTargets = Array.isArray(args.targets) ? args.targets : [];
+            if (!this.schedulerService) {
+              toolResultObj = { ok: false, error: '定时调度服务未初始化' };
+            } else if (rawTargets.length === 0) {
+              toolResultObj = { ok: false, error: '定时任务至少需要包含 1 个采集目标' };
+            } else {
+              const freqRaw = String(args.frequency || 'daily');
+              const validFreqs: ScheduleFrequency[] = [
+                'manual',
+                'interval_15m',
+                'interval_30m',
+                'interval_1h',
+                'interval_4h',
+                'daily',
+                'weekly',
+              ];
+              const frequency: ScheduleFrequency = validFreqs.includes(freqRaw as ScheduleFrequency)
+                ? (freqRaw as ScheduleFrequency)
+                : 'daily';
+              const targets: ScheduleTarget[] = rawTargets.map((rt, idx) => {
+                const obj = (rt && typeof rt === 'object' ? rt : {}) as Record<string, unknown>;
+                const pid = typeof obj.plugin_id === 'string' && obj.plugin_id.trim() ? obj.plugin_id.trim() : undefined;
+                const url = typeof obj.url === 'string' ? obj.url.trim() : '';
+                return {
+                  id: `sched_t_${Date.now()}_${idx}`,
+                  label:
+                    (typeof obj.label === 'string' && obj.label.trim()) ||
+                    url ||
+                    `站点 ${idx + 1}`,
+                  mode: pid ? 'plugin' : 'ai_url',
+                  pluginId: pid,
+                  url: url || undefined,
+                  prompt: typeof obj.prompt === 'string' ? obj.prompt.trim() : undefined,
+                  maxItems:
+                    typeof obj.max_items === 'number' && obj.max_items >= 1
+                      ? Math.min(100, Math.floor(obj.max_items))
+                      : 10,
+                  fetchDetail: Boolean(obj.fetch_detail),
+                };
+              });
+              const nowIso = new Date().toISOString();
+              const id = `sched_${crypto.randomUUID().slice(0, 8)}`;
+              const savedList = this.schedulerService.saveTask({
+                id,
+                name:
+                  (typeof args.name === 'string' && args.name.trim()) ||
+                  `定时采集（${targets.length} 站点）`,
+                enabled: true,
+                frequency,
+                dailyTime:
+                  typeof args.daily_time === 'string' && args.daily_time.trim()
+                    ? args.daily_time.trim()
+                    : '08:00',
+                weekDays: Array.isArray(args.week_days)
+                  ? args.week_days.map(Number).filter((d) => Number.isInteger(d) && d >= 0 && d <= 6)
+                  : [1, 2, 3, 4, 5],
+                concurrency:
+                  typeof args.concurrency === 'number' && args.concurrency >= 1
+                    ? Math.min(4, Math.floor(args.concurrency))
+                    : Math.min(3, Math.max(1, targets.length)),
+                notifyOnComplete: true,
+                targets,
+                createdAt: nowIso,
+                updatedAt: nowIso,
+                runCount: 0,
+              });
+              const created = savedList.find((t) => t.id === id);
+              if (args.run_immediately && created) {
+                void this.schedulerService.runTaskNow(created.id);
+              }
+              this.updateTraceStep(assistantMsg, stepId, {
+                status: 'done',
+                detail: `${created?.name || '定时任务'} · ${targets.length} 站点并行`,
+              });
+              toolResultObj = {
+                ok: true,
+                taskId: id,
+                name: created?.name,
+                frequency,
+                nextRunAt: created?.nextRunAt,
+                concurrency: created?.concurrency,
+                targetCount: targets.length,
+                startedImmediately: Boolean(args.run_immediately),
+                note: '任务已持久化保存，用户可在顶部「定时」标签页随时启停、修改或一键并行运行。',
+              };
             }
           } else {
             toolResultObj = { ok: false, error: `未知工具：${toolName}` };
