@@ -4,9 +4,7 @@ import {
   IconArrowLeft,
   IconArrowRight,
   IconBolt,
-  IconCamera,
   IconCopy,
-  IconCrop,
   IconExternalOpen,
   IconFile,
   IconGlobeStroke,
@@ -423,101 +421,66 @@ export const BrowserStagePane: React.FC<BrowserStagePaneProps> = ({
           />
         </form>
 
-        {/* Stepless Browser Zoom Control (50% - 200%, zero dropdown occlusion) */}
-        <div
-          className={`shrink-0 inline-flex items-center gap-1 rounded-[5px] bg-[#f4f5f5] px-1 h-[26px] ${
-            canOperatePage ? '' : 'opacity-45 pointer-events-none'
-          }`}
-          style={{ border: '1px solid rgba(28, 31, 35, 0.06)' }}
-        >
-          <Tooltip content="缩小 10% (Cmd -)" position="top">
-            <button
-              type="button"
-              onClick={() => adjustZoomStep(-10)}
-              disabled={!canOperatePage || zoomPercent <= 50}
-              aria-label="缩小网页"
-              className="h-5 w-5 inline-flex items-center justify-center rounded-[3px] text-[rgba(28,31,35,0.68)] hover:bg-[rgba(28,31,35,0.08)] disabled:opacity-35 cursor-pointer bg-transparent border-0 p-0"
-            >
-              <IconMinus size="extra-small" />
-            </button>
-          </Tooltip>
+        {/* Stepless Browser Zoom Control (Embedded Browser only; clean Safari-style bar) */}
+        {!isChromeMode && (
+          <div
+            className={`shrink-0 inline-flex items-center gap-1 rounded-[5px] bg-[#f4f5f5] px-1 h-[26px] ${
+              canOperatePage ? '' : 'opacity-45 pointer-events-none'
+            }`}
+            style={{ border: '1px solid rgba(28, 31, 35, 0.06)' }}
+          >
+            <Tooltip content="缩小 10% (Cmd -)" position="top">
+              <button
+                type="button"
+                onClick={() => adjustZoomStep(-10)}
+                disabled={!canOperatePage || zoomPercent <= 50}
+                aria-label="缩小网页"
+                className="h-5 w-5 inline-flex items-center justify-center rounded-[3px] text-[rgba(28,31,35,0.68)] hover:bg-[rgba(28,31,35,0.08)] disabled:opacity-35 cursor-pointer bg-transparent border-0 p-0"
+              >
+                <IconMinus size="extra-small" />
+              </button>
+            </Tooltip>
 
-          <input
-            type="range"
-            min={50}
-            max={200}
-            step={1}
-            value={zoomPercent}
-            disabled={!canOperatePage}
-            onChange={(e) => onSetZoom(Number(e.target.value) / 100)}
-            aria-label="网页缩放比例"
-            className="w-[54px] h-[3px] accent-[#0064fa] cursor-pointer"
-          />
-
-          <Tooltip content="放大 10% (Cmd +)" position="top">
-            <button
-              type="button"
-              onClick={() => adjustZoomStep(10)}
-              disabled={!canOperatePage || zoomPercent >= 200}
-              aria-label="放大网页"
-              className="h-5 w-5 inline-flex items-center justify-center rounded-[3px] text-[rgba(28,31,35,0.68)] hover:bg-[rgba(28,31,35,0.08)] disabled:opacity-35 cursor-pointer bg-transparent border-0 p-0"
-            >
-              <IconPlus size="extra-small" />
-            </button>
-          </Tooltip>
-
-          <Tooltip content="点击重置为 100% (Cmd 0)" position="top">
-            <button
-              type="button"
-              onClick={() => onSetZoom(1.0)}
+            <input
+              type="range"
+              min={50}
+              max={200}
+              step={1}
+              value={zoomPercent}
               disabled={!canOperatePage}
-              className={`min-w-[36px] h-5 px-1 rounded-[3px] text-[11px] font-mono-code tabular-nums cursor-pointer bg-transparent border-0 ${
-                zoomPercent === 100
-                  ? 'text-[rgba(28,31,35,0.62)] hover:bg-[rgba(28,31,35,0.06)]'
-                  : 'text-[#0064fa] font-semibold bg-[rgba(0,100,250,0.08)] hover:bg-[rgba(0,100,250,0.14)]'
-              }`}
-            >
-              {zoomPercent}%
-            </button>
-          </Tooltip>
-        </div>
+              onChange={(e) => onSetZoom(Number(e.target.value) / 100)}
+              aria-label="网页缩放比例"
+              className="w-[54px] h-[3px] accent-[#0064fa] cursor-pointer"
+            />
 
-        <Button
-          size="small"
-          theme={regionCaptureActive ? 'solid' : 'light'}
-          type="primary"
-          icon={<IconCrop size="small" />}
-          disabled={!canOperatePage}
-          style={{ flexShrink: 0 }}
-          onClick={regionCaptureActive ? onCancelRegionCapture : onStartRegionCapture}
-        >
-          {regionCaptureActive
-            ? '框选中'
-            : isChromeMode
-              ? '框选 Chrome 区域'
-              : '框选截图'}
-        </Button>
+            <Tooltip content="放大 10% (Cmd +)" position="top">
+              <button
+                type="button"
+                onClick={() => adjustZoomStep(10)}
+                disabled={!canOperatePage || zoomPercent >= 200}
+                aria-label="放大网页"
+                className="h-5 w-5 inline-flex items-center justify-center rounded-[3px] text-[rgba(28,31,35,0.68)] hover:bg-[rgba(28,31,35,0.08)] disabled:opacity-35 cursor-pointer bg-transparent border-0 p-0"
+              >
+                <IconPlus size="extra-small" />
+              </button>
+            </Tooltip>
 
-        <Tooltip
-          content={
-            isChromeMode
-              ? '截取 Chrome 画面到右侧对话'
-              : '截取当前画面到右侧对话'
-          }
-          position="top"
-        >
-          <Button
-            size="small"
-            theme="borderless"
-            type="tertiary"
-            icon={<IconCamera />}
-            loading={isCapturingViewport}
-            disabled={!canOperatePage}
-            style={{ flexShrink: 0 }}
-            onClick={onCaptureViewport}
-            aria-label={isChromeMode ? '截取 Chrome 画面' : '截屏'}
-          />
-        </Tooltip>
+            <Tooltip content="点击重置为 100% (Cmd 0)" position="top">
+              <button
+                type="button"
+                onClick={() => onSetZoom(1.0)}
+                disabled={!canOperatePage}
+                className={`min-w-[36px] h-5 px-1 rounded-[3px] text-[11px] font-mono-code tabular-nums cursor-pointer bg-transparent border-0 ${
+                  zoomPercent === 100
+                    ? 'text-[rgba(28,31,35,0.62)] hover:bg-[rgba(28,31,35,0.06)]'
+                    : 'text-[#0064fa] font-semibold bg-[rgba(0,100,250,0.08)] hover:bg-[rgba(0,100,250,0.14)]'
+                }`}
+              >
+                {zoomPercent}%
+              </button>
+            </Tooltip>
+          </div>
+        )}
 
         {isChromeMode && (
           <Button
@@ -528,7 +491,7 @@ export const BrowserStagePane: React.FC<BrowserStagePaneProps> = ({
             style={{ flexShrink: 0 }}
             onClick={onActivateChromeApp}
           >
-            切到 Chrome 窗口
+            切到 Chrome
           </Button>
         )}
       </div>
@@ -626,6 +589,17 @@ export const BrowserStagePane: React.FC<BrowserStagePaneProps> = ({
                     v{engineStatus.extensionVersion}
                   </span>
                 )}
+                {engineStatus.extensionVersion &&
+                  engineStatus.extensionVersion !== '1.0.4' && (
+                    <Tooltip
+                      content="已在本地更新至 v1.0.4（彻底修复重型直播/新闻页超时），前往 chrome://extensions 点刷新图标即可生效"
+                      position="top"
+                    >
+                      <Tag size="small" color="amber" type="light">
+                        可刷新至 v1.0.4
+                      </Tag>
+                    </Tooltip>
+                  )}
                 <span className="font-mono-code text-[11.5px] text-[rgba(28,31,35,0.42)]">
                   127.0.0.1:{engineStatus.port}
                 </span>
@@ -634,7 +608,7 @@ export const BrowserStagePane: React.FC<BrowserStagePaneProps> = ({
               <div className="flex items-center gap-1.5 shrink-0">
                 <Button
                   size="small"
-                  theme="borderless"
+                  theme="light"
                   type="tertiary"
                   icon={<IconRefresh size="small" />}
                   loading={isRefreshingPreview}
@@ -642,17 +616,6 @@ export const BrowserStagePane: React.FC<BrowserStagePaneProps> = ({
                   onClick={onRefreshChromePreview}
                 >
                   刷新预览
-                </Button>
-                <Button
-                  size="small"
-                  theme="light"
-                  type="tertiary"
-                  icon={<IconCamera size="small" />}
-                  loading={isCapturingViewport}
-                  disabled={!hasRealPage}
-                  onClick={onCaptureViewport}
-                >
-                  截取 Chrome 画面
                 </Button>
               </div>
             </div>
@@ -719,27 +682,9 @@ export const BrowserStagePane: React.FC<BrowserStagePaneProps> = ({
                       : '当前 Chrome 处于空白页或系统页，请打开目标网站或使用上方快捷入口'}
                   </div>
                   {hasRealPage ? (
-                    <div className="flex items-center gap-2">
-                      <Button
-                        size="small"
-                        theme="light"
-                        type="primary"
-                        icon={<IconRefresh size="small" />}
-                        loading={isRefreshingPreview}
-                        onClick={onRefreshChromePreview}
-                      >
-                        刷新画面预览
-                      </Button>
-                      <Button
-                        size="small"
-                        theme="borderless"
-                        type="tertiary"
-                        icon={<IconExternalOpen size="small" />}
-                        onClick={onActivateChromeApp}
-                      >
-                        切到 Chrome 窗口
-                      </Button>
-                    </div>
+                    <span className="text-[12px] text-[rgba(28,31,35,0.46)]">
+                      点击上方「刷新预览」查看缩略图，或在右侧直接告诉 AI 采集需求
+                    </span>
                   ) : (
                     <div className="flex items-center gap-2">
                       {QUICK_SITES.map((site) => (

@@ -4,6 +4,7 @@ import {
   IconAlertTriangle,
   IconArticle,
   IconBox,
+  IconCamera,
   IconCheckChoiceStroked,
   IconCheckCircleStroked,
   IconChevronDown,
@@ -215,6 +216,7 @@ interface AgentChatPaneProps {
   runState: HarvestRunState | null;
   pendingImages: ChatImageAttachment[];
   regionCaptureActive: boolean;
+  isCapturingViewport?: boolean;
   isSending: boolean;
   isHealing: boolean;
   hasRealPage: boolean;
@@ -233,6 +235,7 @@ interface AgentChatPaneProps {
   onPreviewImage: (image: ChatImageAttachment) => void;
   onStartRegionCapture: () => void;
   onCancelRegionCapture: () => void;
+  onCaptureViewport?: () => void;
   onResumeHuman: () => void;
   onStopHarvest: () => void;
   onViewResult: (runId: string) => void;
@@ -619,6 +622,7 @@ export const AgentChatPane: React.FC<AgentChatPaneProps> = ({
   runState,
   pendingImages,
   regionCaptureActive,
+  isCapturingViewport = false,
   isSending,
   isHealing,
   hasRealPage,
@@ -637,6 +641,7 @@ export const AgentChatPane: React.FC<AgentChatPaneProps> = ({
   onPreviewImage,
   onStartRegionCapture,
   onCancelRegionCapture,
+  onCaptureViewport,
   onResumeHuman,
   onStopHarvest,
   onViewResult,
@@ -1776,30 +1781,49 @@ export const AgentChatPane: React.FC<AgentChatPaneProps> = ({
           onChange={(e) => void handleFileChange(e)}
         />
 
-        {/* Bottom Action Row */}
+        {/* Bottom Action Row (Single unified home for visual attachments — zero toolbar duplication) */}
         <div className="mt-2 flex items-center justify-between gap-2">
-          <div className="flex items-center gap-1">
-            <Button
-              size="small"
-              theme={regionCaptureActive ? 'light' : 'borderless'}
-              type={regionCaptureActive ? 'primary' : 'tertiary'}
-              icon={<IconCrop size="small" />}
-              disabled={!hasRealPage}
-              onClick={
-                regionCaptureActive ? onCancelRegionCapture : onStartRegionCapture
-              }
-            >
-              框选网页
-            </Button>
-            <Button
-              size="small"
-              theme="borderless"
-              type="tertiary"
-              icon={<IconImage size="small" />}
-              onClick={() => fileInputRef.current?.click()}
-            >
-              上传图片
-            </Button>
+          <div className="flex items-center gap-0.5">
+            <Tooltip content="框选当前网页区域并绑定 DOM 结构" position="topLeft">
+              <Button
+                size="small"
+                theme={regionCaptureActive ? 'light' : 'borderless'}
+                type={regionCaptureActive ? 'primary' : 'tertiary'}
+                icon={<IconCrop size="small" />}
+                disabled={!hasRealPage}
+                onClick={
+                  regionCaptureActive ? onCancelRegionCapture : onStartRegionCapture
+                }
+              >
+                框选
+              </Button>
+            </Tooltip>
+            {onCaptureViewport && (
+              <Tooltip content="截取当前网页整屏画面发给 AI" position="top">
+                <Button
+                  size="small"
+                  theme="borderless"
+                  type="tertiary"
+                  icon={<IconCamera size="small" />}
+                  loading={isCapturingViewport}
+                  disabled={!hasRealPage}
+                  onClick={onCaptureViewport}
+                >
+                  截屏
+                </Button>
+              </Tooltip>
+            )}
+            <Tooltip content="上传本地图片参考" position="top">
+              <Button
+                size="small"
+                theme="borderless"
+                type="tertiary"
+                icon={<IconImage size="small" />}
+                onClick={() => fileInputRef.current?.click()}
+              >
+                图片
+              </Button>
+            </Tooltip>
           </div>
 
           {isBusy ? (

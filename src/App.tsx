@@ -24,7 +24,6 @@ import { BrowserStagePane } from './components/BrowserStagePane';
 import { ResultStagePane } from './components/ResultStagePane';
 import { PluginCenterView } from './components/PluginCenterView';
 import { AgentChatPane } from './components/AgentChatPane';
-import { HistoryView } from './components/HistoryView';
 import { SettingsView } from './components/SettingsView';
 import { PackagePluginModal } from './components/PackagePluginModal';
 import { ImportPluginJsonModal } from './components/ImportPluginJsonModal';
@@ -125,7 +124,6 @@ export const App: React.FC = () => {
   }, []);
 
   // All Modals & SideSheets (strictly tracked for WebContentsView anti-occlusion)
-  const [showHistorySheet, setShowHistorySheet] = useState(false);
   const [showSettingsSheet, setShowSettingsSheet] = useState(false);
   const [packagingDraft, setPackagingDraft] = useState<WebHarvesterPlugin | null>(null);
   const [showImportJsonModal, setShowImportJsonModal] = useState(false);
@@ -246,7 +244,6 @@ export const App: React.FC = () => {
       }
 
       if (prevStatus !== 'paused_human' && nextState.status === 'paused_human') {
-        setShowHistorySheet(false);
         setShowSettingsSheet(false);
         setActiveView('browser');
         pushToast(
@@ -357,8 +354,7 @@ export const App: React.FC = () => {
     : hasRealPage;
 
   const hasAnyModalOpen = Boolean(
-    showHistorySheet ||
-      showSettingsSheet ||
+    showSettingsSheet ||
       packagingDraft ||
       showImportJsonModal ||
       enrichModalOpen ||
@@ -1004,40 +1000,6 @@ export const App: React.FC = () => {
     [pushToast]
   );
 
-  // History callbacks (inside SideSheet)
-  const handleOpenHistoryItem = useCallback((item: HarvestHistoryItem) => {
-    setReadingDetail(null);
-    setSelectedResultRunId(item.runId);
-    setShowHistorySheet(false);
-    setActiveView('result');
-  }, []);
-
-  const handleRerunHistoryItem = useCallback(
-    (item: HarvestHistoryItem) => {
-      setShowHistorySheet(false);
-      handleNavigateBrowser(item.url);
-    },
-    [handleNavigateBrowser]
-  );
-
-  const handleDeleteHistoryItem = useCallback(
-    async (runId: string) => {
-      const api = window.harvesterAPI;
-      if (!api) return;
-      const updated = await api.deleteHistory(runId);
-      setHistory(updated);
-      if (harvestState?.runId === runId) {
-        setHarvestState(null);
-        prevStatusRef.current = 'idle';
-      }
-      if (selectedResultRunId === runId) {
-        setSelectedResultRunId(null);
-      }
-      pushToast('info', '已删除记录');
-    },
-    [harvestState?.runId, pushToast, selectedResultRunId]
-  );
-
   // Settings callbacks (inside SideSheet)
   const handleSaveSettings = useCallback(
     async (patch: Partial<AppSettings>) => {
@@ -1205,10 +1167,6 @@ export const App: React.FC = () => {
         engineMode={engineStatus.mode}
         chromeConnected={engineStatus.connected}
         onChangeEngineMode={(mode) => void handleChangeEngineMode(mode)}
-        onOpenHistory={() => {
-          void refreshHistory();
-          setShowHistorySheet(true);
-        }}
         onOpenSettings={() => setShowSettingsSheet(true)}
         disableDrag={hasAnyModalOpen}
       />
@@ -1291,6 +1249,7 @@ export const App: React.FC = () => {
           runState={harvestState}
           pendingImages={pendingImages}
           regionCaptureActive={regionCaptureActive}
+          isCapturingViewport={isCapturingViewport}
           isSending={isSendingChat}
           isHealing={isHealing}
           hasRealPage={canOperateBrowser}
@@ -1309,6 +1268,7 @@ export const App: React.FC = () => {
           onPreviewImage={setPreviewImage}
           onStartRegionCapture={handleStartRegionCapture}
           onCancelRegionCapture={handleCancelRegionCapture}
+          onCaptureViewport={() => void handleCaptureViewport()}
           onResumeHuman={handleResumeHuman}
           onStopHarvest={handleStopHarvest}
           onViewResult={(runId) => void handleViewResultFromChat(runId)}
@@ -1316,31 +1276,6 @@ export const App: React.FC = () => {
           onHealPlugin={(pluginId, url) => void handleHealPlugin(pluginId, url)}
         />
       </div>
-
-      {/* History SideSheet */}
-      <SideSheet
-        title="采集历史"
-        visible={showHistorySheet}
-        onCancel={() => setShowHistorySheet(false)}
-        width={760}
-        bodyStyle={{ padding: '16px 20px' }}
-      >
-        <HistoryView
-          history={history}
-          embedded
-          onOpenHistoryItem={handleOpenHistoryItem}
-          onPackageHistoryPlugin={(draft) => {
-            setShowHistorySheet(false);
-            setPackagingDraft(draft);
-          }}
-          onRerunHistoryItem={handleRerunHistoryItem}
-          onDeleteHistoryItem={handleDeleteHistoryItem}
-          onGoToHarvestHome={() => {
-            setShowHistorySheet(false);
-            setActiveView('browser');
-          }}
-        />
-      </SideSheet>
 
       {/* Settings SideSheet */}
       <SideSheet

@@ -1,6 +1,6 @@
 import React from 'react';
 import { Button, Radio, RadioGroup, Tooltip } from '@douyinfe/semi-ui-19';
-import { IconHistory, IconSetting } from '@douyinfe/semi-icons';
+import { IconSetting } from '@douyinfe/semi-icons';
 import type { BrowserEngineMode, HarvestStatus } from '@shared/types';
 import type { MainView } from './types';
 
@@ -10,11 +10,12 @@ interface TopBarProps {
   harvestStatus: HarvestStatus;
   resultCount: number;
   pluginCount: number;
+  scheduleCount?: number;
+  scheduleRunning?: boolean;
   hasApiKey: boolean;
   engineMode: BrowserEngineMode;
   chromeConnected: boolean;
   onChangeEngineMode: (mode: BrowserEngineMode) => void;
-  onOpenHistory: () => void;
   onOpenSettings: () => void;
   disableDrag?: boolean;
 }
@@ -25,11 +26,12 @@ export const TopBar: React.FC<TopBarProps> = ({
   harvestStatus,
   resultCount,
   pluginCount,
+  scheduleCount = 0,
+  scheduleRunning = false,
   hasApiKey,
   engineMode,
   chromeConnected,
   onChangeEngineMode,
-  onOpenHistory,
   onOpenSettings,
   disableDrag = false,
 }) => {
@@ -113,17 +115,6 @@ export const TopBar: React.FC<TopBarProps> = ({
         <div className="h-4 w-[1px] bg-[rgba(28,31,35,0.1)]" />
 
         <div className="flex items-center gap-1">
-          <Tooltip content="历史记录" position="bottomRight">
-            <Button
-              theme="borderless"
-              type="tertiary"
-              size="small"
-              icon={<IconHistory />}
-              onClick={onOpenHistory}
-              aria-label="历史记录"
-            />
-          </Tooltip>
-
           <Tooltip
             content={hasApiKey ? '设置' : '设置（未配置 API Key）'}
             position="bottomRight"
