@@ -1,0 +1,2457 @@
+import { BrowserWindow } from 'electron';
+import crypto from 'node:crypto';
+import type {
+  AgentChatMessage,
+  AgentTraceStep,
+  BrowserEngineMode,
+  ChatSession,
+  ChatSessionSummary,
+  ChatSessionsState,
+  HarvestRunState,
+  PluginDetailRule,
+  PluginExtractRule,
+  PluginFieldRule,
+  PluginPaginationRule,
+  PluginPreAction,
+  PluginRowFilter,
+  SendChatMessageRequest,
+  TokenUsage,
+  WebHarvesterPlugin,
+} from '@shared/types';
+import { IPC_CHANNELS } from '@shared/ipc';
+import { findMatchingPlugins } from '@shared/pluginSchema';
+import {
+  BrowserEngine,
+  formatLocalDateYMD,
+  normalizeTargetUrl,
+} from './browserEngine';
+import {
+  detectLinkFieldKey,
+  HarvestOrchestrator,
+} from './harvestOrchestrator';
+import {
+  callHarnessStep,
+  refineRowsWithAi,
+  toImageDataUrl,
+  type HarnessMessage,
+  type HarnessToolDefinition,
+} from './aiClient';
+import { localStore } from './store';
+
+const MAX_HARNESS_STEPS = 16;
+
+function cloneMessages(messages: AgentChatMessage[]): AgentChatMessage[] {
+  return JSON.parse(JSON.stringify(messages)) as AgentChatMessage[];
+}
+
+function addUsage(a: TokenUsage, b: TokenUsage): TokenUsage {
+  return {
+    promptTokens: a.promptTokens + (b.promptTokens || 0),
+    completionTokens: a.completionTokens + (b.completionTokens || 0),
+    totalTokens: a.totalTokens + (b.totalTokens || 0),
+    aiCalls: a.aiCalls + (b.aiCalls || 0),
+  };
+}
+
+function extractFirstUrlFromText(text: string): string | undefined {
+  const match = (text || '').match(/https?:\/\/[^\s"'<>，。；！？、）)]+/i);
+  return match?.[0];
+}
+
+function safeJsonParse(raw: string): Record<string, unknown> {
+  if (!raw || !raw.trim()) return {};
+  try {
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' ? (parsed as Record<string, unknown>) : {};
+  } catch {
+    return {};
+  }
+}
+
+/**
+ * Keep at most `maxImages` most recent multimodal user image messages to avoid token bloat.
+ */
+function pruneOldScreenshots(
+  messages: HarnessMessage[],
+  maxImages = 2
+): HarnessMessage[] {
+  const imageMsgIndices: number[] = [];
+  messages.forEach((m, idx) => {
+    if (
+      m.role === 'user' &&
+      Array.isArray(m.content) &&
+      m.content.some((p) => p && typeof p === 'object' && p.type === 'image_url')
+    ) {
+      imageMsgIndices.push(idx);
+    }
+  });
+  if (imageMsgIndices.length <= maxImages) return messages;
+  const keepSet = new Set(imageMsgIndices.slice(-maxImages));
+  return messages.map((m, idx) => {
+    if (m.role !== 'user' || !Array.isArray(m.content) || keepSet.has(idx)) return m;
+    const textOnly = m.content
+      .filter((p) => p && typeof p === 'object' && p.type === 'text' && typeof p.text === 'string')
+      .map((p) => String(p.text))
+      .join('\n');
+    return { role: 'user', content: textOnly || '（较早页面的截图已自动省略）' };
+  });
+}
+
+/**
+ * Compact older large snapshot tool results (keep only the latest `keepLatest` full snapshot JSON)
+ * to save 70%+ prompt tokens across multi-step tool-calling loops.
+ */
+function pruneOldToolSnapshots(
+  messages: HarnessMessage[],
+  keepLatest = 1
+): HarnessMessage[] {
+  const snapshotToolIndices: number[] = [];
+  messages.forEach((m, idx) => {
+    if (m.role !== 'tool' || typeof m.content !== 'string' || m.content.length <= 1500) {
+      return;
+    }
+    if (
+      m.content.includes('"interactiveElements"') ||
+      m.content.includes('"bodyTextSample"') ||
+      m.content.includes('"candidateLists"')
+    ) {
+      snapshotToolIndices.push(idx);
+    }
+  });
+
+  if (snapshotToolIndices.length <= keepLatest) return messages;
+  const keepSet = new Set(snapshotToolIndices.slice(-keepLatest));
+
+  return messages.map((m, idx) => {
+    if (m.role !== 'tool' || keepSet.has(idx) || !snapshotToolIndices.includes(idx)) {
+      return m;
+    }
+    try {
+      const parsed = JSON.parse(m.content) as { url?: string; title?: string };
+      return {
+        ...m,
+        content: JSON.stringify({
+          url: parsed.url || '',
+          title: parsed.title || '',
+          note: '历史页面快照已折叠，如需最新状态请重新 take_snapshot',
+        }),
+      };
+    } catch {
+      return {
+        ...m,
+        content: JSON.stringify({
+          note: '历史页面快照已折叠，如需最新状态请重新 take_snapshot',
+        }),
+      };
+    }
+  });
+}
+
+const HARNESS_TOOLS: HarnessToolDefinition[] = [
+  {
+    type: 'function',
+    function: {
+      name: 'take_snapshot',
+      description:
+        '观察当前左侧浏览器中的网页，返回当前 URL、标题、本地今日日期、最多 90 个高价值可交互元素（带 uid，如顶栏频道链接、Tab、折叠“展开”按钮、搜索框）、重复列表候选 candidateLists、翻页按钮候选、正文候选、前景弹窗、评论区候选、内层滚动容器与登录/验证障碍信号，并在开启视觉模式时附带当前实时截图。',
+      parameters: {
+        type: 'object',
+        properties: {
+          include_screenshot: {
+            type: 'boolean',
+            description: '是否附带当前网页截图给视觉模型查看，默认 true',
+          },
+        },
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'inspect_dom',
+      description:
+        '只读 DOM 显微镜与自诊断工具（支持穿透开放 Shadow DOM、检测 iframe 子文档、干跑测试 CSS 选择器、按关键词定位区域，并可自动滚入视口等待 950ms 触发底部懒加载 AJAX）。当你怀疑选择器不准、提取结果为 0、页面评论区在底部懒加载或藏在 iframe/Shadow DOM 中时，务必调用此工具亲自排查真实 DOM 并查看 childRepeatedSelectors，自主修复规则后再重试！',
+      parameters: {
+        type: 'object',
+        properties: {
+          selector: {
+            type: 'string',
+            description: '要探测或干跑验证的 CSS 选择器（例如 "#post_comm"、"table.comment-tree"、".comment-item"）',
+          },
+          search_text: {
+            type: 'string',
+            description: '按可见文本关键词定位对应 DOM 区域（例如 "评论"、"Comments"、"热评"）',
+          },
+          scroll_into_view: {
+            type: 'boolean',
+            description: '是否将首个命中元素滚入视口并等待 950ms 触发懒加载（默认 true）',
+          },
+          include_iframes: {
+            type: 'boolean',
+            description: '是否同时检测页面中的 iframe 子文档（默认 true）',
+          },
+          max_matches: {
+            type: 'integer',
+            description: '最多返回多少条匹配详情（1~8），默认 4',
+          },
+        },
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'navigate',
+      description: '让左侧真实浏览器打开指定网址，等待页面加载完成。',
+      parameters: {
+        type: 'object',
+        properties: {
+          url: { type: 'string', description: '完整的 https:// 目标网址' },
+        },
+        required: ['url'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'click_element',
+      description:
+        '按 take_snapshot 返回的 uid 真实点击网页上的频道链接、分类 Tab、排序按钮或“展开/展开全文”按钮。若页面跳转会自动等待加载稳定。',
+      parameters: {
+        type: 'object',
+        properties: {
+          uid: { type: 'string', description: 'take_snapshot 返回的元素 uid，如 "e3"' },
+          label: { type: 'string', description: '该按钮/链接的文字说明，如 "中国" 或 "展开"' },
+          record_as_pre_action: {
+            type: 'boolean',
+            description:
+              '是否将该点击录制为前置动作写入 0-Token 插件（切换频道/点展开建议设为 true，默认 true）',
+          },
+        },
+        required: ['uid'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'fill_input',
+      description: '向 take_snapshot 返回的输入框 uid 输入文本，并可选择回车提交搜索。',
+      parameters: {
+        type: 'object',
+        properties: {
+          uid: { type: 'string', description: '输入框 uid' },
+          text: { type: 'string', description: '要输入的文本' },
+          submit: { type: 'boolean', description: '输入后是否回车提交，默认 true' },
+          record_as_pre_action: {
+            type: 'boolean',
+            description: '是否录制为插件前置动作，默认 true',
+          },
+        },
+        required: ['uid', 'text'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'scroll_page',
+      description:
+        '平滑上下滚动当前网页或前景弹窗/评论区的内层滚动容器，以加载懒加载内容或更多评论。如页面存在前景弹窗（如小红书笔记弹窗 .note-scroller），不传 selector 也会自动优先滚动该内层容器而非背景页！',
+      parameters: {
+        type: 'object',
+        properties: {
+          direction: { type: 'string', enum: ['down', 'up'], description: '滚动方向' },
+          times: { type: 'integer', description: '滚动屏数（1~5），默认 2' },
+          selector: {
+            type: 'string',
+            description: '可选：指定要滚动的内层容器 CSS 选择器（来自 take_snapshot 的 scrollableContainers 或 commentsCandidate.scrollContainerSelector）',
+          },
+          to_bottom: {
+            type: 'boolean',
+            description: '可选：设为 true 时直接平滑滚动到页面/容器最底部（非常适合触发文章底部的懒加载评论区）',
+          },
+        },
+        required: ['direction'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'extract_list',
+      description:
+        '用声明式 CSS 规则提取当前页面（及可选多页）的列表数据，并执行本地 0-Token 行级过滤（row_filters，如 is_today、includes）。会返回过滤前后条数及前 5 条真实样例供你亲自核对质量！',
+      parameters: {
+        type: 'object',
+        properties: {
+          site_title: { type: 'string', description: '简短清晰的站点/任务中文名称（用于插件命名）' },
+          summary: { type: 'string', description: '一句话说明本次采集目标' },
+          item_selector: { type: 'string', description: '命中每一条列表项/卡片的稳定 CSS 选择器' },
+          fields: {
+            type: 'array',
+            description:
+              '要提取的字段列表。如果后续要抓详情正文/摘要，务必包含指向详情页的绝对链接字段（attr="href", transform="absolute_url"）！',
+            items: {
+              type: 'object',
+              properties: {
+                key: { type: 'string', description: '字段英文 key，如 time / title / url / summary' },
+                label: { type: 'string', description: '中文显示列名，如 时间 / 标题 / 原文链接 / 摘要' },
+                selector: {
+                  type: 'string',
+                  description:
+                    '相对于 item_selector 的子选择器，元素本身用 ":self"；若某字段位于相邻下一个兄弟行（如双行表格 tr.athing 的下一行 tr），可用 "+ <子选择器>"（如 "+ a[href*=\'item?id=\']"）',
+                },
+                attr: { type: 'string', description: 'text | href | src | title | alt | class 或任意只读属性' },
+                transform: {
+                  type: 'string',
+                  enum: ['trim', 'number', 'absolute_url', 'collapse_whitespace'],
+                },
+              },
+              required: ['key', 'label', 'selector'],
+            },
+          },
+          row_filters: {
+            type: 'array',
+            description:
+              '本地 0-Token 筛选条件。用户要“今天”时务必加 { field: "时间字段或*", operator: "is_today" }；要按分类/关键词筛选时加 includes / not_includes。',
+            items: {
+              type: 'object',
+              properties: {
+                field: { type: 'string', description: '字段 key，或 "*" 表示匹配整行所有字段（含链接中的日期/频道路径）' },
+                operator: {
+                  type: 'string',
+                  enum: ['includes', 'not_includes', 'regex', 'is_today', 'not_empty'],
+                },
+                value: { type: 'string', description: 'includes / not_includes / regex 时的匹配值' },
+              },
+              required: ['field', 'operator'],
+            },
+          },
+          pagination: {
+            type: 'object',
+            properties: {
+              type: { type: 'string', enum: ['none', 'click', 'scroll'] },
+              next_selector: { type: 'string', description: 'click 翻页时的下一页选择器' },
+            },
+          },
+          max_items: {
+            type: 'integer',
+            description:
+              '可选：若用户明确指定了采集条数（如“前 20 条”“前 10 篇”），务必传入该数字，列表结果与 0-Token 插件都会精准保留前 N 条，不留多余空行',
+          },
+          max_pages: { type: 'integer', description: '最多采集页数（1~15），默认 1' },
+        },
+        required: ['item_selector', 'fields'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'open_and_inspect_detail',
+      description:
+        '打开当前已筛选列表中的第 row_index（默认 0，即第 1 篇）篇详情页，并返回该详情页的完整交互快照（含前景弹窗 activeModal、折叠“展开”按钮 expandButtons、正文容器 articleCandidate、评论区结构 commentsCandidate、内层滚动容器 scrollableContainers 及实时截图）。当用户需要摘要、正文或评论时，务必先用此工具检查第 1 篇详情页结构！',
+      parameters: {
+        type: 'object',
+        properties: {
+          row_index: { type: 'integer', description: '要打开检查的行索引，默认 0' },
+          link_field_key: { type: 'string', description: '详情链接字段 key（可选，自动识别）' },
+        },
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'batch_extract_details',
+      description:
+        '确定详情页提取规则后，对当前已筛选的目标列表批量纯本地 0-Token 提取全部详情页的摘要、正文、时间以及评论区（自动滚动评论面板并点击“展开回复”）。返回完成篇数、评论总数与真实样例供核验！',
+      parameters: {
+        type: 'object',
+        properties: {
+          link_field_key: { type: 'string', description: '详情链接字段 key（可选，自动识别）' },
+          expand_button_text: {
+            type: 'string',
+            description: '详情页提取前需要先点击的折叠按钮文字（如 "展开"、"展开全文"），将在每篇详情页自动点击并沉淀入插件',
+          },
+          expand_selector: {
+            type: 'string',
+            description: '可选：折叠按钮的 CSS 选择器（与 expand_button_text 配合）',
+          },
+          summary_selector: {
+            type: 'string',
+            description: '详情页摘要/AI摘要容器的 CSS 选择器（可选，不填也会自动智能探测或从导语生成）',
+          },
+          content_selector: {
+            type: 'string',
+            description: '详情页正文主容器的 CSS 选择器（强烈建议填稳定选择器，不含导航和推荐区）',
+          },
+          date_selector: {
+            type: 'string',
+            description:
+              '详情页发布时间选择器（如 "div.published time"）。若用户要求发布时间且列表页没有或不够精确（如缺时分），务必传入此选择器，系统会自动新建/升级「发布时间」列！',
+          },
+          author_selector: {
+            type: 'string',
+            description: '详情页作者选择器（可选，传入后若表格无作者列会自动新建「作者」列）',
+          },
+          remove_selectors: {
+            type: 'array',
+            items: { type: 'string' },
+            description: '需要从正文容器中剔除的广告/分享/相关推荐等无关选择器',
+          },
+          want_summary: {
+            type: 'boolean',
+            description: '是否输出独立的「摘要」列，用户提到“摘要”时设为 true',
+          },
+          want_comments: {
+            type: 'boolean',
+            description:
+              '是否同时采集每篇详情页的评论区（输出「评论数」「评论内容」列，自动滚动评论面板并点击展开回复）。用户提到“评论/回复/留言”时务必设为 true！',
+          },
+          comment_container_selector: {
+            type: 'string',
+            description: '可选：评论区总容器选择器（来自 commentsCandidate.containerSelector，不填也会自动探测）',
+          },
+          comment_item_selector: {
+            type: 'string',
+            description: '可选：单条评论元素选择器（如 ".comment-item"，不填也会自动探测）',
+          },
+          comment_author_selector: {
+            type: 'string',
+            description: '可选：评论人昵称选择器（相对单条评论）',
+          },
+          comment_content_selector: {
+            type: 'string',
+            description: '可选：评论正文选择器（相对单条评论）',
+          },
+          comment_time_selector: {
+            type: 'string',
+            description: '可选：评论时间/IP归属地选择器（相对单条评论）',
+          },
+          comment_likes_selector: {
+            type: 'string',
+            description: '可选：评论点赞数选择器（相对单条评论）',
+          },
+          comment_scroll_selector: {
+            type: 'string',
+            description: '可选：评论面板内层滚动容器选择器（如 ".note-scroller"，不填也会自动探测）',
+          },
+          comment_scroll_times: {
+            type: 'integer',
+            description: '可选：每篇详情页评论区向下滚动加载次数（0~6），默认 2',
+          },
+          expand_replies_selector: {
+            type: 'string',
+            description: '可选：展开二级回复按钮的 CSS 选择器（来自 commentsCandidate.expandRepliesSelector）',
+          },
+          expand_replies_text: {
+            type: 'string',
+            description: '可选：展开二级回复按钮文字关键词（如 "展开" / "条回复"）',
+          },
+          max_comments: {
+            type: 'integer',
+            description: '可选：每篇最多采集评论条数（1~100），默认 20',
+          },
+          max_items: {
+            type: 'integer',
+            description: '最多提取多少篇详情（默认 10 篇、上限 30 篇；若用户明确指定篇数则按用户要求）',
+          },
+        },
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'request_switch_to_chrome',
+      description:
+        '当当前处于内置浏览器 (embedded) 模式且遇到强风控拦截（如「访问暂时受限」「Access Denied」「我不是机器人」「DataDome」「Cloudflare」「Please enable JS」、0 交互控件空白验证页）或需要复用用户日常 Chrome 登录态时调用。会弹窗请用户一键允许切换至本机真实 Chrome；用户点击允许后自动完成切换并打开/复用目标网页，你随后立即重新 take_snapshot 继续采集。',
+      parameters: {
+        type: 'object',
+        properties: {
+          reason: {
+            type: 'string',
+            description:
+              '用简明通俗的中文告诉用户为什么建议切换本机 Chrome（例如「当前网站在内置浏览器中显示访问暂时受限，切换到你日常使用的本机 Chrome 可正常加载页面」）',
+          },
+          target_url: {
+            type: 'string',
+            description:
+              '目标网页的完整 https:// 网址（可选；若用户本机 Chrome 已停留在目标页面则自动复用，否则自动打开）',
+          },
+        },
+        required: ['reason'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'ask_human',
+      description:
+        '当页面出现扫码登录、人机滑块验证、或用户明确要求“先让我登录后再采”时调用。会立刻暂停并弹出桌面系统通知，等用户在左侧浏览器操作完点「我已完成，继续」后再恢复执行！',
+      parameters: {
+        type: 'object',
+        properties: {
+          reason: {
+            type: 'string',
+            description: '用简明中文告诉用户需要在左侧浏览器完成什么操作',
+          },
+        },
+        required: ['reason'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'run_installed_plugin',
+      description:
+        '仅当目标网址和用户需求完全匹配某个已安装的本地零 Token 插件（且用户没有要求新过滤条件、新字段或局部框选）时，直接以 0 Token 运行该插件。',
+      parameters: {
+        type: 'object',
+        properties: {
+          plugin_id: { type: 'string', description: '已安装插件 ID' },
+          url: { type: 'string', description: '目标网址（可选）' },
+          max_pages: { type: 'integer', description: '最多页数（可选）' },
+          fetch_detail: { type: 'boolean', description: '是否同时采详情正文（可选）' },
+          detail_max_items: { type: 'integer', description: '最多详情篇数（可选）' },
+        },
+        required: ['plugin_id'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'extract_single_article',
+      description:
+        '当当前页面本身就是单篇文章/文档详情页（而非列表页）时，直接提取标题、时间、摘要和完整 Markdown 正文并沉淀为文章型插件。',
+      parameters: {
+        type: 'object',
+        properties: {
+          site_title: { type: 'string', description: '文章/站点名称' },
+          title_selector: { type: 'string' },
+          date_selector: { type: 'string' },
+          author_selector: { type: 'string' },
+          summary_selector: { type: 'string' },
+          content_selector: { type: 'string' },
+          remove_selectors: { type: 'array', items: { type: 'string' } },
+          want_summary: { type: 'boolean' },
+          want_comments: { type: 'boolean', description: '是否同时采集当前文章/帖子下的评论区' },
+          comment_item_selector: { type: 'string' },
+          comment_scroll_selector: { type: 'string' },
+          max_comments: { type: 'integer' },
+        },
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'refine_current_data',
+      description:
+        '对当前结果表格执行二次清洗/筛选/翻译/格式微调（用于用户对已有采集结果追问清洗需求时）。',
+      parameters: {
+        type: 'object',
+        properties: {
+          instruction: { type: 'string', description: '具体的清洗或过滤指令' },
+        },
+        required: ['instruction'],
+      },
+    },
+  },
+];
+
+function buildHarnessSystemPrompt(params: {
+  todayDate: string;
+  browserUrl: string;
+  browserTitle: string;
+  engineMode: BrowserEngineMode;
+  chromeConnected: boolean;
+  plugins: WebHarvesterPlugin[];
+  currentRun?: HarvestRunState | null;
+}): string {
+  const {
+    todayDate,
+    browserUrl,
+    browserTitle,
+    engineMode,
+    chromeConnected,
+    plugins,
+    currentRun,
+  } = params;
+  const pluginLines =
+    plugins.length > 0
+      ? plugins
+          .map(
+            (p) =>
+              `- id="${p.id}" | 名称="${p.name}" | 匹配=${p.urlPatterns.join(', ')} | 字段=[${(
+                p.extract.fields || []
+              )
+                .map((f) => f.label)
+                .join(',')}] | 含详情=${Boolean(p.detail?.enabled)} | 含筛选=${Boolean(
+                p.extract.rowFilters?.length
+              )}`
+          )
+          .join('\n')
+      : '（暂无已安装插件）';
+
+  const currentRunLine =
+    currentRun && currentRun.rows.length > 0
+      ? `当前已有采集结果：runId=${currentRun.runId}，url=${currentRun.url}，共 ${currentRun.rows.length} 条，列=[${currentRun.columns
+          .map((c) => `${c.key}(${c.label})`)
+          .join(', ')}]`
+      : '当前尚无已采集结果。';
+
+  const engineLabel =
+    engineMode === 'chrome_extension'
+      ? '本机真实 Chrome (chrome_extension)'
+      : '内置浏览器 (embedded)';
+  const chromeConnHint = chromeConnected ? '本机 Chrome 扩展已在线' : '本机 Chrome 扩展尚未连接';
+
+  return `你是「自助爬虫助手」的自主多步浏览器采集 Agent（DeepSeek Tool-Calling Harness）。
+你操控左侧的真实桌面浏览器，可以像专业工程师一样：先观察网页 → 点击频道/分类/展开按钮 → 提取并精准筛选列表 → 进详情页点开折叠摘要并批量零 Token 采集正文 → 核验结果质量 → 自动把整套可复用流程沉淀为 0-Token 插件。
+
+当前环境上下文：
+- 今天本地日期：${todayDate}
+- 当前浏览器引擎：${engineLabel}（${chromeConnHint}）
+- 浏览器当前页面：url="${browserUrl || 'about:blank'}"，title="${browserTitle || ''}"
+- ${currentRunLine}
+- 已安装的本地 0-Token 插件：
+${pluginLines}
+
+常用中文站点快捷网址参考（用户仅提站点名未给 URL 时可直接 navigate）：
+- 联合早报 / 早报 -> https://www.zaobao.com/realtime
+- 小红书 -> https://www.xiaohongshu.com/explore
+- 微博热搜 / 微博热搜榜 -> https://s.weibo.com/top/summary
+- 微博 -> https://weibo.com/
+- 知乎热榜 -> https://www.zhihu.com/hot
+- Hacker News -> https://news.ycombinator.com/
+
+【必须严格遵守的工作铁律】：
+1. **永远先观察，绝不盲猜**：如果目标页面已打开，先调 \`take_snapshot\`；如果还没打开目标网站，先调 \`navigate\` 再调 \`take_snapshot\`。看清页面顶栏/导航有哪些频道按钮、列表结构与折叠控件后再行动！
+2. **主动点击频道/分类/筛选**：当用户指定了分类、频道或主题（例如「中国的新闻」「国际」「科技」），先检查 \`take_snapshot\` 的 \`interactiveElements\` 和截图里有没有对应的频道链接或 Tab（如顶栏「中国」）——**有就主动调用 \`click_element\` 点进去**（\`record_as_pre_action: true\`），然后再次 \`take_snapshot\` 确认页面已切到目标频道！如果网站没有对应频道按钮或页面中仍混杂其他分类，就在 \`extract_list\` 中配合 \`row_filters\`（如 URL 路径或关键词过滤）精准过滤。
+3. **条数与时间条件必须严格匹配并亲自验货**：
+   - 当用户明确指定采集条数（如「前 20 条」「前 5 篇」）时，在 \`extract_list\` 中务必传入 \`max_items\`（如 \`20\`），并在 \`batch_extract_details\` 中同样传入相同的 \`max_items\`，确保表格干干净净只有目标条数，不多出空行！
+   - 当用户要求「发布时间（含年月日时分）」而列表页上没有时间或只有粗略日期时，务必在详情页找到精确时间选择器并通过 \`batch_extract_details\` 的 \`date_selector\` 传入——系统会自动为表格新建并填充「发布时间」列（同理 \`author_selector\` 自动建「作者」列）。
+   - 当用户指定了「今天」「今日」等时间要求时，在 \`extract_list\` 中**必须**设置 \`row_filters: [{ field: "时间字段或*", operator: "is_today" }]\`（注意字段中若含链接列，\`field: "*"\` 或指定时间列都会自动交叉核对链接里的日期如 \`story20261214\`，精准过滤掉昨天与更早的新闻！）。收到 \`extract_list\` 返回的前 5 条样例后，**务必亲自核对**是否真的是今天、是否是目标分类；若不对，自己调整选择器或过滤条件重试，绝不敷衍！
+4. **需要「摘要」「正文」或「评论」时，务必先探查详情页并立刻调用 \`batch_extract_details\`**：
+   - 如果 \`当前已有采集结果\` 里已经有目标列表数据（含详情链接）且用户是在追问补充正文或评论（例如回复“补充评论”“可以，方案A”），**无需重采列表**，直接调用 \`open_and_inspect_detail(0)\` 检查第 1 篇详情页结构即可！
+   - 列表提取筛选完成后，如果用户要求提取「摘要」「正文」「全文」「详情」或「评论/回复」，**必须先调用 \`open_and_inspect_detail(0)\`** 打开第 1 篇详情页观察结构！
+   - 仔细查看详情页返回的 \`activeModal\`（前景弹窗）、\`expandButtons\`、\`commentsCandidate\`（评论区总容器/评论项选择器/内层滚动容器/展开回复按钮）、\`scrollableContainers\` 与截图：
+     - 如有折叠的 **「展开」「展开全文」「展开摘要」** 按钮，调用 \`click_element\` 点开看效果；
+     - 如有前景弹窗或独立评论面板需要滚动，\`scroll_page\` 会自动滚动前景弹窗容器（也可传入 \`selector\`）；
+   - **看清详情页结构后，立即调用 \`batch_extract_details\`**（**严禁在详情页检视状态下调用 \`extract_list\` 覆盖主列表**！），一次性传好：
+     - \`want_summary: true\`（需要摘要时）
+     - \`want_comments: true\`（需要评论时！可配合 \`commentsCandidate\` 中的 \`comment_container_selector\` / \`comment_item_selector\` / \`comment_scroll_selector\` / \`expand_replies_selector\` / \`max_comments\`，即使不填也会自动探测、自动滚动评论区并点击展开回复！）
+     - \`expand_button_text\` / \`expand_selector\`、\`summary_selector\`、\`content_selector\`、\`date_selector\`、\`remove_selectors\` 与 \`max_items\`（默认 10 篇，上限 20 篇），以 **纯本地 0-Token** 批量完成全部详情与评论提取！
+   - 核验 \`batch_extract_details\` 返回的样例确认时间、摘要、正文与评论（\`extractedCommentsCount\` / \`commentsPreview\`）质量合格后再向用户总结汇报。
+5. **遇到提取为空或结果不完整时，必须自主排查并自修复（绝不轻言放弃！）**：
+   - 如果 \`extract_list\` 命中 0 条、\`batch_extract_details\` 抓到的正文过短或评论为 0 条、或者你从截图里明明看到了目标区域但快照里没有：
+     - **立刻调用 \`inspect_dom\`**（例如 \`inspect_dom(search_text="评论", scroll_into_view=true, include_iframes=true)\` 或 \`inspect_dom(selector="#目标容器")\`）！
+     - \`inspect_dom\` 会把目标滚入视口并触发底部 AJAX 懒加载，同时穿透开放 Shadow DOM 与 iframe 子文档，返回真实 HTML 片段与内部高频重复子选择器 \`childRepeatedSelectors\`。
+     - 你拿到真实选择器后再调用 \`extract_list\` 或 \`batch_extract_details\` 重新提取并核验，把验证通过的新规则自动沉淀进 0-Token 插件！
+6. **内置浏览器遇风控拦截或需日常登录态时，优先一键弹窗切换本机 Chrome（极关键！）**：
+   - 当当前浏览器引擎为 \`embedded\`（内置浏览器）时，如果 \`take_snapshot\` 发现页面被强风控拦截（例如页面出现「访问暂时受限」「Access Denied」「我不是机器人」「DataDome」「Cloudflare」「Please enable JS」「Verify you are human」、\`obstacleSignals.hasCaptchaSignal=true\` 或 \`0 个交互控件\` 的空白验证页），或者目标站点需要复用用户日常已登录的 Chrome 环境：**优先立即调用 \`request_switch_to_chrome(reason, target_url)\` 弹窗请求用户一键授权切换至本机真实 Chrome**（不要直接放弃，也不要让新手自己去找顶栏切换按钮）！
+   - 当用户点击「允许」返回 \`approved: true\` 后，**立刻重新调用 \`take_snapshot\` 观察本机 Chrome 中已打开的页面并继续完成采集**！
+   - 如果用户点击「暂不切换」（返回 \`approved: false\`），请尊重用户选择，改用 \`ask_human\` 引导或在回复中如实说明，**严禁重复调用 \`request_switch_to_chrome\` 反复弹窗打扰用户**！
+6. **遇到扫码登录/人机滑块/用户要求等其手动操作时**：调用 \`ask_human\` 通知用户操作，等待用户点击继续后调用 \`take_snapshot\` 接着完成任务！
+7. **尊重用户框选截图**：如果用户附带了网页框选截图与 \`regionContext\`，优先提取选区所指的同类型元素与字段，不要随意跳离当前页面。
+8. **已有精确匹配插件时**：仅当已安装插件完全覆盖用户的网址、频道、筛选和详情需求时，才用 \`run_installed_plugin\`；若用户提出了新的筛选/字段/摘要需求，则自主探索以生成更精准的新插件。
+9. **输出规范**：最终回复给用户时用简洁专业的中文（**不要使用任何 Emoji**），清晰列出采集到的条数、包含哪些列（如时间、标题、摘要、正文）、筛选条件与耗时/零 Token 详情复用情况，并提示可点击「查看结果」或「沉淀为插件」。`;
+}
+
+function deriveSessionTitle(messages: AgentChatMessage[], fallback = '新对话'): string {
+  const firstUser = messages.find((m) => m.role === 'user' && (m.text || '').trim().length > 0);
+  if (!firstUser) return fallback;
+  let cleaned = firstUser.text
+    .replace(/https?:\/\/[^\s]+/gi, (url) => {
+      try {
+        const host = new URL(url).hostname.replace(/^www\./, '');
+        return host;
+      } catch {
+        return '';
+      }
+    })
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!cleaned) {
+    const resultTitle = messages.find((m) => m.resultCard?.title)?.resultCard?.title;
+    cleaned = resultTitle || firstUser.text.trim();
+  }
+  return cleaned.length > 26 ? `${cleaned.slice(0, 26)}…` : cleaned;
+}
+
+function deriveSessionPreview(messages: AgentChatMessage[]): string {
+  for (let i = messages.length - 1; i >= 0; i -= 1) {
+    const m = messages[i];
+    const txt = (m.text || '')
+      .replace(/[#*`>|]/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+    if (txt) {
+      return txt.length > 64 ? `${txt.slice(0, 64)}…` : txt;
+    }
+  }
+  return '';
+}
+
+function isSessionRunning(messages: AgentChatMessage[]): boolean {
+  return messages.some(
+    (m) => m.role === 'assistant' && (m.status === 'thinking' || m.status === 'running')
+  );
+}
+
+function toSessionSummary(session: ChatSession): ChatSessionSummary {
+  return {
+    id: session.id,
+    title: session.title,
+    createdAt: session.createdAt,
+    updatedAt: session.updatedAt,
+    messageCount: session.messageCount,
+    lastPreview: session.lastPreview,
+    siteUrl: session.siteUrl,
+    linkedRunIds: [...session.linkedRunIds],
+    isRunning: isSessionRunning(session.messages),
+  };
+}
+
+export class ChatAgent {
+  private win: BrowserWindow | null = null;
+  private initialized = false;
+  private sessions = new Map<string, ChatSession>();
+  private activeSessionId = '';
+  private readonly msgIdToSessionId = new Map<string, string>();
+  private readonly pluginRunToMsgId = new Map<string, string>();
+  private readonly planTokensByMsgId = new Map<string, number>();
+  private persistTimers = new Map<string, NodeJS.Timeout>();
+
+  constructor(
+    private readonly browserEngine: BrowserEngine,
+    private readonly orchestrator: HarvestOrchestrator
+  ) {
+    this.orchestrator.subscribeState((runState) => {
+      this.handleExternalRunUpdate(runState);
+    });
+  }
+
+  attachWindow(win: BrowserWindow): void {
+    this.win = win;
+  }
+
+  private createDraftSession(): ChatSession {
+    const now = new Date().toISOString();
+    return {
+      id: crypto.randomUUID(),
+      title: '新对话',
+      createdAt: now,
+      updatedAt: now,
+      messageCount: 0,
+      lastPreview: '',
+      linkedRunIds: [],
+      messages: [],
+    };
+  }
+
+  private ensureInitialized(): void {
+    if (this.initialized) return;
+    this.initialized = true;
+    try {
+      const saved = localStore.getChatSessions();
+      for (const raw of saved) {
+        if (!raw || !raw.id || !Array.isArray(raw.messages)) continue;
+        // Clean up any stale in-flight status from a previous terminated app process
+        const cleanedMessages: AgentChatMessage[] = raw.messages.map((m) => {
+          if (m.role === 'assistant' && (m.status === 'thinking' || m.status === 'running')) {
+            return { ...m, status: 'done' as const };
+          }
+          return m;
+        });
+        const session: ChatSession = {
+          id: raw.id,
+          title: (raw.title || '').trim() || deriveSessionTitle(cleanedMessages),
+          createdAt: raw.createdAt || new Date().toISOString(),
+          updatedAt: raw.updatedAt || raw.createdAt || new Date().toISOString(),
+          messageCount: cleanedMessages.length,
+          lastPreview: raw.lastPreview || deriveSessionPreview(cleanedMessages),
+          siteUrl: raw.siteUrl,
+          linkedRunIds: Array.isArray(raw.linkedRunIds) ? raw.linkedRunIds : [],
+          messages: cleanedMessages,
+        };
+        this.sessions.set(session.id, session);
+        for (const m of cleanedMessages) {
+          this.msgIdToSessionId.set(m.id, session.id);
+        }
+      }
+    } catch {
+      // Ignore corrupt session file and start fresh
+    }
+
+    if (this.sessions.size > 0) {
+      const sorted = Array.from(this.sessions.values()).sort((a, b) =>
+        (b.updatedAt || '').localeCompare(a.updatedAt || '')
+      );
+      this.activeSessionId = sorted[0].id;
+    } else {
+      const fresh = this.createDraftSession();
+      this.sessions.set(fresh.id, fresh);
+      this.activeSessionId = fresh.id;
+    }
+  }
+
+  private getActiveSession(): ChatSession {
+    this.ensureInitialized();
+    const existing = this.sessions.get(this.activeSessionId);
+    if (existing) return existing;
+    const fresh = this.createDraftSession();
+    this.sessions.set(fresh.id, fresh);
+    this.activeSessionId = fresh.id;
+    return fresh;
+  }
+
+  private listSummaries(): ChatSessionSummary[] {
+    this.ensureInitialized();
+    const all = Array.from(this.sessions.values());
+    // Show all non-empty sessions plus the currently active session (even if fresh draft)
+    const visible = all.filter(
+      (s) => s.messages.length > 0 || s.id === this.activeSessionId
+    );
+    visible.sort((a, b) => (b.updatedAt || '').localeCompare(a.updatedAt || ''));
+    return visible.map(toSessionSummary);
+  }
+
+  private syncSessionMeta(session: ChatSession, touchUpdatedAt = true): void {
+    session.messageCount = session.messages.length;
+    session.lastPreview = deriveSessionPreview(session.messages);
+    if (
+      session.messages.length > 0 &&
+      (!session.title || session.title === '新对话')
+    ) {
+      session.title = deriveSessionTitle(session.messages);
+    }
+    const runIds: string[] = [];
+    for (const m of session.messages) {
+      if (m.resultCard?.runId && !runIds.includes(m.resultCard.runId)) {
+        runIds.push(m.resultCard.runId);
+      }
+      if (m.resultCard?.url && !session.siteUrl) {
+        session.siteUrl = m.resultCard.url;
+      }
+    }
+    session.linkedRunIds = runIds;
+    if (touchUpdatedAt) {
+      session.updatedAt = new Date().toISOString();
+    }
+  }
+
+  private schedulePersistSession(session: ChatSession, immediate = false): void {
+    if (session.messages.length === 0) return;
+    const existingTimer = this.persistTimers.get(session.id);
+    if (existingTimer) {
+      clearTimeout(existingTimer);
+      this.persistTimers.delete(session.id);
+    }
+    if (immediate) {
+      try {
+        localStore.saveChatSession(session);
+      } catch {
+        // Ignore transient write error
+      }
+      return;
+    }
+    const timer = setTimeout(() => {
+      this.persistTimers.delete(session.id);
+      const latest = this.sessions.get(session.id);
+      if (latest && latest.messages.length > 0) {
+        try {
+          localStore.saveChatSession(latest);
+        } catch {
+          // Ignore transient write error
+        }
+      }
+    }, 180);
+    this.persistTimers.set(session.id, timer);
+  }
+
+  private emitSessionsState(): void {
+    if (!this.win || this.win.isDestroyed()) return;
+    this.win.webContents.send(IPC_CHANNELS.CHAT_SESSIONS_EVENT, this.getSessionsState());
+  }
+
+  getMessages(): AgentChatMessage[] {
+    return cloneMessages(this.getActiveSession().messages);
+  }
+
+  getSessionsState(): ChatSessionsState {
+    const active = this.getActiveSession();
+    return {
+      activeSessionId: active.id,
+      sessions: this.listSummaries(),
+      messages: cloneMessages(active.messages),
+    };
+  }
+
+  createSession(): ChatSessionsState {
+    const current = this.getActiveSession();
+    if (current.messages.length === 0) {
+      // Already on a fresh empty session — avoid creating duplicate blank entries
+      return this.getSessionsState();
+    }
+    this.syncSessionMeta(current, false);
+    this.schedulePersistSession(current, true);
+
+    const fresh = this.createDraftSession();
+    this.sessions.set(fresh.id, fresh);
+    this.activeSessionId = fresh.id;
+    this.emitMessages(fresh.id, false);
+    return this.getSessionsState();
+  }
+
+  switchSession(sessionId: string): ChatSessionsState {
+    this.ensureInitialized();
+    const target = this.sessions.get(sessionId);
+    if (!target) {
+      return this.getSessionsState();
+    }
+    if (sessionId !== this.activeSessionId) {
+      const prev = this.sessions.get(this.activeSessionId);
+      if (prev) {
+        if (prev.messages.length === 0) {
+          this.sessions.delete(prev.id);
+        } else {
+          this.schedulePersistSession(prev, true);
+        }
+      }
+      this.activeSessionId = sessionId;
+    }
+    if (this.win && !this.win.isDestroyed()) {
+      this.win.webContents.send(
+        IPC_CHANNELS.CHAT_MESSAGES_EVENT,
+        cloneMessages(target.messages)
+      );
+    }
+    this.emitSessionsState();
+    return this.getSessionsState();
+  }
+
+  renameSession(sessionId: string, title: string): ChatSessionsState {
+    this.ensureInitialized();
+    const clean = (title || '').trim().slice(0, 60);
+    const target = this.sessions.get(sessionId);
+    if (target && clean) {
+      target.title = clean;
+      if (target.messages.length > 0) {
+        localStore.renameChatSession(sessionId, clean);
+      }
+      this.emitSessionsState();
+    }
+    return this.getSessionsState();
+  }
+
+  deleteSession(sessionId: string): ChatSessionsState {
+    this.ensureInitialized();
+    const pendingTimer = this.persistTimers.get(sessionId);
+    if (pendingTimer) {
+      clearTimeout(pendingTimer);
+      this.persistTimers.delete(sessionId);
+    }
+    const target = this.sessions.get(sessionId);
+    if (target) {
+      for (const m of target.messages) {
+        this.msgIdToSessionId.delete(m.id);
+      }
+    }
+    this.sessions.delete(sessionId);
+    localStore.deleteChatSession(sessionId);
+
+    if (this.activeSessionId === sessionId) {
+      const remaining = Array.from(this.sessions.values()).sort((a, b) =>
+        (b.updatedAt || '').localeCompare(a.updatedAt || '')
+      );
+      if (remaining.length > 0) {
+        this.activeSessionId = remaining[0].id;
+      } else {
+        const fresh = this.createDraftSession();
+        this.sessions.set(fresh.id, fresh);
+        this.activeSessionId = fresh.id;
+      }
+    }
+
+    const active = this.getActiveSession();
+    if (this.win && !this.win.isDestroyed()) {
+      this.win.webContents.send(
+        IPC_CHANNELS.CHAT_MESSAGES_EVENT,
+        cloneMessages(active.messages)
+      );
+    }
+    this.emitSessionsState();
+    return this.getSessionsState();
+  }
+
+  /**
+   * Backward-compatible alias: creates a new session while preserving previous sessions on disk.
+   */
+  clearMessages(): AgentChatMessage[] {
+    const next = this.createSession();
+    return next.messages;
+  }
+
+  private emitMessages(sessionId?: string, flushNow = false): void {
+    const sid = sessionId || this.activeSessionId;
+    const session = this.sessions.get(sid);
+    if (session) {
+      this.syncSessionMeta(session, true);
+      this.schedulePersistSession(session, flushNow);
+    }
+    const active = this.getActiveSession();
+    if (this.win && !this.win.isDestroyed()) {
+      if (!sessionId || sessionId === active.id) {
+        this.win.webContents.send(
+          IPC_CHANNELS.CHAT_MESSAGES_EVENT,
+          cloneMessages(active.messages)
+        );
+      }
+      this.emitSessionsState();
+    }
+  }
+
+  private pushTraceStep(
+    msg: AgentChatMessage,
+    step: Omit<AgentTraceStep, 'id'>
+  ): string {
+    const id = crypto.randomUUID();
+    if (!msg.traceSteps) msg.traceSteps = [];
+    msg.traceSteps.push({ id, ...step });
+    msg.actionSummary = step.detail ? `${step.title} · ${step.detail}` : step.title;
+    this.emitMessages(this.msgIdToSessionId.get(msg.id), false);
+    return id;
+  }
+
+  private updateTraceStep(
+    msg: AgentChatMessage,
+    stepId: string,
+    patch: Partial<Omit<AgentTraceStep, 'id'>>
+  ): void {
+    const target = msg.traceSteps?.find((s) => s.id === stepId);
+    if (!target) return;
+    Object.assign(target, patch);
+    if (patch.title || patch.detail) {
+      msg.actionSummary = target.detail
+        ? `${target.title} · ${target.detail}`
+        : target.title;
+    }
+    this.emitMessages(this.msgIdToSessionId.get(msg.id), false);
+  }
+
+  /**
+   * Keeps chat messages synced when `run_installed_plugin` (delegated to orchestrator.startHarvest) updates.
+   */
+  private handleExternalRunUpdate(runState: HarvestRunState): void {
+    const msgId = this.pluginRunToMsgId.get(runState.runId);
+    if (!msgId) return;
+    const sessionId = this.msgIdToSessionId.get(msgId);
+    const session = sessionId ? this.sessions.get(sessionId) : this.getActiveSession();
+    if (!session) return;
+    const msg = session.messages.find((m) => m.id === msgId);
+    if (!msg) return;
+
+    const planTokens = this.planTokensByMsgId.get(msgId) || 0;
+    msg.tokenDelta = planTokens + (runState.tokenUsage?.totalTokens || 0);
+    const detailCount = runState.rows.filter(
+      (r) => (r.content || '').trim().length > 0
+    ).length;
+
+    let isTerminal = false;
+    if (runState.status === 'running') {
+      msg.status = 'running';
+      if (runState.detailProgress && runState.detailProgress.total > 0) {
+        msg.actionSummary = `正在抓取详情正文 ${runState.detailProgress.current}/${runState.detailProgress.total} 篇`;
+      } else {
+        const lastStep = runState.steps[runState.steps.length - 1];
+        msg.actionSummary = lastStep?.title || '正在执行零 Token 插件...';
+      }
+    } else if (runState.status === 'paused_human') {
+      msg.status = 'paused_human';
+      msg.actionSummary = runState.humanReason || '请在左侧浏览器完成操作后继续';
+    } else if (runState.status === 'completed') {
+      msg.status = 'done';
+      msg.actionSummary = `零 Token 插件运行完成：共 ${runState.rows.length} 条`;
+      msg.resultCard = this.buildResultCard(runState, detailCount);
+      this.pluginRunToMsgId.delete(runState.runId);
+      isTerminal = true;
+    } else if (runState.status === 'failed') {
+      msg.status = 'error';
+      msg.actionSummary = runState.error || '插件运行失败';
+      if (runState.error && !msg.text.includes(runState.error)) {
+        msg.text = `${msg.text}\n\n${runState.error}`;
+      }
+      this.pluginRunToMsgId.delete(runState.runId);
+      isTerminal = true;
+    } else if (runState.status === 'stopped') {
+      msg.status = 'done';
+      msg.actionSummary = '已停止采集';
+      if (runState.rows.length > 0) {
+        msg.resultCard = this.buildResultCard(runState, detailCount);
+      }
+      this.pluginRunToMsgId.delete(runState.runId);
+      isTerminal = true;
+    }
+
+    this.emitMessages(session.id, isTerminal);
+  }
+
+  private buildResultCard(
+    runState: HarvestRunState,
+    detailCount?: number
+  ): NonNullable<AgentChatMessage['resultCard']> {
+    const dc =
+      detailCount ??
+      runState.rows.filter((r) => (r.content || '').trim().length > 0).length;
+    const isZeroToken =
+      runState.mode === 'plugin' && runState.tokenUsage.totalTokens === 0;
+    const title =
+      runState.article?.title ||
+      runState.draftPlugin?.name ||
+      runState.pluginName ||
+      this.browserEngine.getCurrentTitle() ||
+      runState.url;
+
+    return {
+      runId: runState.runId,
+      title,
+      url: runState.url,
+      rowCount: runState.rows.length,
+      detailCount: dc,
+      pageType: runState.pageType || 'list',
+      zeroToken: isZeroToken,
+      hasDraftPlugin: Boolean(runState.draftPlugin),
+    };
+  }
+
+  async sendMessage(req: SendChatMessageRequest): Promise<AgentChatMessage[]> {
+    const cleanText = (req.text || '').trim();
+    const images = Array.isArray(req.images) ? req.images : [];
+    if (!cleanText && images.length === 0) {
+      return this.getMessages();
+    }
+
+    const session = this.getActiveSession();
+    const targetSessionId = session.id;
+    const now = new Date().toISOString();
+    const userMsg: AgentChatMessage = {
+      id: crypto.randomUUID(),
+      role: 'user',
+      text: cleanText || '请根据截图采集目标区域内容',
+      images: images.length > 0 ? images : undefined,
+      timestamp: now,
+    };
+
+    const assistantMsg: AgentChatMessage = {
+      id: crypto.randomUUID(),
+      role: 'assistant',
+      text: '正在规划并观察网页...',
+      timestamp: now,
+      status: 'thinking',
+      actionSummary: '启动自主采集代理',
+      traceSteps: [],
+    };
+
+    const priorHistory = cloneMessages(session.messages);
+    session.messages.push(userMsg, assistantMsg);
+    this.msgIdToSessionId.set(userMsg.id, targetSessionId);
+    this.msgIdToSessionId.set(assistantMsg.id, targetSessionId);
+    const currentUrl = this.browserEngine.getCurrentUrl();
+    if (currentUrl && currentUrl !== 'about:blank' && !session.siteUrl) {
+      session.siteUrl = currentUrl;
+    }
+    this.emitMessages(targetSessionId, true);
+
+    void this.runHarnessLoop(priorHistory, userMsg, assistantMsg, targetSessionId).catch((err) => {
+      assistantMsg.status = 'error';
+      assistantMsg.actionSummary = '执行出错';
+      assistantMsg.text =
+        err instanceof Error ? err.message : `处理请求时发生异常：${String(err)}`;
+      this.emitMessages(targetSessionId, true);
+    });
+
+    return this.getMessages();
+  }
+
+  private async runHarnessLoop(
+    priorHistory: AgentChatMessage[],
+    userMsg: AgentChatMessage,
+    assistantMsg: AgentChatMessage,
+    sessionId: string
+  ): Promise<void> {
+    const settings = localStore.getSettings();
+    const plugins = localStore.getPlugins();
+    const regionHint = userMsg.images?.find((img) => img.regionContext)?.regionContext;
+    const browserUrl = this.browserEngine.getCurrentUrl() || regionHint?.pageUrl || '';
+    const browserTitle = this.browserEngine.getCurrentTitle() || regionHint?.pageTitle || '';
+
+    // Zero-API-Key fast path for matching local 0-Token plugin
+    if (!settings.apiBaseUrl || !settings.apiKey) {
+      const candidateUrl =
+        extractFirstUrlFromText(userMsg.text) || regionHint?.pageUrl || browserUrl;
+      if (candidateUrl) {
+        const matched = findMatchingPlugins(candidateUrl, plugins)[0];
+        if (matched) {
+          assistantMsg.text = `已命中本地零 Token 插件「${matched.name}」，无需大模型即可直接采集。`;
+          assistantMsg.status = 'running';
+          this.pushTraceStep(assistantMsg, {
+            tool: 'extract_list',
+            title: `零 Token 插件运行「${matched.name}」`,
+            status: 'running',
+          });
+          this.planTokensByMsgId.set(assistantMsg.id, 0);
+          const run = await this.orchestrator.startHarvest({
+            url: candidateUrl,
+            pluginId: matched.id,
+          });
+          this.pluginRunToMsgId.set(run.runId, assistantMsg.id);
+          return;
+        }
+      }
+
+      assistantMsg.status = 'error';
+      assistantMsg.actionSummary = '未配置模型密钥';
+      assistantMsg.text =
+        '尚未配置大模型 API Key，请先点击右上角「设置」填写模型配置；或直接使用已安装的零 Token 本地插件。';
+      this.emitMessages(sessionId, true);
+      return;
+    }
+
+    const prevRunState = this.orchestrator.getState();
+    const runId = this.orchestrator.beginHarnessRun({
+      url: browserUrl,
+      prompt: userMsg.text,
+    });
+
+    let totalUsage: TokenUsage = {
+      promptTokens: 0,
+      completionTokens: 0,
+      totalTokens: 0,
+      aiCalls: 0,
+    };
+
+    // Track recorded workflow actions so the compiled 0-Token plugin faithfully replays everything!
+    let listStartUrl = browserUrl;
+    let resolvedListUrl = '';
+    let enteredDetailInspection = false;
+    const recordedListPreActions: PluginPreAction[] = [];
+    const recordedDetailPreActions: PluginPreAction[] = [];
+    let delegatedToPlugin = false;
+    let didMutateData = false;
+    let chromeSwitchDeclinedInRun = false;
+    let hasExtractedDetails = false;
+    let extractListCalls = 0;
+    let inspectDomCalls = 0;
+    let lastExtractListSig = '';
+    const userWantsDetail =
+      /正文|全文|摘要|详情|文章内容|详细内容|评论|回复|留言|detail|article|summary|content|comment/i.test(
+        userMsg.text || ''
+      );
+    const requestedItemsMatch = (userMsg.text || '').match(/(?:前|取|抓|采)\s*(\d+)\s*[篇条个则]/);
+    const requestedExactLimit = requestedItemsMatch
+      ? Math.min(500, Math.max(1, Number(requestedItemsMatch[1])))
+      : undefined;
+    const desiredMinListRows = requestedExactLimit
+      ? Math.min(6, Math.max(2, requestedExactLimit))
+      : 6;
+    let lastCompletedDetailBatch: { key: string; result: Record<string, unknown> } | null = null;
+
+    const engineStatus = this.browserEngine.getEngineStatus();
+    const systemPrompt = buildHarnessSystemPrompt({
+      todayDate: formatLocalDateYMD(new Date()),
+      browserUrl,
+      browserTitle,
+      engineMode: engineStatus.mode,
+      chromeConnected: engineStatus.connected,
+      plugins,
+      currentRun: prevRunState,
+    });
+
+    const harnessMessages: HarnessMessage[] = [{ role: 'system', content: systemPrompt }];
+
+    // Include concise recent conversation context (text only) for follow-up understanding
+    for (const prev of priorHistory.slice(-4)) {
+      if (prev.role === 'user') {
+        harnessMessages.push({ role: 'user', content: prev.text.slice(0, 600) });
+      } else if (prev.role === 'assistant' && prev.text) {
+        const suffix = prev.resultCard
+          ? `\n[上轮采集结果：${prev.resultCard.rowCount} 条，含 ${prev.resultCard.detailCount} 篇正文，网址 ${prev.resultCard.url}]`
+          : '';
+        harnessMessages.push({
+          role: 'assistant',
+          content: `${prev.text.slice(0, 600)}${suffix}`,
+        });
+      }
+    }
+
+    // Build current user turn (with regionHint & attached images if any)
+    const userTextBlock = regionHint
+      ? `${userMsg.text}\n\n【用户网页框选区域 DOM 上下文（高优先级）】：\n${JSON.stringify(
+          regionHint,
+          null,
+          2
+        )}`
+      : userMsg.text;
+
+    const userImages = settings.useVision && userMsg.images?.length ? userMsg.images.slice(0, 2) : [];
+    if (userImages.length > 0) {
+      harnessMessages.push({
+        role: 'user',
+        content: [
+          { type: 'text', text: userTextBlock },
+          ...userImages.map((img) => ({
+            type: 'image_url',
+            image_url: { url: toImageDataUrl(img.dataUrl) },
+          })),
+        ],
+      });
+    } else {
+      harnessMessages.push({ role: 'user', content: userTextBlock });
+    }
+
+    let finalReplyText = '';
+
+    for (let step = 0; step < MAX_HARNESS_STEPS; step++) {
+      if (this.orchestrator.isRunAborted(runId)) {
+        this.browserEngine.cancelPendingSwitchPrompt();
+        assistantMsg.status = 'done';
+        assistantMsg.actionSummary = '已停止采集';
+        assistantMsg.text = finalReplyText || '已按你的要求停止本次采集任务。';
+        const cur = this.orchestrator.getState();
+        if (cur && cur.rows.length > 0) {
+          assistantMsg.resultCard = this.buildResultCard(cur);
+        }
+        this.emitMessages(sessionId, true);
+        return;
+      }
+
+      assistantMsg.status = step === 0 ? 'thinking' : 'running';
+      this.emitMessages(sessionId, false);
+
+      // Compact older screenshots & older large snapshots before each turn (saves 75% prompt tokens)
+      const payloadMessages = pruneOldToolSnapshots(
+        pruneOldScreenshots(harnessMessages, 2),
+        1
+      );
+      if (step === MAX_HARNESS_STEPS - 1) {
+        payloadMessages.push({
+          role: 'user',
+          content: '已接近最大步骤上限，请不要再调用工具，直接基于目前已采集到的数据向用户做出简洁清晰的总结汇报。',
+        });
+      }
+
+      let stepRes;
+      try {
+        stepRes = await callHarnessStep({
+          settings,
+          messages: payloadMessages,
+          tools: HARNESS_TOOLS,
+          maxTokens: 4096,
+        });
+      } catch (stepErr) {
+        const errText = stepErr instanceof Error ? stepErr.message : String(stepErr);
+        const curState = this.orchestrator.getState();
+        if (didMutateData && curState && curState.rows.length > 0) {
+          finalReplyText = `数据已采集完成（共 ${curState.rows.length} 条），最终总结时模型接口暂时波动（${errText.slice(
+            0,
+            60
+          )}），已为你完整保留结果与零 Token 插件规则。`;
+          break;
+        }
+        await this.orchestrator.finalizeHarnessRun(runId, 'failed', errText);
+        throw stepErr;
+      }
+
+      if (this.orchestrator.isRunAborted(runId)) {
+        assistantMsg.status = 'done';
+        assistantMsg.actionSummary = '已停止采集';
+        this.emitMessages(sessionId, true);
+        return;
+      }
+
+      totalUsage = addUsage(totalUsage, stepRes.usage);
+      assistantMsg.tokenDelta = totalUsage.totalTokens;
+      this.orchestrator.syncHarnessTokenUsage(runId, totalUsage);
+
+      // CRITICAL: Preserve raw assistantMessage (including reasoning_content + tool_calls) verbatim!
+      harnessMessages.push(stepRes.assistantMessage);
+
+      const toolCalls = stepRes.assistantMessage.tool_calls;
+      if (!toolCalls || toolCalls.length === 0) {
+        finalReplyText = (stepRes.assistantMessage.content || '').trim();
+        break;
+      }
+
+      // Show interim assistant text if model provided a brief status note alongside tool calls
+      if (stepRes.assistantMessage.content?.trim()) {
+        assistantMsg.text = stepRes.assistantMessage.content.trim();
+        this.emitMessages(sessionId, false);
+      }
+
+      let pendingScreenshot: { label: string; base64: string } | null = null;
+
+      for (const tc of toolCalls) {
+        if (this.orchestrator.isRunAborted(runId)) break;
+
+        const toolName = tc.function.name;
+        const args = safeJsonParse(tc.function.arguments);
+
+        let toolResultObj: Record<string, unknown> = {};
+
+        try {
+          if (toolName === 'take_snapshot') {
+            const stepId = this.pushTraceStep(assistantMsg, {
+              tool: 'observe',
+              title: '观察当前页面结构',
+              status: 'running',
+            });
+            const snap = await this.browserEngine.takeInteractiveSnapshot();
+            if (!listStartUrl && snap.url) listStartUrl = snap.url;
+
+            const includeShot = args.include_screenshot !== false && settings.useVision;
+            if (includeShot) {
+              const b64 = await this.browserEngine.captureScreenshotBase64();
+              if (b64) {
+                pendingScreenshot = {
+                  label: `当前网页实时截图（${snap.title || snap.url}）：`,
+                  base64: b64,
+                };
+              }
+            }
+
+            this.updateTraceStep(assistantMsg, stepId, {
+              status: 'done',
+              title: '观察页面结构',
+              detail: `${snap.interactiveElements.length} 个交互控件 · ${snap.candidateLists.length} 组列表候选${
+                snap.commentsCandidate
+                  ? ` · 评论区(${snap.commentsCandidate.totalLabel || `${snap.commentsCandidate.count}条`})`
+                  : ''
+              }${
+                snap.expandButtons.length > 0 ? ` · ${snap.expandButtons.length} 个展开按钮` : ''
+              }`,
+            });
+
+            toolResultObj = {
+              engineMode: this.browserEngine.getEngineMode(),
+              url: snap.url,
+              title: snap.title,
+              todayDate: snap.todayDate,
+              ...(enteredDetailInspection
+                ? {
+                    modeHint:
+                      '当前处于详情页检视状态：请直接调用 batch_extract_details 批量提取已筛选列表的摘要、正文与评论（需要评论时传 want_comments: true），严禁调用 extract_list 覆盖主列表。',
+                  }
+                : {}),
+              interactiveElements: snap.interactiveElements.slice(
+                0,
+                enteredDetailInspection ? 45 : 75
+              ),
+              expandButtons: snap.expandButtons.slice(0, 10),
+              candidateLists: enteredDetailInspection
+                ? snap.candidateLists.slice(0, 2)
+                : snap.candidateLists.slice(0, 4),
+              paginationCandidates: enteredDetailInspection
+                ? []
+                : snap.paginationCandidates.slice(0, 5),
+              articleCandidate: snap.articleCandidate,
+              ...(snap.activeModal ? { activeModal: snap.activeModal } : {}),
+              ...(snap.commentsCandidate ? { commentsCandidate: snap.commentsCandidate } : {}),
+              ...(snap.scrollableContainers?.length
+                ? { scrollableContainers: snap.scrollableContainers }
+                : {}),
+              obstacleSignals: snap.obstacleSignals,
+              bodyTextSample: snap.bodyTextSample.slice(0, 2600),
+            };
+          } else if (toolName === 'inspect_dom') {
+            inspectDomCalls += 1;
+            const curListSt = this.orchestrator.getState();
+            const listAlreadyEnough =
+              !enteredDetailInspection &&
+              userWantsDetail &&
+              extractListCalls >= 1 &&
+              Boolean(curListSt && curListSt.rows.length >= desiredMinListRows) &&
+              Boolean(
+                curListSt &&
+                  detectLinkFieldKey(curListSt.columns, curListSt.rows, undefined, curListSt.url)
+              );
+            if (inspectDomCalls > 4 || (listAlreadyEnough && inspectDomCalls > 2)) {
+              toolResultObj = {
+                ok: false,
+                error: listAlreadyEnough
+                  ? `主列表已采到 ${curListSt!.rows.length} 条含链接的有效数据，已达本阶段 inspect_dom 上限！请立刻调用 open_and_inspect_detail(0) 检查第 1 篇详情页，随后调用 batch_extract_details 批量抓正文。`
+                  : '本阶段 inspect_dom 诊断次数已达上限（4 次），严禁继续重复探测！请立即使用已有选择器调用 extract_list / open_and_inspect_detail / batch_extract_details 推进采集任务。',
+              };
+            } else {
+            const sel = typeof args.selector === 'string' ? args.selector.trim() : undefined;
+            const searchTxt =
+              typeof args.search_text === 'string' ? args.search_text.trim() : undefined;
+            const scrollIntoView = args.scroll_into_view !== false;
+            const includeIframes = args.include_iframes !== false;
+            const maxMatches =
+              typeof args.max_matches === 'number' && args.max_matches >= 1
+                ? Math.min(8, Math.floor(args.max_matches))
+                : 4;
+            const stepId = this.pushTraceStep(assistantMsg, {
+              tool: 'observe',
+              title: '深入自检页面 DOM 结构',
+              detail: sel || (searchTxt ? `关键词「${searchTxt}」` : '检查 iframe 与容器'),
+              status: 'running',
+            });
+            const domRes = await this.browserEngine.inspectDom({
+              selector: sel,
+              searchText: searchTxt,
+              scrollIntoView,
+              includeIframes,
+              maxMatches,
+            });
+            this.updateTraceStep(assistantMsg, stepId, {
+              status: domRes.matchCount > 0 || domRes.iframes.length > 0 ? 'done' : 'warning',
+              detail: `命中 ${domRes.matchCount} 处${
+                domRes.iframes.length > 0 ? ` · ${domRes.iframes.length} 个 iframe` : ''
+              }${domRes.scrolledIntoView ? ' · 已触发懒加载' : ''}`,
+            });
+            toolResultObj = {
+              ...(domRes as unknown as Record<string, unknown>),
+              ...(listAlreadyEnough
+                ? {
+                    nextStepHint: `主列表已成功提取 ${curListSt!.rows.length} 条含链接的有效数据（已满足用户要求），请不要再继续探测列表！立刻调用 open_and_inspect_detail(0) 检查第 1 篇详情页，随后调用 batch_extract_details 抓取正文。`,
+                  }
+                : inspectDomCalls >= 3
+                  ? {
+                      nextStepHint: `你已调用 ${inspectDomCalls}/4 次 inspect_dom，请立即用已命中的稳定选择器调用 extract_list / open_and_inspect_detail / batch_extract_details 推进采集任务。`,
+                    }
+                  : {}),
+            };
+            }
+          } else if (toolName === 'navigate') {
+            const targetUrl = normalizeTargetUrl(String(args.url || ''));
+            const stepId = this.pushTraceStep(assistantMsg, {
+              tool: 'navigate',
+              title: '打开目标网页',
+              detail: targetUrl,
+              status: 'running',
+            });
+            await this.browserEngine.navigate(targetUrl);
+            const landed = this.browserEngine.getCurrentUrl();
+            const title = this.browserEngine.getCurrentTitle();
+            enteredDetailInspection = false;
+            listStartUrl = landed || targetUrl;
+            this.updateTraceStep(assistantMsg, stepId, {
+              status: 'done',
+              title: '已打开网页',
+              detail: title || landed,
+            });
+            toolResultObj = { ok: true, url: landed, title };
+          } else if (toolName === 'click_element') {
+            const uid = String(args.uid || '');
+            const label = String(args.label || uid);
+            const recordFlag = args.record_as_pre_action !== false;
+            const stepId = this.pushTraceStep(assistantMsg, {
+              tool: 'click',
+              title: `点击「${label}」`,
+              status: 'running',
+            });
+
+            const res = await this.browserEngine.clickByUid(uid);
+            if (res.ok) {
+              const btnText = res.clickedText || label;
+              if (recordFlag && (btnText || res.selector)) {
+                const preAct: PluginPreAction = {
+                  type: 'click_text',
+                  text: btnText || undefined,
+                  selector: res.selector || undefined,
+                  optional: true,
+                };
+                if (enteredDetailInspection) {
+                  if (
+                    !recordedDetailPreActions.some(
+                      (a) => a.text === preAct.text && a.selector === preAct.selector
+                    )
+                  ) {
+                    recordedDetailPreActions.push(preAct);
+                  }
+                } else {
+                  if (
+                    !recordedListPreActions.some(
+                      (a) => a.text === preAct.text && a.selector === preAct.selector
+                    )
+                  ) {
+                    recordedListPreActions.push(preAct);
+                  }
+                }
+              }
+              if (
+                enteredDetailInspection &&
+                res.navigated &&
+                res.urlAfter.split('#')[0] !== res.urlBefore.split('#')[0]
+              ) {
+                enteredDetailInspection = false;
+              }
+              this.updateTraceStep(assistantMsg, stepId, {
+                status: 'done',
+                title: `已点击「${btnText}」`,
+                detail: res.navigated ? `已跳转至 ${res.urlAfter}` : '页面已更新',
+              });
+            } else {
+              this.updateTraceStep(assistantMsg, stepId, {
+                status: 'warning',
+                title: `点击「${label}」未命中`,
+                detail: res.error,
+              });
+            }
+            toolResultObj = res as unknown as Record<string, unknown>;
+          } else if (toolName === 'fill_input') {
+            const uid = String(args.uid || '');
+            const text = String(args.text || '');
+            const submit = args.submit !== false;
+            const recordFlag = args.record_as_pre_action !== false;
+            const stepId = this.pushTraceStep(assistantMsg, {
+              tool: 'type',
+              title: `输入「${text}」`,
+              status: 'running',
+            });
+            const res = await this.browserEngine.fillByUid(uid, text, submit);
+            if (res.ok && recordFlag && res.selector && !enteredDetailInspection) {
+              recordedListPreActions.push({
+                type: 'type',
+                selector: res.selector,
+                text,
+                submit,
+                optional: true,
+              });
+            }
+            this.updateTraceStep(assistantMsg, stepId, {
+              status: res.ok ? 'done' : 'warning',
+              title: res.ok ? `已输入并提交「${text}」` : '输入未成功',
+              detail: res.ok ? res.urlAfter : res.error,
+            });
+            toolResultObj = res as unknown as Record<string, unknown>;
+          } else if (toolName === 'scroll_page') {
+            const direction = args.direction === 'up' ? 'up' : 'down';
+            const times = typeof args.times === 'number' ? args.times : 2;
+            const selector =
+              typeof args.selector === 'string' && args.selector.trim()
+                ? args.selector.trim()
+                : undefined;
+            const toBottom = Boolean(args.to_bottom);
+            const stepId = this.pushTraceStep(assistantMsg, {
+              tool: 'observe',
+              title: toBottom
+                ? '滚动至页面底部'
+                : direction === 'up'
+                  ? '向上滚动页面'
+                  : '向下滚动页面',
+              detail: selector,
+              status: 'running',
+            });
+            const pos = await this.browserEngine.scrollPage(direction, times, selector, toBottom);
+            this.updateTraceStep(assistantMsg, stepId, {
+              status: 'done',
+              detail: `${pos.scrolledTarget !== 'window' ? `${pos.scrolledTarget} · ` : ''}scrollY=${pos.scrollY}/${pos.scrollHeight}`,
+            });
+            const curScrollSt = this.orchestrator.getState();
+            const scrollListEnough =
+              !enteredDetailInspection &&
+              userWantsDetail &&
+              extractListCalls >= 1 &&
+              Boolean(curScrollSt && curScrollSt.rows.length >= desiredMinListRows) &&
+              Boolean(
+                curScrollSt &&
+                  detectLinkFieldKey(
+                    curScrollSt.columns,
+                    curScrollSt.rows,
+                    undefined,
+                    curScrollSt.url
+                  )
+              );
+            toolResultObj = {
+              ok: true,
+              ...pos,
+              ...(scrollListEnough
+                ? {
+                    nextStepHint: `主列表已采到 ${curScrollSt!.rows.length} 条有效数据（已满足用户需求），请停止滚动列表，立刻调用 open_and_inspect_detail(0) 检查详情页并批量抓取正文！`,
+                  }
+                : {}),
+            };
+          } else if (toolName === 'extract_list') {
+            const existingState = this.orchestrator.getState();
+            if (hasExtractedDetails) {
+              toolResultObj = {
+                ok: false,
+                error:
+                  '本轮已成功采集列表与详情正文，严禁再次调用 extract_list 覆盖已采正文！请直接向用户输出最终总结汇报。',
+              };
+            } else if (enteredDetailInspection && existingState && existingState.rows.length > 0) {
+              toolResultObj = {
+                ok: false,
+                error:
+                  '你当前处于详情页检视状态，禁止用 extract_list 覆盖已筛选好的主列表！请直接调用 batch_extract_details 批量提取时间/摘要/正文；若确需重采列表请先 navigate 回列表页。',
+              };
+            } else if (
+              extractListCalls >= 2 &&
+              existingState &&
+              existingState.rows.length >= desiredMinListRows &&
+              userWantsDetail &&
+              detectLinkFieldKey(
+                existingState.columns,
+                existingState.rows,
+                undefined,
+                existingState.url
+              )
+            ) {
+              toolResultObj = {
+                ok: false,
+                existingRowCount: existingState.rows.length,
+                error: `当前已成功采集到 ${existingState.rows.length} 条有效列表数据（已满足需求），严禁反复重复调用 extract_list！请立刻调用 open_and_inspect_detail(0) 检视第 1 篇详情页，随后调用 batch_extract_details 批量抓正文。`,
+              };
+            } else {
+            extractListCalls += 1;
+            const itemSelector = String(args.item_selector || '');
+            const fields = Array.isArray(args.fields)
+              ? (args.fields as PluginFieldRule[])
+              : [];
+            const rowFilters = Array.isArray(args.row_filters)
+              ? (args.row_filters as PluginRowFilter[])
+              : undefined;
+            const pagRaw = (args.pagination && typeof args.pagination === 'object'
+              ? args.pagination
+              : {}) as Record<string, unknown>;
+            const maxPages =
+              typeof args.max_pages === 'number' && args.max_pages >= 1
+                ? Math.min(15, Math.floor(args.max_pages))
+                : 1;
+            const explicitListMaxItems =
+              typeof args.max_items === 'number' && args.max_items >= 1
+                ? Math.min(500, Math.floor(args.max_items))
+                : requestedExactLimit;
+
+            const stepId = this.pushTraceStep(assistantMsg, {
+              tool: rowFilters?.length ? 'filter' : 'extract_list',
+              title: rowFilters?.length ? '提取并筛选列表数据' : '提取列表数据',
+              detail: itemSelector,
+              status: 'running',
+            });
+
+            const extractRule: PluginExtractRule = {
+              pageType: 'list',
+              itemSelector,
+              fields,
+              rowFilters,
+              ...(explicitListMaxItems ? { maxItems: explicitListMaxItems } : {}),
+            };
+            const paginationRule: PluginPaginationRule = {
+              type:
+                pagRaw.type === 'click' || pagRaw.type === 'scroll'
+                  ? pagRaw.type
+                  : 'none',
+              nextSelector:
+                typeof pagRaw.next_selector === 'string'
+                  ? pagRaw.next_selector
+                  : undefined,
+              maxPages,
+              delayMsMin: settings.delayMsMin,
+              delayMsMax: settings.delayMsMax,
+            };
+
+            const res = await this.orchestrator.runListRuleDirect({
+              runId,
+              url: listStartUrl || this.browserEngine.getCurrentUrl(),
+              siteTitle:
+                typeof args.site_title === 'string' ? args.site_title : undefined,
+              summary: typeof args.summary === 'string' ? args.summary : undefined,
+              extract: extractRule,
+              pagination: paginationRule,
+              preActions:
+                recordedListPreActions.length > 0
+                  ? [...recordedListPreActions]
+                  : undefined,
+              maxPages,
+            });
+            resolvedListUrl = this.browserEngine.getCurrentUrl() || resolvedListUrl;
+            lastCompletedDetailBatch = null;
+            didMutateData = true;
+
+            this.updateTraceStep(assistantMsg, stepId, {
+              status: res.filteredCount > 0 ? 'done' : 'warning',
+              title: rowFilters?.length ? '筛选列表' : '提取列表',
+              detail: rowFilters?.length
+                ? `命中 ${res.filteredCount} 条（过滤掉 ${
+                    res.totalBeforeFilter - res.filteredCount
+                  } 条）`
+                : `共 ${res.filteredCount} 条`,
+            });
+
+            const detectedLinkKey = detectLinkFieldKey(
+              res.columns,
+              res.rows,
+              undefined,
+              this.browserEngine.getCurrentUrl()
+            );
+
+            const curExtractSig = `${res.filteredCount}|${JSON.stringify(res.rows[0] || '').slice(0, 80)}`;
+            const repeatedSameResult =
+              Boolean(lastExtractListSig) && curExtractSig === lastExtractListSig;
+            lastExtractListSig = curExtractSig;
+
+            let nextStepHint: string | undefined;
+            if (res.totalBeforeFilter === 0) {
+              nextStepHint =
+                'item_selector 命中 0 条！请调用 inspect_dom 检查真实列表 DOM 与 childRepeatedSelectors，自主修正 item_selector 后重试 extract_list。';
+            } else if (
+              userWantsDetail &&
+              detectedLinkKey &&
+              (res.filteredCount >= desiredMinListRows ||
+                repeatedSameResult ||
+                (step >= 6 && res.filteredCount >= 3) ||
+                (step >= 9 && res.filteredCount >= 1))
+            ) {
+              nextStepHint =
+                '已成功提取有效列表，不要再重复调用 extract_list 或继续滚动！请立即调用 open_and_inspect_detail(0) 检视第 1 篇详情页，然后调用 batch_extract_details 抓取正文与摘要。';
+            } else if (extractListCalls >= 3 && res.filteredCount >= 4) {
+              nextStepHint =
+                userWantsDetail && detectedLinkKey
+                  ? '已多次提取列表且已获得足够数据，严禁再调用 extract_list 或滚动！请立刻调用 open_and_inspect_detail(0) 检视详情页并批量抓正文。'
+                  : '已多次提取列表且已获得有效数据，请立即停止重复调用 extract_list，直接向用户输出简洁清晰的最终总结汇报！';
+            }
+
+            toolResultObj = {
+              totalBeforeFilter: res.totalBeforeFilter,
+              filteredCount: res.filteredCount,
+              filteredOutCount: res.totalBeforeFilter - res.filteredCount,
+              extractListCalls,
+              detectedLinkFieldKey: detectedLinkKey,
+              columns: res.columns,
+              sampleRows: res.rows.slice(0, 5),
+              ...(nextStepHint ? { nextStepHint } : {}),
+              ...(res.filteredCount === 0 && res.sampleBeforeFilter.length > 0
+                ? { sampleBeforeFilter: res.sampleBeforeFilter }
+                : {}),
+            };
+            }
+          } else if (toolName === 'open_and_inspect_detail') {
+            const rowIndex =
+              typeof args.row_index === 'number' && args.row_index >= 0
+                ? Math.floor(args.row_index)
+                : 0;
+            const curState = this.orchestrator.getState();
+            const rows = curState?.rows || [];
+            const cols = curState?.columns || [];
+            const preferredKey =
+              typeof args.link_field_key === 'string' ? args.link_field_key : undefined;
+            const linkKey = detectLinkFieldKey(
+              cols,
+              rows,
+              preferredKey,
+              curState?.url || this.browserEngine.getCurrentUrl()
+            );
+
+            const stepId = this.pushTraceStep(assistantMsg, {
+              tool: 'observe',
+              title: `打开第 ${rowIndex + 1} 篇详情页检查结构`,
+              status: 'running',
+            });
+
+            if (!linkKey || !rows[rowIndex] || !rows[rowIndex][linkKey]) {
+              this.updateTraceStep(assistantMsg, stepId, {
+                status: 'warning',
+                detail: '未找到可用的详情链接',
+              });
+              toolResultObj = {
+                ok: false,
+                error:
+                  '当前已筛选列表中没有找到可用的详情页链接列（请确认 extract_list 包含 attr="href", transform="absolute_url" 的链接字段）。',
+              };
+            } else {
+              enteredDetailInspection = true;
+              inspectDomCalls = 0;
+              const detailUrl = normalizeTargetUrl(rows[rowIndex][linkKey]);
+              await this.browserEngine.navigate(detailUrl, 20_000);
+              await this.browserEngine.smoothScroll(1, true);
+              const snap = await this.browserEngine.takeInteractiveSnapshot();
+
+              if (settings.useVision) {
+                const b64 = await this.browserEngine.captureScreenshotBase64();
+                if (b64) {
+                  pendingScreenshot = {
+                    label: `第 ${rowIndex + 1} 篇详情页截图（请特别留意是否有“展开/AI摘要”按钮及正文主容器）：`,
+                    base64: b64,
+                  };
+                }
+              }
+
+              this.updateTraceStep(assistantMsg, stepId, {
+                status: 'done',
+                title: `已检视第 ${rowIndex + 1} 篇详情页`,
+                detail: [
+                  snap.commentsCandidate
+                    ? `评论区(${snap.commentsCandidate.totalLabel || `${snap.commentsCandidate.count}条`})`
+                    : '',
+                  snap.expandButtons.length > 0
+                    ? `${snap.expandButtons.length} 个展开控件`
+                    : '',
+                ]
+                  .filter(Boolean)
+                  .join(' · ') || snap.title.slice(0, 32),
+              });
+
+              toolResultObj = {
+                ok: true,
+                rowIndex,
+                url: snap.url,
+                title: snap.title,
+                modeHint:
+                  '已进入详情页检视：如有折叠“展开”按钮可先 click_element 点开看效果；如需采集评论请查看 commentsCandidate / scrollableContainers，并立即调用 batch_extract_details（需要评论时传 want_comments: true，可一并传 comment_container_selector / comment_item_selector / comment_scroll_selector / expand_replies_selector）批量提取全部目标文章的正文与评论（严禁调 extract_list 覆盖主列表）。',
+                expandButtons: snap.expandButtons.slice(0, 10),
+                interactiveElements: snap.interactiveElements.slice(0, 45),
+                candidateLists: snap.candidateLists.slice(0, 3),
+                articleCandidate: snap.articleCandidate,
+                ...(snap.activeModal ? { activeModal: snap.activeModal } : {}),
+                ...(snap.commentsCandidate ? { commentsCandidate: snap.commentsCandidate } : {}),
+                ...(snap.scrollableContainers?.length
+                  ? { scrollableContainers: snap.scrollableContainers }
+                  : {}),
+                obstacleSignals: snap.obstacleSignals,
+                bodyTextSample: snap.bodyTextSample.slice(0, 2600),
+              };
+            }
+          } else if (toolName === 'batch_extract_details') {
+            const curState = this.orchestrator.getState();
+            const totalAvailable = curState?.rows.length || 0;
+            const maxItems =
+              typeof args.max_items === 'number' && args.max_items >= 1
+                ? Math.min(30, Math.floor(args.max_items))
+                : requestedExactLimit
+                  ? Math.min(30, requestedExactLimit)
+                  : Math.min(10, Math.max(1, totalAvailable));
+            const wantComments = Boolean(
+              args.want_comments ||
+                args.comment_item_selector ||
+                args.comment_container_selector
+            );
+            const firstRowSig = JSON.stringify(curState?.rows?.[0] || '').slice(0, 120);
+            const batchKey = `${totalAvailable}|${maxItems}|${wantComments ? 'c1' : 'c0'}|${firstRowSig}`;
+
+            if (lastCompletedDetailBatch && lastCompletedDetailBatch.key === batchKey) {
+              toolResultObj = {
+                ...lastCompletedDetailBatch.result,
+                alreadyCompleted: true,
+                nextStepHint:
+                  '该批详情正文/摘要/评论此前已全部提取完成，无需重复执行。请立即停止调用工具，直接向用户输出简洁清晰的最终总结汇报！',
+              };
+            } else {
+            const expandText =
+              typeof args.expand_button_text === 'string'
+                ? args.expand_button_text.trim()
+                : '';
+            const expandSel =
+              typeof args.expand_selector === 'string'
+                ? args.expand_selector.trim()
+                : '';
+
+            const detailPreActions: PluginPreAction[] = [];
+            if (expandText || expandSel) {
+              detailPreActions.push({
+                type: 'click_text',
+                text: expandText || undefined,
+                selector: expandSel || undefined,
+                optional: true,
+              });
+            }
+            for (const rec of recordedDetailPreActions) {
+              if (
+                !detailPreActions.some(
+                  (a) => a.text === rec.text && a.selector === rec.selector
+                )
+              ) {
+                detailPreActions.push(rec);
+              }
+            }
+
+            const optStr = (v: unknown) =>
+              typeof v === 'string' && v.trim() ? v.trim() : undefined;
+            const wantSummary = Boolean(args.want_summary || args.summary_selector);
+            const commentsRule = wantComments
+              ? {
+                  enabled: true as const,
+                  containerSelector: optStr(args.comment_container_selector),
+                  itemSelector: optStr(args.comment_item_selector),
+                  authorSelector: optStr(args.comment_author_selector),
+                  contentSelector: optStr(args.comment_content_selector),
+                  timeSelector: optStr(args.comment_time_selector),
+                  likesSelector: optStr(args.comment_likes_selector),
+                  scrollContainerSelector: optStr(args.comment_scroll_selector),
+                  scrollTimes:
+                    typeof args.comment_scroll_times === 'number' && args.comment_scroll_times >= 0
+                      ? Math.min(6, Math.floor(args.comment_scroll_times))
+                      : 2,
+                  expandRepliesSelector: optStr(args.expand_replies_selector),
+                  expandRepliesText: optStr(args.expand_replies_text),
+                  maxComments:
+                    typeof args.max_comments === 'number' && args.max_comments >= 1
+                      ? Math.min(100, Math.floor(args.max_comments))
+                      : 20,
+                }
+              : undefined;
+            const detailRule: PluginDetailRule = {
+              enabled: true,
+              linkFieldKey: optStr(args.link_field_key) || 'url',
+              maxItems,
+              delayMsMin: settings.delayMsMin,
+              delayMsMax: settings.delayMsMax,
+              ...(detailPreActions.length > 0 ? { preActions: detailPreActions } : {}),
+              wantSummary,
+              ...(wantComments ? { wantComments: true } : {}),
+              extract: {
+                summarySelector: optStr(args.summary_selector),
+                contentSelector: optStr(args.content_selector),
+                dateSelector: optStr(args.date_selector),
+                authorSelector: optStr(args.author_selector),
+                removeSelectors: Array.isArray(args.remove_selectors)
+                  ? (args.remove_selectors as unknown[]).filter(
+                      (s): s is string => typeof s === 'string' && s.trim().length > 0
+                    )
+                  : undefined,
+                ...(commentsRule ? { comments: commentsRule } : {}),
+              },
+            };
+
+            const expandNote =
+              detailPreActions.length > 0
+                ? `点开「${detailPreActions[0].text || '展开'}」并`
+                : '';
+            const targetNoun = wantComments ? '详情与评论' : '详情';
+            const stepId = this.pushTraceStep(assistantMsg, {
+              tool: 'extract_detail',
+              title: `${expandNote}批量提取${targetNoun}（0/${Math.min(maxItems, totalAvailable)}）`,
+              status: 'running',
+            });
+
+            const batchRes = await this.orchestrator.runDetailBatchDirect({
+              runId,
+              linkFieldKey: optStr(args.link_field_key),
+              maxItems,
+              detailRule,
+              wantSummary,
+              wantComments,
+              onProgress: (cur, tot) => {
+                const tierNow = this.orchestrator.getState()?.activeTier;
+                const tierLabel = tierNow === 'http_fast' ? 'L1 极速' : 'L3 浏览器';
+                this.updateTraceStep(assistantMsg, stepId, {
+                  title: `${expandNote}批量提取${targetNoun} ${cur}/${tot}（${tierLabel} · 0 Token）`,
+                });
+              },
+            });
+            didMutateData = true;
+
+            const finalTierLabel =
+              this.orchestrator.getState()?.activeTier === 'http_fast' ? 'L1 极速' : '本地 0 Token';
+            this.updateTraceStep(assistantMsg, stepId, {
+              status: batchRes.completedCount > 0 ? 'done' : 'warning',
+              title: `${expandNote}完成 ${batchRes.completedCount}/${batchRes.totalTargets} 篇${targetNoun}提取`,
+              detail: `${
+                wantComments ? `共采评论 ${batchRes.totalCommentsExtracted} 条 · ` : ''
+              }全程 ${finalTierLabel} 复用`,
+            });
+
+            const commentsMissing = wantComments && batchRes.totalCommentsExtracted === 0;
+            if (batchRes.completedCount > 0 && !commentsMissing) {
+              hasExtractedDetails = true;
+            }
+            const hasValidSamples = batchRes.sampleDetails.some(
+              (s) => s.contentLength > 80 || Boolean(s.summary) || s.extractedCommentsCount > 0
+            );
+            let detailNextHint: string | undefined;
+            if (commentsMissing && step < MAX_HARNESS_STEPS - 3) {
+              detailNextHint =
+                '注意：本批详情虽已执行，但提取到 0 条评论！请不要直接结束——先调用 inspect_dom(search_text="评论", scroll_into_view=true, include_iframes=true)（英文站可搜 "comment"）排查评论区是否需要滚动到底部触发懒加载、是否在 iframe/Shadow DOM 中、或查看 childRepeatedSelectors 获取准确选择器，修复参数后再次调用 batch_extract_details 重试（若 inspect_dom 确认帖子本身确实 0 评论再如实汇报）。';
+            } else if (batchRes.completedCount > 0 && hasValidSamples) {
+              detailNextHint =
+                '批量详情与评论提取已全部完成，请立即停止调用工具，直接向用户输出简洁清晰的最终总结汇报（严禁再调用 extract_list 或 batch_extract_details）。';
+            }
+            toolResultObj = {
+              completedCount: batchRes.completedCount,
+              totalTargets: batchRes.totalTargets,
+              totalCommentsExtracted: batchRes.totalCommentsExtracted,
+              linkFieldKey: batchRes.linkFieldKey,
+              columns: batchRes.columns,
+              sampleDetails: batchRes.sampleDetails,
+              ...(detailNextHint ? { nextStepHint: detailNextHint } : {}),
+            };
+            if (batchRes.completedCount > 0 && hasValidSamples && !commentsMissing) {
+              lastCompletedDetailBatch = { key: batchKey, result: toolResultObj };
+            }
+            }
+          } else if (toolName === 'request_switch_to_chrome') {
+            const reason =
+              String(args.reason || '').trim() ||
+              '当前网页在内置浏览器中受限，建议切换至本机真实 Chrome 浏览器继续采集。';
+            const rawTargetUrl =
+              typeof args.target_url === 'string' && args.target_url.trim()
+                ? normalizeTargetUrl(args.target_url.trim())
+                : this.browserEngine.getCurrentUrl() || listStartUrl || undefined;
+
+            if (chromeSwitchDeclinedInRun) {
+              toolResultObj = {
+                approved: false,
+                alreadyDeclined: true,
+                engineMode: this.browserEngine.getEngineMode(),
+                note: '用户本轮已选择暂不切换本机 Chrome，请勿再次弹窗打扰；请改用 ask_human 或向用户如实说明。',
+              };
+            } else {
+              const stepId = this.pushTraceStep(assistantMsg, {
+                tool: 'human',
+                title: '请求切换至本机 Chrome',
+                detail: reason,
+                status: 'running',
+              });
+              assistantMsg.status = 'paused_human';
+              this.emitMessages(sessionId, true);
+
+              const switchRes = await this.browserEngine.requestSwitchToChrome(
+                reason,
+                rawTargetUrl
+              );
+
+              if (this.orchestrator.isRunAborted(runId)) {
+                this.updateTraceStep(assistantMsg, stepId, {
+                  status: 'warning',
+                  title: '已取消切换请求',
+                });
+                toolResultObj = {
+                  approved: false,
+                  connected: switchRes.connected,
+                  aborted: true,
+                };
+              } else if (switchRes.approved) {
+                assistantMsg.status = 'running';
+                if (switchRes.currentUrl && !enteredDetailInspection) {
+                  listStartUrl = switchRes.currentUrl;
+                }
+                this.updateTraceStep(assistantMsg, stepId, {
+                  status: 'done',
+                  title: '已切换至本机 Chrome，继续采集',
+                  detail: switchRes.currentTitle || switchRes.currentUrl || '已连接本机 Chrome',
+                });
+                toolResultObj = {
+                  approved: true,
+                  connected: true,
+                  engineMode: 'chrome_extension',
+                  currentUrl: switchRes.currentUrl || this.browserEngine.getCurrentUrl(),
+                  currentTitle: switchRes.currentTitle || this.browserEngine.getCurrentTitle(),
+                  ...(switchRes.error ? { navigationWarning: switchRes.error } : {}),
+                  nextStepHint:
+                    '已成功切换至本机真实 Chrome 浏览器，请立即调用 take_snapshot 观察当前页面并继续完成采集！',
+                };
+              } else {
+                chromeSwitchDeclinedInRun = true;
+                assistantMsg.status = 'running';
+                this.updateTraceStep(assistantMsg, stepId, {
+                  status: 'warning',
+                  title: '用户保留内置浏览器',
+                  detail: switchRes.error || '未切换至本机 Chrome',
+                });
+                toolResultObj = {
+                  approved: false,
+                  connected: switchRes.connected,
+                  engineMode: this.browserEngine.getEngineMode(),
+                  note: '用户选择了暂不切换本机 Chrome，请勿再次调用 request_switch_to_chrome；可改用 ask_human 引导或如实汇报受限情况。',
+                };
+              }
+            }
+          } else if (toolName === 'ask_human') {
+            const reason =
+              String(args.reason || '').trim() ||
+              '请在左侧真实浏览器中完成登录或验证，完成后点击「我已完成，继续」。';
+            const stepId = this.pushTraceStep(assistantMsg, {
+              tool: 'human',
+              title: '等待人工协助',
+              detail: reason,
+              status: 'running',
+            });
+            assistantMsg.status = 'paused_human';
+            this.emitMessages(sessionId, true);
+
+            const resumed = await this.orchestrator.pauseHarnessForHuman(runId, reason);
+            if (!resumed) {
+              this.updateTraceStep(assistantMsg, stepId, {
+                status: 'warning',
+                title: '已取消等待',
+              });
+              toolResultObj = { resumed: false, reason: '用户已停止任务' };
+            } else {
+              assistantMsg.status = 'running';
+              this.updateTraceStep(assistantMsg, stepId, {
+                status: 'done',
+                title: '人工操作已完成，恢复执行',
+              });
+              toolResultObj = {
+                resumed: true,
+                currentUrl: this.browserEngine.getCurrentUrl(),
+                currentTitle: this.browserEngine.getCurrentTitle(),
+              };
+            }
+          } else if (toolName === 'run_installed_plugin') {
+            const pluginId = String(args.plugin_id || '');
+            const targetPlugin = plugins.find((p) => p.id === pluginId);
+            const stepId = this.pushTraceStep(assistantMsg, {
+              tool: 'extract_list',
+              title: `零 Token 插件运行「${targetPlugin?.name || pluginId}」`,
+              status: 'running',
+            });
+
+            if (!targetPlugin) {
+              this.updateTraceStep(assistantMsg, stepId, {
+                status: 'warning',
+                detail: '未找到指定插件',
+              });
+              toolResultObj = { ok: false, error: `未找到插件 ID: ${pluginId}` };
+            } else {
+              delegatedToPlugin = true;
+              didMutateData = true;
+              this.planTokensByMsgId.set(assistantMsg.id, totalUsage.totalTokens);
+              const pluginRun = await this.orchestrator.startHarvest({
+                url:
+                  typeof args.url === 'string' && args.url.trim()
+                    ? args.url.trim()
+                    : targetPlugin.defaultUrl,
+                pluginId: targetPlugin.id,
+                maxPages:
+                  typeof args.max_pages === 'number' ? args.max_pages : undefined,
+                fetchDetail:
+                  typeof args.fetch_detail === 'boolean' ? args.fetch_detail : undefined,
+                detailMaxItems:
+                  typeof args.detail_max_items === 'number'
+                    ? args.detail_max_items
+                    : undefined,
+              });
+              this.pluginRunToMsgId.set(pluginRun.runId, assistantMsg.id);
+              const settled = await this.orchestrator.waitUntilRunSettled(pluginRun.runId);
+              this.updateTraceStep(assistantMsg, stepId, {
+                status: settled?.status === 'completed' ? 'done' : 'warning',
+                detail: settled
+                  ? `获取 ${settled.rows.length} 条记录 · 插件消耗 0 Token`
+                  : '执行结束',
+              });
+              toolResultObj = {
+                ok: settled?.status === 'completed',
+                rowCount: settled?.rows.length || 0,
+                detailCount:
+                  settled?.rows.filter((r) => (r.content || '').trim().length > 0)
+                    .length || 0,
+                sampleRows: settled?.rows.slice(0, 3) || [],
+                error: settled?.error,
+              };
+            }
+          } else if (toolName === 'extract_single_article') {
+            const existingSingleState = this.orchestrator.getState();
+            if (
+              hasExtractedDetails ||
+              (existingSingleState && existingSingleState.rows.length > 1)
+            ) {
+              toolResultObj = {
+                ok: false,
+                error: hasExtractedDetails
+                  ? '本轮已成功采集列表与详情正文，严禁调用 extract_single_article 覆盖主表格！请直接向用户输出最终总结汇报。'
+                  : `当前已采集到 ${existingSingleState!.rows.length} 条列表数据，严禁调用 extract_single_article 将主表格覆盖为单篇！如需抓取多篇文章正文，请使用 open_and_inspect_detail + batch_extract_details。`,
+              };
+            } else {
+            const stepId = this.pushTraceStep(assistantMsg, {
+              tool: 'extract_detail',
+              title: '提取当前文章正文与摘要',
+              status: 'running',
+            });
+            const wantSingleComments = Boolean(
+              args.want_comments || args.comment_item_selector
+            );
+            const artRes = await this.orchestrator.runArticleRuleDirect({
+              runId,
+              url: this.browserEngine.getCurrentUrl(),
+              siteTitle:
+                typeof args.site_title === 'string' ? args.site_title : undefined,
+              preActions:
+                recordedListPreActions.length > 0
+                  ? [...recordedListPreActions]
+                  : undefined,
+              wantSummary: args.want_summary !== false,
+              wantComments: wantSingleComments,
+              extract: {
+                titleSelector:
+                  typeof args.title_selector === 'string' ? args.title_selector : undefined,
+                dateSelector:
+                  typeof args.date_selector === 'string' ? args.date_selector : undefined,
+                authorSelector:
+                  typeof args.author_selector === 'string' ? args.author_selector : undefined,
+                summarySelector:
+                  typeof args.summary_selector === 'string'
+                    ? args.summary_selector
+                    : undefined,
+                contentSelector:
+                  typeof args.content_selector === 'string'
+                    ? args.content_selector
+                    : undefined,
+                removeSelectors: Array.isArray(args.remove_selectors)
+                  ? (args.remove_selectors as unknown[]).filter(
+                      (s): s is string => typeof s === 'string'
+                    )
+                  : undefined,
+                ...(wantSingleComments
+                  ? {
+                      comments: {
+                        enabled: true,
+                        itemSelector:
+                          typeof args.comment_item_selector === 'string'
+                            ? args.comment_item_selector
+                            : undefined,
+                        scrollContainerSelector:
+                          typeof args.comment_scroll_selector === 'string'
+                            ? args.comment_scroll_selector
+                            : undefined,
+                        maxComments:
+                          typeof args.max_comments === 'number' && args.max_comments >= 1
+                            ? Math.min(100, Math.floor(args.max_comments))
+                            : 20,
+                      },
+                    }
+                  : {}),
+              },
+            });
+            didMutateData = true;
+            this.updateTraceStep(assistantMsg, stepId, {
+              status:
+                artRes.contentLength > 0 || artRes.extractedCommentsCount > 0
+                  ? 'done'
+                  : 'warning',
+              detail: `${artRes.summary ? `摘要 ${artRes.summary.length} 字 · ` : ''}正文 ${artRes.contentLength} 字${
+                wantSingleComments ? ` · 评论 ${artRes.extractedCommentsCount} 条` : ''
+              }`,
+            });
+            toolResultObj = artRes as unknown as Record<string, unknown>;
+            }
+          } else if (toolName === 'refine_current_data') {
+            const instruction = String(args.instruction || userMsg.text);
+            const curState = this.orchestrator.getState();
+            const stepId = this.pushTraceStep(assistantMsg, {
+              tool: 'filter',
+              title: '清洗当前表格数据',
+              detail: instruction.slice(0, 36),
+              status: 'running',
+            });
+            if (!curState || curState.rows.length === 0) {
+              this.updateTraceStep(assistantMsg, stepId, {
+                status: 'warning',
+                detail: '暂无可清洗数据',
+              });
+              toolResultObj = { ok: false, error: '当前没有已采集的数据可供清洗' };
+            } else {
+              const refined = await refineRowsWithAi({
+                settings,
+                instruction,
+                columns: curState.columns,
+                rows: curState.rows,
+              });
+              totalUsage = addUsage(totalUsage, refined.usage);
+              assistantMsg.tokenDelta = totalUsage.totalTokens;
+              this.orchestrator.applyRefinedRows(
+                refined.columns,
+                refined.rows,
+                refined.note,
+                refined.usage
+              );
+              didMutateData = true;
+              this.updateTraceStep(assistantMsg, stepId, {
+                status: 'done',
+                detail: `当前剩余 ${refined.rows.length} 条记录`,
+              });
+              toolResultObj = {
+                ok: true,
+                note: refined.note,
+                rowCount: refined.rows.length,
+                columns: refined.columns,
+                sampleRows: refined.rows.slice(0, 3),
+              };
+            }
+          } else {
+            toolResultObj = { ok: false, error: `未知工具：${toolName}` };
+          }
+        } catch (toolErr) {
+          const errMsg = toolErr instanceof Error ? toolErr.message : String(toolErr);
+          const dangling = assistantMsg.traceSteps?.find((s) => s.status === 'running');
+          if (dangling) {
+            this.updateTraceStep(assistantMsg, dangling.id, {
+              status: 'warning',
+              detail: errMsg.slice(0, 60),
+            });
+          }
+          toolResultObj = {
+            ok: false,
+            error: errMsg,
+          };
+        }
+
+        harnessMessages.push({
+          role: 'tool',
+          tool_call_id: tc.id,
+          content: JSON.stringify(toolResultObj),
+        });
+      }
+
+      // Append captured screenshot AFTER all tool messages for strict OpenAI/DeepSeek API compliance
+      if (pendingScreenshot) {
+        harnessMessages.push({
+          role: 'user',
+          content: [
+            { type: 'text', text: pendingScreenshot.label },
+            {
+              type: 'image_url',
+              image_url: { url: toImageDataUrl(pendingScreenshot.base64) },
+            },
+          ],
+        });
+      }
+    }
+
+    // Finalize run (runs ~1s L1 auto-benchmark tiering on draftPlugin) & compose final assistant message
+    const finalRunState = delegatedToPlugin
+      ? this.orchestrator.getState()
+      : (await this.orchestrator.finalizeHarnessRun(
+          runId,
+          'completed',
+          undefined,
+          resolvedListUrl || undefined
+        )) || this.orchestrator.getState();
+
+    assistantMsg.status = 'done';
+    assistantMsg.tokenDelta = totalUsage.totalTokens;
+
+    if (didMutateData && finalRunState && finalRunState.rows.length > 0) {
+      const detailCount = finalRunState.rows.filter(
+        (r) => (r.content || '').trim().length > 0
+      ).length;
+      assistantMsg.resultCard = this.buildResultCard(finalRunState, detailCount);
+      assistantMsg.actionSummary = `已完成 ${assistantMsg.traceSteps?.length || 1} 步操作 · 共 ${
+        finalRunState.rows.length
+      } 条`;
+    } else {
+      assistantMsg.actionSummary =
+        assistantMsg.traceSteps && assistantMsg.traceSteps.length > 0
+          ? `已完成 ${assistantMsg.traceSteps.length} 步操作`
+          : undefined;
+    }
+
+    assistantMsg.text =
+      finalReplyText ||
+      (finalRunState && finalRunState.rows.length > 0
+        ? `采集已完成，共获取 ${finalRunState.rows.length} 条记录。你可以点击下方「查看结果」查看表格与正文，或点击「沉淀为插件」保存为零 Token 复用插件。`
+        : '已完成当前页面操作。如需进一步采集或筛选，请直接告诉我。');
+
+    this.emitMessages(sessionId, true);
+  }
+}

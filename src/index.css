@@ -1,0 +1,202 @@
+@import "tailwindcss";
+
+:root {
+  --app-font-sans: "PingFang SC", -apple-system, BlinkMacSystemFont, "Segoe UI", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+  --app-font-mono: "SF Mono", "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+}
+
+@layer base {
+  html,
+  body,
+  #root {
+    height: 100%;
+    width: 100%;
+    margin: 0;
+    padding: 0;
+    overflow: hidden;
+    background-color: #ffffff;
+    color: var(--semi-color-text-0, #1c1f23);
+    font-family: var(--app-font-sans);
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+    user-select: none;
+  }
+
+  input,
+  textarea,
+  select,
+  pre,
+  code,
+  table,
+  .selectable {
+    user-select: text;
+  }
+}
+
+.font-mono-code {
+  font-family: var(--app-font-mono);
+}
+
+/* macOS Native Frameless Window Drag Regions */
+.app-drag {
+  -webkit-app-region: drag;
+}
+
+.app-no-drag {
+  -webkit-app-region: no-drag;
+}
+
+/* Guarantee Semi Design portals, SideSheets, Modals, and all close/interactive buttons are NEVER swallowed by macOS drag bar */
+.semi-portal,
+.semi-portal *,
+.semi-sidesheet,
+.semi-sidesheet *,
+.semi-sidesheet-close,
+.semi-modal,
+.semi-modal *,
+.semi-modal-close,
+.semi-popover,
+.semi-popover *,
+.semi-dropdown,
+.semi-dropdown *,
+button,
+a,
+input,
+textarea,
+select,
+[role="button"],
+[role="dialog"] {
+  -webkit-app-region: no-drag;
+}
+
+.semi-sidesheet-close,
+.semi-modal-close {
+  -webkit-app-region: no-drag !important;
+  cursor: pointer !important;
+}
+
+/* Clean Neutral Scrollbars matching Semi Design */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: rgba(28, 31, 35, 0.16);
+  border-radius: 9999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(28, 31, 35, 0.3);
+}
+
+@keyframes subtleFadeIn {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.animate-subtle-in {
+  animation: subtleFadeIn 0.18s ease-out both;
+}
+
+/* Clean Markdown Article Reading Typography (Semi Design Neutral) */
+.semi-prose {
+  color: var(--semi-color-text-0, #1c1f23);
+  line-height: 1.8;
+  font-size: 14.5px;
+}
+
+.semi-prose h1 {
+  font-size: 22px;
+  font-weight: 600;
+  line-height: 1.35;
+  margin-top: 0;
+  margin-bottom: 16px;
+  color: var(--semi-color-text-0, #1c1f23);
+}
+
+.semi-prose h2 {
+  font-size: 18px;
+  font-weight: 600;
+  line-height: 1.4;
+  margin-top: 24px;
+  margin-bottom: 10px;
+  padding-bottom: 6px;
+  border-bottom: 1px solid var(--semi-color-border, rgba(28, 31, 35, 0.08));
+  color: var(--semi-color-text-0, #1c1f23);
+}
+
+.semi-prose h3 {
+  font-size: 15.5px;
+  font-weight: 600;
+  margin-top: 20px;
+  margin-bottom: 8px;
+  color: var(--semi-color-text-0, #1c1f23);
+}
+
+.semi-prose p {
+  margin-bottom: 12px;
+  color: var(--semi-color-text-1, rgba(28, 31, 35, 0.8));
+}
+
+.semi-prose blockquote {
+  margin: 14px 0;
+  padding: 10px 14px;
+  border-left: 3px solid #0064fa;
+  background: #f9f9f9;
+  border-radius: 0 6px 6px 0;
+  color: var(--semi-color-text-2, rgba(28, 31, 35, 0.62));
+}
+
+.semi-prose code {
+  font-family: var(--app-font-mono);
+  font-size: 0.86em;
+  background: var(--semi-color-fill-0, rgba(46, 50, 56, 0.05));
+  color: #1c1f23;
+  padding: 2px 6px;
+  border-radius: 4px;
+}
+
+.semi-prose pre {
+  font-family: var(--app-font-mono);
+  font-size: 12.5px;
+  background: #f9f9f9;
+  border: 1px solid var(--semi-color-border, rgba(28, 31, 35, 0.08));
+  border-radius: 6px;
+  padding: 12px 14px;
+  overflow-x: auto;
+  margin: 14px 0;
+}
+
+.semi-prose pre code {
+  background: transparent;
+  padding: 0;
+}
+
+.semi-prose ul,
+.semi-prose ol {
+  margin: 8px 0 12px 20px;
+}
+
+.semi-prose li {
+  margin-bottom: 4px;
+}
+
+.semi-prose a {
+  color: #0064fa;
+  text-decoration: none;
+}
+
+.semi-prose a:hover {
+  text-decoration: underline;
+}

@@ -1,0 +1,208 @@
+import { app } from 'electron';
+import fs from 'node:fs';
+import path from 'node:path';
+import type {
+  AppSettings,
+  ChatSession,
+  HarvestHistoryItem,
+  WebHarvesterPlugin,
+} from '@shared/types';
+import { BUILTIN_STARTER_PLUGINS } from '@shared/pluginSchema';
+
+function loadDotEnv(): Record<string, string> {
+  const result: Record<string, string> = {};
+  const candidates = [
+    path.resolve(process.cwd(), '.env'),
+    path.resolve(app.getAppPath(), '.env'),
+  ];
+  for (const envPath of candidates) {
+    if (!fs.existsSync(envPath)) continue;
+    try {
+      const content = fs.readFileSync(envPath, 'utf-8');
+      for (const line of content.split(/\r?\n/)) {
+        const trimmed = line.trim();
+        if (!trimmed || trimmed.startsWith('#')) continue;
+        const eqIdx = trimmed.indexOf('=');
+        if (eqIdx === -1) continue;
+        const key = trimmed.slice(0, eqIdx).trim();
+        let val = trimmed.slice(eqIdx + 1).trim();
+        if (
+          (val.startsWith('"') && val.endsWith('"')) ||
+          (val.startsWith("'") && val.endsWith("'"))
+        ) {
+          val = val.slice(1, -1);
+        }
+        if (key && !(key in result)) {
+          result[key] = val;
+        }
+      }
+      break;
+    } catch {
+      // Ignore unreadable env file
+    }
+  }
+  return result;
+}
+
+class LocalStore {
+  private dataDir = '';
+  private envDefaults: Record<string, string> = {};
+
+  private ensureDir(): string {
+    if (!this.dataDir) {
+      this.dataDir = path.join(app.getPath('userData'), 'webharvester-data');
+      fs.mkdirSync(this.dataDir, { recursive: true });
+      this.envDefaults = loadDotEnv();
+    }
+    return this.dataDir;
+  }
+
+  private readJson<T>(filename: string, fallback: T): T {
+    const filePath = path.join(this.ensureDir(), filename);
+    if (!fs.existsSync(filePath)) return fallback;
+    try {
+      return JSON.parse(fs.readFileSync(filePath, 'utf-8')) as T;
+    } catch {
+      return fallback;
+    }
+  }
+
+  private writeJson(filename: string, data: unknown): void {
+    const filePath = path.join(this.ensureDir(), filename);
+    const tmpPath = `${filePath}.tmp`;
+    fs.writeFileSync(tmpPath, JSON.stringify(data, null, 2), 'utf-8');
+    fs.renameSync(tmpPath, filePath);
+  }
+
+  getSettings(): AppSettings {
+    this.ensureDir();
+    const defaults: AppSettings = {
+      apiBaseUrl:
+        process.env.DEFAULT_API_BASE_URL ||
+        this.envDefaults.DEFAULT_API_BASE_URL ||
+        'https://api.iiiiitoken.com/v1',
+      apiKey:
+        process.env.DEFAULT_API_KEY || this.envDefaults.DEFAULT_API_KEY || '',
+      model:
+        process.env.DEFAULT_MODEL ||
+        this.envDefaults.DEFAULT_MODEL ||
+        'Deepseek-v4.1-Flash-1017',
+      useVision: true,
+      defaultMaxPages: 3,
+      delayMsMin: 1200,
+      delayMsMax: 2500,
+      respectRobotsAdvisory: true,
+      authorName: '我的插件',
+    };
+
+    const saved = this.readJson<Partial<AppSettings>>('settings.json', {});
+    const merged: AppSettings = {
+      ...defaults,
+      ...saved,
+      apiBaseUrl: saved.apiBaseUrl || defaults.apiBaseUrl,
+      apiKey: saved.apiKey !== undefined ? saved.apiKey : defaults.apiKey,
+      model: saved.model || defaults.model,
+    };
+
+    // Persist initial seeded config if file doesn't exist yet
+    const settingsPath = path.join(this.ensureDir(), 'settings.json');
+    if (!fs.existsSync(settingsPath)) {
+      this.writeJson('settings.json', merged);
+    }
+    return merged;
+  }
+
+  saveSettings(patch: Partial<AppSettings>): AppSettings {
+    const current = this.getSettings();
+    const next: AppSettings = {
+      ...current,
+      ...patch,
+      apiBaseUrl: (patch.apiBaseUrl ?? current.apiBaseUrl).trim().replace(/\/+$/, ''),
+      model: (patch.model ?? current.model).trim(),
+    };
+    this.writeJson('settings.json', next);
+    return next;
+  }
+
+  getPlugins(): WebHarvesterPlugin[] {
+    const saved = this.readJson<WebHarvesterPlugin[] | null>('plugins.json', null);
+    if (!saved) {
+      this.writeJson('plugins.json', BUILTIN_STARTER_PLUGINS);
+      return [...BUILTIN_STARTER_PLUGINS];
+    }
+    return saved;
+  }
+
+  savePlugin(plugin: WebHarvesterPlugin): WebHarvesterPlugin[] {
+    const plugins = this.getPlugins();
+    const now = new Date().toISOString();
+    const updatedPlugin: WebHarvesterPlugin = {
+      ...plugin,
+      updatedAt: now,
+      createdAt: plugin.createdAt || now,
+    };
+    const idx = plugins.findIndex((p) => p.id === updatedPlugin.id);
+    if (idx >= 0) {
+      plugins[idx] = updatedPlugin;
+    } else {
+      plugins.unshift(updatedPlugin);
+    }
+    this.writeJson('plugins.json', plugins);
+    return plugins;
+  }
+
+  deletePlugin(pluginId: string): WebHarvesterPlugin[] {
+    const plugins = this.getPlugins().filter((p) => p.id !== pluginId);
+    this.writeJson('plugins.json', plugins);
+    return plugins;
+  }
+
+  getHistory(): HarvestHistoryItem[] {
+    return this.readJson<HarvestHistoryItem[]>('history.json', []);
+  }
+
+  addHistory(item: HarvestHistoryItem): HarvestHistoryItem[] {
+    const history = this.getHistory().filter((h) => h.runId !== item.runId);
+    history.unshift(item);
+    const trimmed = history.slice(0, 50);
+    this.writeJson('history.json', trimmed);
+    return trimmed;
+  }
+
+  deleteHistory(runId: string): HarvestHistoryItem[] {
+    const history = this.getHistory().filter((h) => h.runId !== runId);
+    this.writeJson('history.json', history);
+    return history;
+  }
+
+  getChatSessions(): ChatSession[] {
+    const raw = this.readJson<ChatSession[]>('chat-sessions.json', []);
+    return Array.isArray(raw) ? raw : [];
+  }
+
+  saveChatSession(session: ChatSession): ChatSession[] {
+    const sessions = this.getChatSessions().filter((s) => s.id !== session.id);
+    sessions.unshift(session);
+    sessions.sort((a, b) => (b.updatedAt || '').localeCompare(a.updatedAt || ''));
+    const trimmed = sessions.slice(0, 50);
+    this.writeJson('chat-sessions.json', trimmed);
+    return trimmed;
+  }
+
+  renameChatSession(sessionId: string, title: string): ChatSession[] {
+    const clean = title.trim();
+    const sessions = this.getChatSessions().map((s) =>
+      s.id === sessionId && clean ? { ...s, title: clean } : s
+    );
+    this.writeJson('chat-sessions.json', sessions);
+    return sessions;
+  }
+
+  deleteChatSession(sessionId: string): ChatSession[] {
+    const sessions = this.getChatSessions().filter((s) => s.id !== sessionId);
+    this.writeJson('chat-sessions.json', sessions);
+    return sessions;
+  }
+}
+
+export const localStore = new LocalStore();

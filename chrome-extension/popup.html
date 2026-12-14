@@ -1,0 +1,276 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>cuc robot AI 浏览器桥接</title>
+    <style>
+      :root {
+        --semi-primary: #0064fa;
+        --semi-primary-hover: #0052d4;
+        --semi-primary-light: #eaf2ff;
+        --semi-success: #3bb346;
+        --semi-success-bg: #eef9f0;
+        --semi-warning: #ff7d00;
+        --semi-warning-bg: #fff5ea;
+        --semi-neutral-dot: #888d92;
+        --semi-neutral-bg: #f4f5f7;
+        --semi-text-0: #1c1f23;
+        --semi-text-1: #4e5969;
+        --semi-text-2: #86909c;
+        --semi-border: #e5e6eb;
+        --semi-surface: #f7f8fa;
+      }
+
+      * {
+        box-sizing: border-box;
+        margin: 0;
+        padding: 0;
+      }
+
+      body {
+        width: 300px;
+        background: #ffffff;
+        color: var(--semi-text-0);
+        font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Helvetica Neue", "Microsoft YaHei", sans-serif;
+        font-size: 13px;
+        line-height: 1.45;
+        -webkit-font-smoothing: antialiased;
+      }
+
+      .container {
+        padding: 14px 16px 12px;
+        display: flex;
+        flex-direction: column;
+        gap: 12px;
+      }
+
+      .header {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+      }
+
+      .brand {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        min-width: 0;
+      }
+
+      .brand-icon {
+        width: 22px;
+        height: 22px;
+        border-radius: 5px;
+        flex-shrink: 0;
+      }
+
+      .brand-title {
+        font-size: 13px;
+        font-weight: 600;
+        color: var(--semi-text-0);
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+
+      .version-tag {
+        font-size: 11px;
+        font-weight: 500;
+        color: var(--semi-primary);
+        background: var(--semi-primary-light);
+        padding: 1px 6px;
+        border-radius: 4px;
+        flex-shrink: 0;
+      }
+
+      .status-card {
+        border: 1px solid var(--semi-border);
+        border-radius: 8px;
+        padding: 10px 12px;
+        background: var(--semi-neutral-bg);
+        transition: background-color 160ms ease, border-color 160ms ease;
+      }
+
+      .status-card.connected {
+        background: var(--semi-success-bg);
+        border-color: rgba(59, 179, 70, 0.28);
+      }
+
+      .status-card.paused {
+        background: var(--semi-warning-bg);
+        border-color: rgba(255, 125, 0, 0.28);
+      }
+
+      .status-row {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+      }
+
+      .status-dot {
+        width: 8px;
+        height: 8px;
+        border-radius: 50%;
+        background: var(--semi-neutral-dot);
+        flex-shrink: 0;
+      }
+
+      .status-card.connected .status-dot {
+        background: var(--semi-success);
+        box-shadow: 0 0 0 3px rgba(59, 179, 70, 0.16);
+      }
+
+      .status-card.paused .status-dot {
+        background: var(--semi-warning);
+        box-shadow: 0 0 0 3px rgba(255, 125, 0, 0.16);
+      }
+
+      .status-title {
+        font-size: 13px;
+        font-weight: 600;
+        color: var(--semi-text-0);
+      }
+
+      .status-sub {
+        margin-top: 4px;
+        padding-left: 16px;
+        font-size: 11px;
+        color: var(--semi-text-1);
+        word-break: break-all;
+      }
+
+      .tab-card {
+        border: 1px solid var(--semi-border);
+        border-radius: 8px;
+        padding: 10px 12px;
+        background: #ffffff;
+      }
+
+      .tab-label {
+        font-size: 11px;
+        font-weight: 500;
+        color: var(--semi-text-2);
+        margin-bottom: 5px;
+      }
+
+      .tab-title {
+        font-size: 12px;
+        font-weight: 500;
+        color: var(--semi-text-0);
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+
+      .tab-url {
+        margin-top: 3px;
+        font-size: 11px;
+        color: var(--semi-text-2);
+        font-family: "SF Mono", Menlo, Consolas, monospace;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+
+      .tab-empty {
+        font-size: 12px;
+        color: var(--semi-text-2);
+      }
+
+      .actions {
+        display: flex;
+        gap: 8px;
+      }
+
+      .btn {
+        flex: 1;
+        height: 32px;
+        border-radius: 6px;
+        font-size: 12px;
+        font-weight: 500;
+        cursor: pointer;
+        border: 1px solid var(--semi-border);
+        background: #ffffff;
+        color: var(--semi-text-0);
+        transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease;
+      }
+
+      .btn:hover:not(:disabled) {
+        background: var(--semi-surface);
+        border-color: #c9cdd4;
+      }
+
+      .btn:disabled {
+        opacity: 0.6;
+        cursor: default;
+      }
+
+      .btn-primary {
+        background: var(--semi-primary);
+        border-color: var(--semi-primary);
+        color: #ffffff;
+      }
+
+      .btn-primary:hover:not(:disabled) {
+        background: var(--semi-primary-hover);
+        border-color: var(--semi-primary-hover);
+      }
+
+      .btn-outline-primary {
+        color: var(--semi-primary);
+        border-color: rgba(0, 100, 250, 0.32);
+        background: #ffffff;
+      }
+
+      .btn-outline-primary:hover:not(:disabled) {
+        background: var(--semi-primary-light);
+        border-color: var(--semi-primary);
+      }
+
+      .footer {
+        border-top: 1px solid #f0f1f5;
+        padding-top: 8px;
+        font-size: 11px;
+        color: var(--semi-text-2);
+        text-align: center;
+      }
+    </style>
+  </head>
+  <body>
+    <div class="container">
+      <div class="header">
+        <div class="brand">
+          <img class="brand-icon" src="icons/icon48.png" alt="cuc robot" />
+          <span class="brand-title">cuc robot AI 浏览器桥接</span>
+        </div>
+        <span class="version-tag" id="versionTag">v1.0.0</span>
+      </div>
+
+      <div class="status-card" id="statusCard">
+        <div class="status-row">
+          <span class="status-dot" id="statusDot"></span>
+          <span class="status-title" id="statusTitle">正在检测连接状态...</span>
+        </div>
+        <div class="status-sub" id="statusSub">本机桥接地址 ws://127.0.0.1:17892</div>
+      </div>
+
+      <div class="tab-card">
+        <div class="tab-label">当前同步标签页</div>
+        <div id="tabContent">
+          <div class="tab-empty">正在读取活跃网页标签页...</div>
+        </div>
+      </div>
+
+      <div class="actions">
+        <button type="button" class="btn" id="toggleBtn">暂停桥接</button>
+        <button type="button" class="btn btn-outline-primary" id="reconnectBtn">重新连接</button>
+      </div>
+
+      <div class="footer">仅连接本机 127.0.0.1:17892 · 仅操作当前活跃网页</div>
+    </div>
+
+    <script src="popup.js"></script>
+  </body>
+</html>

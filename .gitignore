@@ -16,6 +16,13 @@
 .env.*
 !.env.example
 
+# Node & Build artifacts
+node_modules/
+dist/
+dist-electron/
+release/
+*.tsbuildinfo
+
 # Logs & temp files
 *.log
 logs/
