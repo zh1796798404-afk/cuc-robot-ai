@@ -38,6 +38,15 @@ export const TopBar: React.FC<TopBarProps> = ({
   disableDrag = false,
 }) => {
   const [engineMenuOpen, setEngineMenuOpen] = useState(false);
+  const nativeEngineName =
+    typeof window !== 'undefined' ? window.__CUC_NATIVE_ENGINE__ : undefined;
+  const embeddedTitle =
+    nativeEngineName === 'WKWebView'
+      ? '原生内置浏览器（Safari 内核 · 推荐）'
+      : nativeEngineName === 'Edge WebView2'
+        ? '原生内置浏览器（Edge 内核 · 推荐）'
+        : '内置浏览器（推荐）';
+  const embeddedLabel = nativeEngineName ? '原生浏览器' : '内置浏览器';
 
   useEffect(() => {
     setEngineMenuOpen(false);
@@ -45,6 +54,7 @@ export const TopBar: React.FC<TopBarProps> = ({
 
   return (
     <header
+      data-tauri-drag-region={disableDrag ? undefined : ''}
       className={`h-[46px] shrink-0 bg-white pl-[80px] pr-3.5 flex items-center justify-between gap-3 select-none ${
         disableDrag ? 'app-no-drag' : 'app-drag'
       }`}
@@ -122,10 +132,12 @@ export const TopBar: React.FC<TopBarProps> = ({
                 <div className="flex items-start justify-between gap-3 py-0.5 w-full">
                   <div className="min-w-0">
                     <div className="text-[12.5px] font-medium text-[#1c1f23]">
-                      内置浏览器（推荐）
+                      {embeddedTitle}
                     </div>
                     <div className="text-[11px] text-[rgba(28,31,35,0.5)]">
-                      开箱即用，遇强风控自动切本机浏览器
+                      {nativeEngineName
+                        ? '系统原厂正版内核，单浏览器即可直连全网'
+                        : '开箱即用，遇强风控自动切本机浏览器'}
                     </div>
                   </div>
                   {engineMode === 'embedded' && (
@@ -192,7 +204,7 @@ export const TopBar: React.FC<TopBarProps> = ({
                         : '#0064fa',
                 }}
               />
-              <span>{engineMode === 'chrome_extension' ? '本机浏览器' : '内置浏览器'}</span>
+              <span>{engineMode === 'chrome_extension' ? '本机浏览器' : embeddedLabel}</span>
               <IconChevronDown size="extra-small" style={{ color: 'rgba(28, 31, 35, 0.45)' }} />
             </span>
           </Button>

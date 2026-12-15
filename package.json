@@ -7,9 +7,14 @@
   "main": "dist-electron/main.cjs",
   "scripts": {
     "dev": "tsx scripts/dev.mjs",
-    "build:electron": "node scripts/build-electron.mjs",
+    "dev:renderer": "vite",
     "build:renderer": "vite build",
+    "build:electron": "node scripts/build-electron.mjs",
+    "build:engine-sidecar": "node scripts/build-engine.mjs",
     "build": "npm run build:renderer && npm run build:electron",
+    "build:tauri-assets": "npm run build:renderer && npm run build:engine-sidecar",
+    "tauri:dev": "tauri dev",
+    "tauri:build": "tauri build",
     "start": "npm run build && electron .",
     "typecheck": "tsc --noEmit",
     "pack:mac": "npm run build && electron-builder --mac --dir",
@@ -19,6 +24,7 @@
   "dependencies": {
     "@douyinfe/semi-icons": "^2.105.2",
     "@douyinfe/semi-ui-19": "^2.105.2",
+    "@tauri-apps/api": "^2.13.0",
     "cheerio": "^1.2.0",
     "lucide-react": "^0.475.0",
     "react": "^19.0.0",
@@ -28,6 +34,7 @@
   },
   "devDependencies": {
     "@tailwindcss/vite": "^4.0.14",
+    "@tauri-apps/cli": "^2.13.1",
     "@types/node": "^22.13.10",
     "@types/react": "^19.0.10",
     "@types/react-dom": "^19.0.4",

@@ -5,11 +5,14 @@ import { LocaleProvider } from '@douyinfe/semi-ui-19';
 import zh_CN from '@douyinfe/semi-ui-19/lib/es/locale/source/zh_CN';
 import App from './App';
 import './index.css';
+import { initTauriBridgeIfNeeded } from './tauriBridge';
 
-ReactDOM.createRoot(document.getElementById('root')!).render(
-  <React.StrictMode>
-    <LocaleProvider locale={zh_CN}>
-      <App />
-    </LocaleProvider>
-  </React.StrictMode>
-);
+void initTauriBridgeIfNeeded().finally(() => {
+  ReactDOM.createRoot(document.getElementById('root')!).render(
+    <React.StrictMode>
+      <LocaleProvider locale={zh_CN}>
+        <App />
+      </LocaleProvider>
+    </React.StrictMode>
+  );
+});

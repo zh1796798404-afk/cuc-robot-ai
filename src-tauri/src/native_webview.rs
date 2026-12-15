@@ -1,0 +1,763 @@
+use serde::{Deserialize, Serialize};
+use tauri::Webview;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NativeCookie {
+    pub name: String,
+    pub value: String,
+    pub domain: String,
+    pub path: String,
+    pub secure: bool,
+    pub http_only: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NativeNavState {
+    pub url: String,
+    pub title: String,
+    pub is_loading: bool,
+    pub can_go_back: bool,
+    pub can_go_forward: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CaptureRect {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+/// Crop / downscale / encode raw PNG bytes into a compact dataUrl (`image/jpeg` or `image/png`).
+pub fn process_screenshot_bytes(
+    png_bytes: &[u8],
+    rect: Option<&CaptureRect>,
+    view_logical_width: Option<f64>,
+    max_width: Option<u32>,
+    jpeg_quality: Option<u8>,
+) -> Result<(String, u32, u32), String> {
+    use base64::Engine as _;
+    use image::ImageReader;
+    use std::io::Cursor;
+
+    let mut img = ImageReader::new(Cursor::new(png_bytes))
+        .with_guessed_format()
+        .map_err(|e| format!("decode format failed: {e}"))?
+        .decode()
+        .map_err(|e| format!("decode image failed: {e}"))?;
+
+    if let Some(r) = rect {
+        let img_w = img.width() as f64;
+        let img_h = img.height() as f64;
+        let scale = match view_logical_width {
+            Some(lw) if lw > 10.0 => (img_w / lw).clamp(0.5, 4.0),
+            _ => 1.0,
+        };
+        let cx = ((r.x * scale).round().max(0.0) as u32).min(img.width().saturating_sub(1));
+        let cy = ((r.y * scale).round().max(0.0) as u32).min(img.height().saturating_sub(1));
+        let cw = ((r.width * scale).round().max(1.0) as u32).min(img.width().saturating_sub(cx));
+        let ch = ((r.height * scale).round().max(1.0) as u32).min(img.height().saturating_sub(cy));
+        if cw >= 4 && ch >= 4 && img_w > 0.0 && img_h > 0.0 {
+            img = img.crop_imm(cx, cy, cw, ch);
+        }
+    }
+
+    if let Some(mw) = max_width {
+        if mw > 0 && img.width() > mw {
+            let new_h = ((img.height() as f64) * (mw as f64 / img.width() as f64)).round().max(1.0) as u32;
+            img = img.resize(mw, new_h, image::imageops::FilterType::Triangle);
+        }
+    }
+
+    let final_w = img.width();
+    let final_h = img.height();
+
+    let mut out_buf = Vec::new();
+    let mime = if let Some(q) = jpeg_quality {
+        let rgb = img.to_rgb8();
+        let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out_buf, q.clamp(40, 95));
+        enc.encode_image(&rgb)
+            .map_err(|e| format!("jpeg encode failed: {e}"))?;
+        "image/jpeg"
+    } else {
+        img.write_to(&mut Cursor::new(&mut out_buf), image::ImageFormat::Png)
+            .map_err(|e| format!("png encode failed: {e}"))?;
+        "image/png"
+    };
+
+    let b64 = base64::engine::general_purpose::STANDARD.encode(&out_buf);
+    Ok((format!("data:{mime};base64,{b64}"), final_w, final_h))
+}
+
+fn wrap_js_for_json_return(script: &str) -> String {
+    // Strip trailing semicolons so IIFEs like `(() => {...})();` remain valid expressions inside `return (...)`.
+    // Executed via WKWebView.callAsyncJavaScript (macOS) or ICoreWebView2.ExecuteScript (Windows) — 100% CSP-proof.
+    let clean = script.trim().trim_end_matches(';');
+    format!(
+        r#"try {{
+  const __val = await (async () => {{
+    return ({clean});
+  }})();
+  return JSON.stringify({{ __ok: true, value: __val === undefined ? null : __val }});
+}} catch (__err) {{
+  return JSON.stringify({{ __ok: false, error: String(__err && __err.message ? __err.message : __err) }});
+}}"#
+    )
+}
+
+#[cfg(target_os = "macos")]
+pub async fn eval_js(
+    webview: &Webview,
+    script: &str,
+    timeout_ms: u64,
+) -> Result<serde_json::Value, String> {
+    use block2::RcBlock;
+    use objc2::runtime::AnyObject;
+    use objc2_foundation::{NSError, NSString};
+    use objc2_web_kit::{WKContentWorld, WKWebView};
+    use std::cell::RefCell;
+
+    let body = wrap_js_for_json_return(script);
+    let (tx, rx) = tokio::sync::oneshot::channel::<Result<String, String>>();
+    let tx_cell = RefCell::new(Some(tx));
+
+    webview
+        .with_webview(move |platform_wv| {
+            let ptr = platform_wv.inner() as *mut WKWebView;
+            if ptr.is_null() {
+                if let Some(tx) = tx_cell.borrow_mut().take() {
+                    let _ = tx.send(Err("WKWebView pointer is null".into()));
+                }
+                return;
+            }
+            unsafe {
+                let wk: &WKWebView = &*ptr;
+                let mtm = objc2::MainThreadMarker::new_unchecked();
+                let ns_script = NSString::from_str(&body);
+                let world = WKContentWorld::pageWorld(mtm);
+                let block = RcBlock::new(move |res: *mut AnyObject, err: *mut NSError| {
+                    let Some(tx) = tx_cell.borrow_mut().take() else {
+                        return;
+                    };
+                    if !err.is_null() {
+                        let e_ref = &*err;
+                        let msg = e_ref.localizedDescription().to_string();
+                        let _ = tx.send(Err(msg));
+                        return;
+                    }
+                    if res.is_null() {
+                        let _ = tx.send(Ok("{\"__ok\":true,\"value\":null}".into()));
+                        return;
+                    }
+                    // Extract NSString returned by JSON.stringify
+                    let ns_str: Option<&NSString> =
+                        (&*res).downcast_ref::<NSString>();
+                    if let Some(s) = ns_str {
+                        let _ = tx.send(Ok(s.to_string()));
+                    } else {
+                        let _ = tx.send(Ok("{\"__ok\":true,\"value\":null}".into()));
+                    }
+                });
+                wk.callAsyncJavaScript_arguments_inFrame_inContentWorld_completionHandler(
+                    &ns_script,
+                    None,
+                    None,
+                    &world,
+                    Some(&block),
+                );
+            }
+        })
+        .map_err(|e| format!("with_webview failed: {e}"))?;
+
+    let raw_json = tokio::time::timeout(std::time::Duration::from_millis(timeout_ms.max(1500)), rx)
+        .await
+        .map_err(|_| format!("WKWebView eval timed out after {timeout_ms}ms"))?
+        .map_err(|_| "WKWebView eval channel closed".to_string())??;
+
+    let parsed: serde_json::Value = serde_json::from_str(&raw_json)
+        .map_err(|e| format!("Invalid eval JSON: {e}"))?;
+    if parsed.get("__ok").and_then(|v| v.as_bool()) == Some(true) {
+        Ok(parsed.get("value").cloned().unwrap_or(serde_json::Value::Null))
+    } else {
+        Err(parsed
+            .get("error")
+            .and_then(|v| v.as_str())
+            .unwrap_or("Unknown JS error")
+            .to_string())
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub async fn capture_screenshot(
+    webview: &Webview,
+    rect: Option<CaptureRect>,
+    max_width: Option<u32>,
+    jpeg_quality: Option<u8>,
+) -> Result<(String, u32, u32), String> {
+    use block2::RcBlock;
+    use objc2_app_kit::{NSBitmapImageFileType, NSBitmapImageRep, NSImage};
+    use objc2_foundation::{NSDictionary, NSError};
+    use objc2_web_kit::{WKSnapshotConfiguration, WKWebView};
+    use std::cell::RefCell;
+
+    let (tx, rx) = tokio::sync::oneshot::channel::<Result<(Vec<u8>, f64), String>>();
+    let tx_cell = RefCell::new(Some(tx));
+
+    webview
+        .with_webview(move |platform_wv| {
+            let ptr = platform_wv.inner() as *mut WKWebView;
+            if ptr.is_null() {
+                if let Some(tx) = tx_cell.borrow_mut().take() {
+                    let _ = tx.send(Err("WKWebView pointer is null".into()));
+                }
+                return;
+            }
+            unsafe {
+                let wk: &WKWebView = &*ptr;
+                let mtm = objc2::MainThreadMarker::new_unchecked();
+                let bounds = wk.bounds();
+                let logical_w = bounds.size.width;
+                let cfg = WKSnapshotConfiguration::new(mtm);
+                cfg.setRect(bounds);
+                let block = RcBlock::new(move |img: *mut NSImage, err: *mut NSError| {
+                    let Some(tx) = tx_cell.borrow_mut().take() else {
+                        return;
+                    };
+                    if !err.is_null() {
+                        let _ = tx.send(Err((&*err).localizedDescription().to_string()));
+                        return;
+                    }
+                    if img.is_null() {
+                        let _ = tx.send(Err("WKWebView snapshot returned null image".into()));
+                        return;
+                    }
+                    let ns_img = &*img;
+                    let Some(tiff) = ns_img.TIFFRepresentation() else {
+                        let _ = tx.send(Err("Failed to read TIFFRepresentation".into()));
+                        return;
+                    };
+                    let Some(rep) = NSBitmapImageRep::imageRepWithData(&tiff) else {
+                        let _ = tx.send(Err("Failed to build NSBitmapImageRep".into()));
+                        return;
+                    };
+                    let empty_props = NSDictionary::new();
+                    let Some(png_data) = rep.representationUsingType_properties(
+                        NSBitmapImageFileType::PNG,
+                        &empty_props,
+                    ) else {
+                        let _ = tx.send(Err("Failed to encode snapshot PNG".into()));
+                        return;
+                    };
+                    let bytes = png_data.to_vec();
+                    let _ = tx.send(Ok((bytes, logical_w)));
+                });
+                wk.takeSnapshotWithConfiguration_completionHandler(Some(&cfg), &block);
+            }
+        })
+        .map_err(|e| format!("with_webview snapshot failed: {e}"))?;
+
+    let (png_bytes, logical_w) = tokio::time::timeout(std::time::Duration::from_secs(15), rx)
+        .await
+        .map_err(|_| "WKWebView screenshot timed out".to_string())?
+        .map_err(|_| "WKWebView screenshot channel closed".to_string())??;
+
+    process_screenshot_bytes(&png_bytes, rect.as_ref(), Some(logical_w), max_width, jpeg_quality)
+}
+
+#[cfg(target_os = "macos")]
+pub async fn get_cookies(
+    webview: &Webview,
+    filter_url: Option<String>,
+) -> Result<Vec<NativeCookie>, String> {
+    use block2::RcBlock;
+    use objc2_foundation::{NSArray, NSHTTPCookie};
+    use objc2_web_kit::WKWebView;
+    use std::cell::RefCell;
+
+    let (tx, rx) = tokio::sync::oneshot::channel::<Vec<NativeCookie>>();
+    let tx_cell = RefCell::new(Some(tx));
+
+    webview
+        .with_webview(move |platform_wv| {
+            let ptr = platform_wv.inner() as *mut WKWebView;
+            if ptr.is_null() {
+                if let Some(tx) = tx_cell.borrow_mut().take() {
+                    let _ = tx.send(Vec::new());
+                }
+                return;
+            }
+            unsafe {
+                let wk: &WKWebView = &*ptr;
+                let store = wk.configuration().websiteDataStore().httpCookieStore();
+                let block = RcBlock::new(move |cookies: std::ptr::NonNull<NSArray<NSHTTPCookie>>| {
+                    let Some(tx) = tx_cell.borrow_mut().take() else {
+                        return;
+                    };
+                    let arr = cookies.as_ref();
+                    let count = arr.count();
+                    let mut out = Vec::with_capacity(count);
+                    for i in 0..count {
+                        let c = arr.objectAtIndex(i);
+                        out.push(NativeCookie {
+                            name: c.name().to_string(),
+                            value: c.value().to_string(),
+                            domain: c.domain().to_string(),
+                            path: c.path().to_string(),
+                            secure: c.isSecure(),
+                            http_only: c.isHTTPOnly(),
+                        });
+                    }
+                    let _ = tx.send(out);
+                });
+                store.getAllCookies(&block);
+            }
+        })
+        .map_err(|e| format!("with_webview cookies failed: {e}"))?;
+
+    let all = tokio::time::timeout(std::time::Duration::from_secs(6), rx)
+        .await
+        .map_err(|_| "WKWebView getAllCookies timed out".to_string())?
+        .map_err(|_| "WKWebView cookies channel closed".to_string())?;
+
+    let Some(raw_url) = filter_url else {
+        return Ok(all);
+    };
+    let Ok(parsed) = url::Url::parse(&raw_url) else {
+        return Ok(all);
+    };
+    let Some(host) = parsed.host_str().map(|h| h.to_lowercase()) else {
+        return Ok(all);
+    };
+    let req_path = parsed.path();
+    let is_https = parsed.scheme() == "https";
+
+    Ok(all
+        .into_iter()
+        .filter(|c| {
+            if c.secure && !is_https {
+                return false;
+            }
+            let dom = c.domain.trim_start_matches('.').to_lowercase();
+            let host_ok = host == dom || host.ends_with(&format!(".{dom}"));
+            let path_ok = c.path.is_empty() || c.path == "/" || req_path.starts_with(&c.path);
+            host_ok && path_ok
+        })
+        .collect())
+}
+
+#[cfg(target_os = "macos")]
+pub async fn get_nav_state(webview: &Webview) -> Result<NativeNavState, String> {
+    use objc2_web_kit::WKWebView;
+    use std::cell::RefCell;
+
+    let (tx, rx) = tokio::sync::oneshot::channel::<NativeNavState>();
+    let tx_cell = RefCell::new(Some(tx));
+
+    webview
+        .with_webview(move |platform_wv| {
+            let ptr = platform_wv.inner() as *mut WKWebView;
+            let state = if ptr.is_null() {
+                NativeNavState {
+                    url: String::new(),
+                    title: String::new(),
+                    is_loading: false,
+                    can_go_back: false,
+                    can_go_forward: false,
+                }
+            } else {
+                unsafe {
+                    let wk: &WKWebView = &*ptr;
+                    let url = wk
+                        .URL()
+                        .and_then(|u| u.absoluteString())
+                        .map(|s| s.to_string())
+                        .unwrap_or_default();
+                    let title = wk.title().map(|s| s.to_string()).unwrap_or_default();
+                    NativeNavState {
+                        url,
+                        title,
+                        is_loading: wk.isLoading(),
+                        can_go_back: wk.canGoBack(),
+                        can_go_forward: wk.canGoForward(),
+                    }
+                }
+            };
+            if let Some(tx) = tx_cell.borrow_mut().take() {
+                let _ = tx.send(state);
+            }
+        })
+        .map_err(|e| format!("with_webview state failed: {e}"))?;
+
+    rx.await.map_err(|_| "nav state channel closed".to_string())
+}
+
+#[cfg(target_os = "macos")]
+pub async fn nav_action(webview: &Webview, action: &str) -> Result<(), String> {
+    use objc2_web_kit::WKWebView;
+    let act = action.to_string();
+    webview
+        .with_webview(move |platform_wv| {
+            let ptr = platform_wv.inner() as *mut WKWebView;
+            if ptr.is_null() {
+                return;
+            }
+            unsafe {
+                let wk: &WKWebView = &*ptr;
+                match act.as_str() {
+                    "back" => {
+                        let _ = wk.goBack();
+                    }
+                    "forward" => {
+                        let _ = wk.goForward();
+                    }
+                    "reload" => {
+                        let _ = wk.reload();
+                    }
+                    _ => {}
+                }
+            }
+        })
+        .map_err(|e| format!("nav_action failed: {e}"))
+}
+
+#[cfg(target_os = "macos")]
+pub async fn navigate_url(webview: &Webview, target_url: &str) -> Result<(), String> {
+    use objc2_foundation::{NSString, NSURL, NSURLRequest};
+    use objc2_web_kit::WKWebView;
+    let url_str = target_url.to_string();
+    webview
+        .with_webview(move |platform_wv| {
+            let ptr = platform_wv.inner() as *mut WKWebView;
+            if ptr.is_null() {
+                return;
+            }
+            unsafe {
+                let wk: &WKWebView = &*ptr;
+                let ns_str = NSString::from_str(&url_str);
+                if let Some(ns_url) = NSURL::URLWithString(&ns_str) {
+                    let req = NSURLRequest::requestWithURL(&ns_url);
+                    let _ = wk.loadRequest(&req);
+                }
+            }
+        })
+        .map_err(|e| format!("navigate_url failed: {e}"))
+}
+
+#[cfg(target_os = "macos")]
+pub async fn clear_session(webview: &Webview) -> Result<(), String> {
+    use block2::RcBlock;
+    use objc2_foundation::NSDate;
+    use objc2_web_kit::{WKWebView, WKWebsiteDataStore};
+    use std::cell::RefCell;
+
+    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+    let tx_cell = RefCell::new(Some(tx));
+
+    webview
+        .with_webview(move |platform_wv| {
+            let ptr = platform_wv.inner() as *mut WKWebView;
+            if ptr.is_null() {
+                if let Some(tx) = tx_cell.borrow_mut().take() {
+                    let _ = tx.send(());
+                }
+                return;
+            }
+            unsafe {
+                let wk: &WKWebView = &*ptr;
+                let mtm = objc2::MainThreadMarker::new_unchecked();
+                let store = wk.configuration().websiteDataStore();
+                let types = WKWebsiteDataStore::allWebsiteDataTypes(mtm);
+                let epoch = NSDate::dateWithTimeIntervalSince1970(0.0);
+                let block = RcBlock::new(move || {
+                    if let Some(tx) = tx_cell.borrow_mut().take() {
+                        let _ = tx.send(());
+                    }
+                });
+                store.removeDataOfTypes_modifiedSince_completionHandler(&types, &epoch, &block);
+            }
+        })
+        .map_err(|e| format!("clear_session failed: {e}"))?;
+
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(8), rx).await;
+    Ok(())
+}
+
+// =============================================================================
+// Windows Native Microsoft Edge WebView2 Implementation (ICoreWebView2)
+// =============================================================================
+
+#[cfg(target_os = "windows")]
+pub async fn eval_js(
+    webview: &Webview,
+    script: &str,
+    timeout_ms: u64,
+) -> Result<serde_json::Value, String> {
+    use webview2_com::ExecuteScriptCompletedHandler;
+    use windows::core::HSTRING;
+
+    let clean = script.trim().trim_end_matches(';');
+    let wrapped = format!(
+        r#"(() => {{ try {{ const v = ({clean}); return JSON.stringify({{ __ok: true, value: v === undefined ? null : v }}); }} catch (e) {{ return JSON.stringify({{ __ok: false, error: String(e && e.message || e) }}); }} }})()"#
+    );
+    let (tx, rx) = tokio::sync::oneshot::channel::<Result<String, String>>();
+    let tx_shared = std::sync::Arc::new(std::sync::Mutex::new(Some(tx)));
+
+    webview
+        .with_webview(move |platform_wv| unsafe {
+            if let Ok(core) = platform_wv.controller().CoreWebView2() {
+                let tx_cb = tx_shared.clone();
+                let handler = ExecuteScriptCompletedHandler::create(Box::new(move |hr, result| {
+                    if let Some(tx) = tx_cb.lock().ok().and_then(|mut g| g.take()) {
+                        if hr.is_ok() {
+                            let _ = tx.send(Ok(result));
+                        } else {
+                            let _ = tx.send(Err(format!("WebView2 ExecuteScript failed: {hr:?}")));
+                        }
+                    }
+                    Ok(())
+                }));
+                let _ = core.ExecuteScript(&HSTRING::from(wrapped), &handler);
+            }
+        })
+        .map_err(|e| format!("with_webview failed: {e}"))?;
+
+    let raw = tokio::time::timeout(std::time::Duration::from_millis(timeout_ms.max(1500)), rx)
+        .await
+        .map_err(|_| format!("WebView2 eval timed out after {timeout_ms}ms"))?
+        .map_err(|_| "WebView2 eval channel closed".to_string())??;
+
+    // WebView2 returns JSON-encoded string literal when script returns string
+    let inner_str: String = serde_json::from_str(&raw).unwrap_or(raw);
+    let parsed: serde_json::Value = serde_json::from_str(&inner_str)
+        .map_err(|e| format!("Invalid WebView2 eval JSON: {e}"))?;
+    if parsed.get("__ok").and_then(|v| v.as_bool()) == Some(true) {
+        Ok(parsed.get("value").cloned().unwrap_or(serde_json::Value::Null))
+    } else {
+        Err(parsed
+            .get("error")
+            .and_then(|v| v.as_str())
+            .unwrap_or("Unknown WebView2 JS error")
+            .to_string())
+    }
+}
+
+#[cfg(target_os = "windows")]
+pub async fn capture_screenshot(
+    webview: &Webview,
+    rect: Option<CaptureRect>,
+    max_width: Option<u32>,
+    jpeg_quality: Option<u8>,
+) -> Result<(String, u32, u32), String> {
+    use webview2_com::CapturePreviewCompletedHandler;
+    use webview2_com::Microsoft::Web::WebView2::Win32::COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT_PNG;
+    use windows::Win32::System::Com::StructuredStorage::CreateStreamOnHGlobal;
+    use windows::Win32::System::Com::{IStream, STREAM_SEEK_SET};
+
+    let (tx, rx) = tokio::sync::oneshot::channel::<Result<Vec<u8>, String>>();
+    let tx_shared = std::sync::Arc::new(std::sync::Mutex::new(Some(tx)));
+
+    webview
+        .with_webview(move |platform_wv| unsafe {
+            if let Ok(core) = platform_wv.controller().CoreWebView2() {
+                if let Ok(stream) = CreateStreamOnHGlobal(None, true) {
+                    let stream_clone: IStream = stream.clone();
+                    let tx_cb = tx_shared.clone();
+                    let handler = CapturePreviewCompletedHandler::create(Box::new(move |hr| {
+                        if let Some(tx) = tx_cb.lock().ok().and_then(|mut g| g.take()) {
+                            if hr.is_err() {
+                                let _ = tx.send(Err(format!("CapturePreview error: {hr:?}")));
+                                return Ok(());
+                            }
+                            let _ = stream_clone.Seek(0, STREAM_SEEK_SET, None);
+                            let mut bytes = Vec::new();
+                            let mut chunk = [0u8; 16384];
+                            loop {
+                                let mut read = 0u32;
+                                let r = stream_clone.Read(
+                                    chunk.as_mut_ptr() as *mut _,
+                                    chunk.len() as u32,
+                                    Some(&mut read),
+                                );
+                                if read == 0 {
+                                    break;
+                                }
+                                bytes.extend_from_slice(&chunk[..read as usize]);
+                                if r.is_err() {
+                                    break;
+                                }
+                            }
+                            let _ = tx.send(Ok(bytes));
+                        }
+                        Ok(())
+                    }));
+                    let _ = core.CapturePreview(
+                        COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT_PNG,
+                        &stream,
+                        &handler,
+                    );
+                }
+            }
+        })
+        .map_err(|e| format!("with_webview capture failed: {e}"))?;
+
+    let png_bytes = tokio::time::timeout(std::time::Duration::from_secs(15), rx)
+        .await
+        .map_err(|_| "WebView2 screenshot timed out".to_string())?
+        .map_err(|_| "WebView2 screenshot channel closed".to_string())??;
+
+    process_screenshot_bytes(&png_bytes, rect.as_ref(), None, max_width, jpeg_quality)
+}
+
+#[cfg(target_os = "windows")]
+pub async fn get_cookies(
+    webview: &Webview,
+    filter_url: Option<String>,
+) -> Result<Vec<NativeCookie>, String> {
+    use webview2_com::GetCookiesCompletedHandler;
+    use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2_2;
+    use windows::core::{HSTRING, Interface, PWSTR};
+
+    let uri_str = filter_url.unwrap_or_default();
+    let (tx, rx) = tokio::sync::oneshot::channel::<Vec<NativeCookie>>();
+    let tx_shared = std::sync::Arc::new(std::sync::Mutex::new(Some(tx)));
+
+    webview
+        .with_webview(move |platform_wv| unsafe {
+            if let Ok(core) = platform_wv.controller().CoreWebView2() {
+                if let Ok(core2) = core.cast::<ICoreWebView2_2>() {
+                    if let Ok(mgr) = core2.CookieManager() {
+                        let tx_cb = tx_shared.clone();
+                        let handler = GetCookiesCompletedHandler::create(Box::new(move |_hr, list| {
+                            let mut out = Vec::new();
+                            if let Some(list) = list {
+                                let mut count = 0u32;
+                                let _ = list.Count(&mut count);
+                                for i in 0..count {
+                                    if let Ok(c) = list.GetValueAtIndex(i) {
+                                        let mut name = PWSTR::null();
+                                        let mut val = PWSTR::null();
+                                        let mut dom = PWSTR::null();
+                                        let mut pth = PWSTR::null();
+                                        let mut sec = windows::Win32::Foundation::BOOL(0);
+                                        let mut http = windows::Win32::Foundation::BOOL(0);
+                                        let _ = c.Name(&mut name);
+                                        let _ = c.Value(&mut val);
+                                        let _ = c.Domain(&mut dom);
+                                        let _ = c.Path(&mut pth);
+                                        let _ = c.IsSecure(&mut sec);
+                                        let _ = c.IsHttpOnly(&mut http);
+                                        out.push(NativeCookie {
+                                            name: name.to_string().unwrap_or_default(),
+                                            value: val.to_string().unwrap_or_default(),
+                                            domain: dom.to_string().unwrap_or_default(),
+                                            path: pth.to_string().unwrap_or_default(),
+                                            secure: sec.as_bool(),
+                                            http_only: http.as_bool(),
+                                        });
+                                    }
+                                }
+                            }
+                            if let Some(tx) = tx_cb.lock().ok().and_then(|mut g| g.take()) {
+                                let _ = tx.send(out);
+                            }
+                            Ok(())
+                        }));
+                        let _ = mgr.GetCookies(&HSTRING::from(uri_str), &handler);
+                        return;
+                    }
+                }
+            }
+            if let Some(tx) = tx_shared.lock().ok().and_then(|mut g| g.take()) {
+                let _ = tx.send(Vec::new());
+            }
+        })
+        .map_err(|e| format!("WebView2 cookies failed: {e}"))?;
+
+    Ok(rx.await.unwrap_or_default())
+}
+
+#[cfg(target_os = "windows")]
+pub async fn get_nav_state(webview: &Webview) -> Result<NativeNavState, String> {
+    use windows::core::PWSTR;
+    let (tx, rx) = tokio::sync::oneshot::channel::<NativeNavState>();
+    let tx_shared = std::sync::Arc::new(std::sync::Mutex::new(Some(tx)));
+    webview
+        .with_webview(move |platform_wv| unsafe {
+            let mut state = NativeNavState {
+                url: String::new(),
+                title: String::new(),
+                is_loading: false,
+                can_go_back: false,
+                can_go_forward: false,
+            };
+            if let Ok(core) = platform_wv.controller().CoreWebView2() {
+                let mut src = PWSTR::null();
+                let mut title = PWSTR::null();
+                let mut back = windows::Win32::Foundation::BOOL(0);
+                let mut fwd = windows::Win32::Foundation::BOOL(0);
+                let _ = core.Source(&mut src);
+                let _ = core.DocumentTitle(&mut title);
+                let _ = core.CanGoBack(&mut back);
+                let _ = core.CanGoForward(&mut fwd);
+                state.url = src.to_string().unwrap_or_default();
+                state.title = title.to_string().unwrap_or_default();
+                state.can_go_back = back.as_bool();
+                state.can_go_forward = fwd.as_bool();
+            }
+            if let Some(tx) = tx_shared.lock().ok().and_then(|mut g| g.take()) {
+                let _ = tx.send(state);
+            }
+        })
+        .map_err(|e| format!("WebView2 state failed: {e}"))?;
+    rx.await.map_err(|_| "state channel closed".to_string())
+}
+
+#[cfg(target_os = "windows")]
+pub async fn nav_action(webview: &Webview, action: &str) -> Result<(), String> {
+    let act = action.to_string();
+    webview
+        .with_webview(move |platform_wv| unsafe {
+            if let Ok(core) = platform_wv.controller().CoreWebView2() {
+                match act.as_str() {
+                    "back" => { let _ = core.GoBack(); }
+                    "forward" => { let _ = core.GoForward(); }
+                    "reload" => { let _ = core.Reload(); }
+                    _ => {}
+                }
+            }
+        })
+        .map_err(|e| format!("WebView2 nav_action failed: {e}"))
+}
+
+#[cfg(target_os = "windows")]
+pub async fn navigate_url(webview: &Webview, target_url: &str) -> Result<(), String> {
+    use windows::core::HSTRING;
+    let url_str = target_url.to_string();
+    webview
+        .with_webview(move |platform_wv| unsafe {
+            if let Ok(core) = platform_wv.controller().CoreWebView2() {
+                let _ = core.Navigate(&HSTRING::from(url_str));
+            }
+        })
+        .map_err(|e| format!("WebView2 navigate failed: {e}"))
+}
+
+#[cfg(target_os = "windows")]
+pub async fn clear_session(webview: &Webview) -> Result<(), String> {
+    use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2_2;
+    use windows::core::Interface;
+    webview
+        .with_webview(move |platform_wv| unsafe {
+            if let Ok(core) = platform_wv.controller().CoreWebView2() {
+                if let Ok(core2) = core.cast::<ICoreWebView2_2>() {
+                    if let Ok(mgr) = core2.CookieManager() {
+                        let _ = mgr.DeleteAllCookies();
+                    }
+                }
+            }
+        })
+        .map_err(|e| format!("WebView2 clear_session failed: {e}"))
+}

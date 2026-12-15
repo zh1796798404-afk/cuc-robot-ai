@@ -5465,7 +5465,10 @@ export class BrowserEngine {
               href: anchor ? anchor.href : undefined,
               src: img ? (img.getAttribute('src') || img.src || undefined) : undefined,
             };
-            console.log(prefix + JSON.stringify(payload));
+            const pickMsg = prefix + JSON.stringify(payload);
+            window.__whEventQueue = Array.isArray(window.__whEventQueue) ? window.__whEventQueue : [];
+            window.__whEventQueue.push(pickMsg);
+            console.log(pickMsg);
 
             box.style.borderColor = '#3BB346';
             box.style.background = 'rgba(59, 179, 70, 0.12)';
@@ -5838,7 +5841,10 @@ export class BrowserEngine {
             requestAnimationFrame(() => {
               requestAnimationFrame(() => {
                 const ctx = collectRegionContext(rect);
-                console.info(prefix + JSON.stringify(ctx));
+                const regMsg = prefix + JSON.stringify(ctx);
+                window.__whEventQueue = Array.isArray(window.__whEventQueue) ? window.__whEventQueue : [];
+                window.__whEventQueue.push(regMsg);
+                console.info(regMsg);
               });
             });
           };

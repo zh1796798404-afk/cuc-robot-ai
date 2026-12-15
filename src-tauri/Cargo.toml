@@ -1,0 +1,72 @@
+[package]
+name = "cuc-robot-ai"
+version = "1.0.0-beta.1"
+description = "cuc robot AI版 — 原生双端轻量多模态 AI 采集助手与零 Token 插件生态"
+authors = ["cuc robot AI"]
+edition = "2021"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = ["unstable"] }
+tauri-plugin-dialog = "2"
+tauri-plugin-notification = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["full"] }
+axum = "0.8"
+base64 = "0.22"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+rand = "0.9"
+url = "2"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", features = [
+  "NSString",
+  "NSURL",
+  "NSURLRequest",
+  "NSHTTPCookie",
+  "NSData",
+  "NSArray",
+  "NSError",
+  "NSGeometry",
+  "NSDictionary",
+  "NSDate",
+  "block2",
+] }
+objc2-app-kit = { version = "0.3", features = [
+  "NSImage",
+  "NSBitmapImageRep",
+  "NSGraphics",
+] }
+objc2-web-kit = { version = "0.3", features = [
+  "WKWebView",
+  "WKWebViewConfiguration",
+  "WKWebsiteDataStore",
+  "WKHTTPCookieStore",
+  "WKSnapshotConfiguration",
+  "WKNavigation",
+  "block2",
+] }
+block2 = "0.6"
+
+[target.'cfg(target_os = "windows")'.dependencies]
+webview2-com = "0.38"
+windows = { version = "0.61", features = [
+  "Win32_Foundation",
+  "Win32_System_Com",
+  "Win32_System_Com_StructuredStorage",
+] }
+
+[features]
+default = []
+custom-protocol = ["tauri/custom-protocol"]
+
+[profile.release]
+panic = "abort"
+codegen-units = 1
+lto = true
+opt-level = "s"
+strip = true

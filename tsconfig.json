@@ -18,5 +18,5 @@
       "@/*": ["src/*"]
     }
   },
-  "include": ["src", "electron", "shared"]
+  "include": ["src", "electron", "engine", "shared"]
 }
