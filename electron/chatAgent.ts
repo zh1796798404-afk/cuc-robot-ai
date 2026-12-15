@@ -1383,21 +1383,43 @@ export class ChatAgent {
     const recordedDetailPreActions: PluginPreAction[] = [];
     let delegatedToPlugin = false;
     let didMutateData = false;
+    let didInteractWithBrowser = false;
+    let usedUtilityOnlyTool = false;
     let chromeSwitchDeclinedInRun = false;
     let hasExtractedDetails = false;
     let extractListCalls = 0;
     let inspectDomCalls = 0;
+    let deliveryGuardCount = 0;
     let lastExtractListSig = '';
     const toolFailureCounts = new Map<string, number>();
     const consecutiveToolFailures = new Map<string, number>();
+    const userTextRaw = userMsg.text || '';
     const userWantsDetail =
       /正文|全文|摘要|详情|文章内容|详细内容|评论|回复|留言|detail|article|summary|content|comment/i.test(
-        userMsg.text || ''
+        userTextRaw
       );
-    const requestedItemsMatch = (userMsg.text || '').match(/(?:前|取|抓|采)\s*(\d+)\s*[篇条个则]/);
-    const requestedExactLimit = requestedItemsMatch
-      ? Math.min(500, Math.max(1, Number(requestedItemsMatch[1])))
-      : undefined;
+    const userWantsComments = /评论|热评|回复|留言|comment/i.test(userTextRaw);
+    const userIsCrawlIntent =
+      /采集|抓取|爬取|提取|抓一下|采一下|收集|搜索|汇总|列表|新闻|帖子|文章|正文|评论|https?:\/\//i.test(
+        userTextRaw
+      );
+    const strippedForItemCount = userTextRaw
+      .replace(/[（(][^）)]*(?:评论|热评|回复|comment)[^）)]*[）)]/gi, ' ')
+      .replace(/(?:热门?评论|热评|评论区?|回复)\s*(?:取|前|各|每篇)?\s*(?:top\s*)?\d+\s*[条个篇]?/gi, ' ');
+    const cnDigitMap: Record<string, number> = {
+      一: 1, 二: 2, 两: 2, 三: 3, 四: 4, 五: 5, 六: 6, 七: 7, 八: 8, 九: 9, 十: 10,
+      十五: 15, 二十: 20, 三十: 30, 五十: 50,
+    };
+    const requestedItemsMatch = strippedForItemCount.match(
+      /(?:前|取|抓|采|抓取|采集|提取)\s*(\d+|十五|二十|三十|五十|[一二两三四五六七八九十])\s*[篇条个则]/
+    );
+    const parsedRequestedCount = requestedItemsMatch
+      ? /^\d+$/.test(requestedItemsMatch[1])
+        ? Number(requestedItemsMatch[1])
+        : cnDigitMap[requestedItemsMatch[1]] || 0
+      : 0;
+    const requestedExactLimit =
+      parsedRequestedCount >= 1 ? Math.min(500, parsedRequestedCount) : undefined;
     const desiredMinListRows = requestedExactLimit
       ? Math.min(6, Math.max(2, requestedExactLimit))
       : 6;
@@ -1525,6 +1547,69 @@ export class ChatAgent {
 
       const toolCalls = stepRes.assistantMessage.tool_calls;
       if (!toolCalls || toolCalls.length === 0) {
+        // DeepSeek Harness Pre-Delivery Deterministic Guard:
+        // Before accepting the agent's final reply, deterministically verify deliverables against user intent (max 1 intervention/turn).
+        const curDeliveryState = this.orchestrator.getState();
+        const curRows = curDeliveryState?.rows || [];
+        const hasArticleBody = Boolean(curDeliveryState?.article?.markdown?.trim());
+        const filledContentCnt = curRows.filter(
+          (r) => String(r.content || '').trim().length > 20
+        ).length;
+        const filledCommentsCnt = curRows.filter(
+          (r) => String(r.comments || '').trim().length > 5
+        ).length;
+        const canGuardIntervene =
+          deliveryGuardCount < 1 &&
+          step < MAX_HARNESS_STEPS - 2 &&
+          !delegatedToPlugin &&
+          !usedUtilityOnlyTool &&
+          !chromeSwitchDeclinedInRun &&
+          userIsCrawlIntent &&
+          didInteractWithBrowser;
+
+        let guardFeedback = '';
+        let guardLabel = '';
+        if (canGuardIntervene) {
+          if (
+            userWantsDetail &&
+            curRows.length > 0 &&
+            !hasExtractedDetails &&
+            filledContentCnt === 0 &&
+            !hasArticleBody
+          ) {
+            guardLabel = '交付前自检：已采列表但尚未抓详情正文，自动补抓';
+            guardFeedback = `【交付前自检守卫拦截】你已采到 ${curRows.length} 条列表数据，但用户明确要求采集正文/摘要/评论，目前正文命中 0 篇且尚未调用 batch_extract_details。请立刻调用 open_and_inspect_detail(0) 检查首篇详情页，并调用 batch_extract_details（${
+              userWantsComments ? '务必传 want_comments: true，' : ''
+            }max_items: ${requestedExactLimit || Math.min(10, curRows.length)}）补齐后再向用户汇报！`;
+          } else if (
+            userWantsComments &&
+            curRows.length > 0 &&
+            filledCommentsCnt === 0 &&
+            inspectDomCalls === 0
+          ) {
+            guardLabel = '交付前自检：评论 0 条且未深度检视 DOM，自动排查';
+            guardFeedback =
+              '【交付前自检守卫拦截】用户明确要求采集评论，当前评论列命中 0 条且你尚未调用 inspect_dom 排查评论区。请先进入第 1 篇详情页调用 inspect_dom(search_text="评论", scroll_into_view=true, include_iframes=true) 确认真实评论选择器并重试 batch_extract_details；若确认帖子本身确实无评论再如实向用户说明。';
+          } else if (curRows.length === 0 && !hasArticleBody && inspectDomCalls === 0) {
+            guardLabel = '交付前自检：当前 0 条数据，自动触发一次 DOM 排查';
+            guardFeedback =
+              '【交付前自检守卫拦截】当前尚未提取到任何有效数据（0 条），且你尚未使用 inspect_dom 检查页面真实 DOM 结构。请先调用 inspect_dom(scroll_into_view=true) 核实页面是否存在可提取列表/正文，或确认是否需要通过首页搜索框 type_text / request_switch_to_chrome / ask_human 解决拦截，排查后再如实向用户汇报。';
+          }
+        }
+
+        if (guardFeedback) {
+          deliveryGuardCount += 1;
+          const guardStepId = this.pushTraceStep(assistantMsg, {
+            tool: 'verify',
+            title: guardLabel,
+            detail: 'DeepSeek Harness 交付守卫已自动触发自愈补采',
+            status: 'warning',
+          });
+          this.updateTraceStep(assistantMsg, guardStepId, { status: 'done' });
+          harnessMessages.push({ role: 'user', content: guardFeedback });
+          continue;
+        }
+
         finalReplyText = (stepRes.assistantMessage.content || '').trim();
         break;
       }
@@ -1541,6 +1626,31 @@ export class ChatAgent {
         if (this.orchestrator.isRunAborted(runId)) break;
 
         const toolName = tc.function.name;
+        if (
+          [
+            'navigate',
+            'take_snapshot',
+            'click_element',
+            'type_text',
+            'scroll_page',
+            'inspect_dom',
+            'extract_list',
+            'open_and_inspect_detail',
+            'batch_extract_details',
+            'extract_single_article',
+          ].includes(toolName)
+        ) {
+          didInteractWithBrowser = true;
+        } else if (
+          [
+            'save_as_plugin',
+            'export_current_data',
+            'run_parallel_harvest',
+            'create_schedule_task',
+          ].includes(toolName)
+        ) {
+          usedUtilityOnlyTool = true;
+        }
         const args = safeJsonParse(tc.function.arguments);
         const callSig = `${toolName}:${JSON.stringify(args)}`;
 

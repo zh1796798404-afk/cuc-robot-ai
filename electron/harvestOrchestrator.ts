@@ -938,7 +938,9 @@ export class HarvestOrchestrator {
         this.pushStep(
           runId,
           'success',
-          '已切换至本机 Chrome，开始零 Token 执行',
+          switchRes.autoApproved
+            ? '已按记住的网站策略自动切至本机 Chrome（免弹窗）'
+            : '已切换至本机 Chrome，开始零 Token 执行',
           switchRes.currentUrl || targetUrl
         );
         if (switchRes.currentUrl && !switchRes.error) {

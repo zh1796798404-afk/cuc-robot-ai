@@ -66,6 +66,8 @@ export const App: React.FC = () => {
   const [history, setHistory] = useState<HarvestHistoryItem[]>([]);
   const [schedules, setSchedules] = useState<ScheduleTask[]>([]);
   const [scheduleModalOpen, setScheduleModalOpen] = useState(false);
+  const [schedulePreseedPlugin, setSchedulePreseedPlugin] =
+    useState<WebHarvesterPlugin | null>(null);
   const [harvestState, setHarvestState] = useState<HarvestRunState | null>(null);
   const [browserState, setBrowserState] = useState<BrowserState>(INITIAL_BROWSER_STATE);
   const [engineStatus, setEngineStatus] =
@@ -602,13 +604,17 @@ export const App: React.FC = () => {
     window.harvesterAPI?.activateChromeApp().catch(() => {});
   }, []);
 
-  const handleApproveSwitchPrompt = useCallback(async () => {
+  const handleApproveSwitchPrompt = useCallback(async (rememberDomain = false) => {
     const api = window.harvesterAPI;
     if (!api || !switchPrompt || isResolvingSwitchPrompt) return;
     setIsResolvingSwitchPrompt(true);
     setSwitchPromptError(null);
     try {
-      const res = await api.resolveEngineSwitchPrompt(switchPrompt.requestId, true);
+      const res = await api.resolveEngineSwitchPrompt(
+        switchPrompt.requestId,
+        true,
+        rememberDomain
+      );
       if (!res.ok) {
         setSwitchPromptError(
           res.error || '请先在 Chrome 中加载扩展，显示已连接后再点击允许'
@@ -617,7 +623,17 @@ export const App: React.FC = () => {
       }
       setSwitchPrompt(null);
       setActiveView('browser');
-      pushToast('success', '已切换至本机 Chrome', '正在使用你的 Chrome 标签页继续采集');
+      if (rememberDomain) {
+        const refreshed = await api.getSettings().catch(() => null);
+        if (refreshed) setSettings(refreshed);
+      }
+      pushToast(
+        'success',
+        '已切换至本机 Chrome',
+        rememberDomain
+          ? '已记住该网站审批策略，下次自动切换本机 Chrome'
+          : '正在使用你的 Chrome 标签页继续采集'
+      );
     } catch (err) {
       setSwitchPromptError(
         err instanceof Error ? err.message : '切换失败，请重试'
@@ -1122,6 +1138,21 @@ export const App: React.FC = () => {
     [pushToast]
   );
 
+  const historyDraftPlugins = useMemo(() => {
+    const map: Record<string, WebHarvesterPlugin> = {};
+    for (const item of history) {
+      if (item.runId && item.draftPlugin) {
+        map[item.runId] = item.draftPlugin;
+      }
+    }
+    return map;
+  }, [history]);
+
+  const handleAddPluginToSchedule = useCallback((plugin: WebHarvesterPlugin) => {
+    setSchedulePreseedPlugin(plugin);
+    setActiveView('schedules');
+  }, []);
+
   const handleOpenScheduleResultRun = useCallback(
     async (runId: string) => {
       await refreshHistory();
@@ -1364,6 +1395,7 @@ export const App: React.FC = () => {
               inspectingPlugin={inspectingPlugin}
               onInspectPlugin={setInspectingPlugin}
               onRunPlugin={handleRunPlugin}
+              onAddToSchedule={handleAddPluginToSchedule}
               onExportPluginFile={handleExportPluginFile}
               onCopyPluginJson={handleCopyPluginJson}
               onDeletePlugin={handleDeletePlugin}
@@ -1386,6 +1418,10 @@ export const App: React.FC = () => {
               onToggleWorkerWindow={handleToggleScheduleWorkerWindow}
               onResumeWorker={handleResumeScheduleWorker}
               onOpenResultRun={(runId) => void handleOpenScheduleResultRun(runId)}
+              preseedPlugin={schedulePreseedPlugin}
+              onConsumePreseedPlugin={() => setSchedulePreseedPlugin(null)}
+              historyDraftPlugins={historyDraftPlugins}
+              onPackageDraftPlugin={(draft) => setPackagingDraft(draft)}
             />
           )}
         </main>
@@ -1472,7 +1508,7 @@ export const App: React.FC = () => {
           engineStatus={engineStatus}
           isResolving={isResolvingSwitchPrompt}
           errorMessage={switchPromptError}
-          onApprove={() => void handleApproveSwitchPrompt()}
+          onApprove={(remember) => void handleApproveSwitchPrompt(remember)}
           onDecline={() => void handleDeclineSwitchPrompt()}
           onOpenChromeExtensionDir={() => void handleOpenChromeExtensionDir()}
           onActivateChromeApp={handleActivateChromeApp}

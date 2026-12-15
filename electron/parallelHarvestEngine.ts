@@ -953,6 +953,9 @@ async function runWorkerAiAgentLoop(params: {
 
   const failureCounts = new Map<string, number>();
   const MAX_STEPS = 12;
+  let workerInspectDomCalls = 0;
+  let workerBatchDetailCalls = 0;
+  let workerDeliveryGuardUsed = false;
 
   for (let step = 0; step < MAX_STEPS; step += 1) {
     if (checkAborted()) break;
@@ -971,6 +974,39 @@ async function runWorkerAiAgentLoop(params: {
     const toolCalls = stepRes.assistantMessage.tool_calls || [];
 
     if (toolCalls.length === 0) {
+      // Pre-Delivery Deterministic Guard for parallel worker (max 1 intervention)
+      const filledDetails = countFilledDetails();
+      const filledComments = rows.filter((r) => String(r.comments || '').trim().length > 5).length;
+      if (!workerDeliveryGuardUsed && step < MAX_STEPS - 2 && !checkAborted()) {
+        if ((wantDetail || wantCommentsInPrompt) && rows.length > 0 && workerBatchDetailCalls === 0 && filledDetails === 0) {
+          workerDeliveryGuardUsed = true;
+          pushLog('交付前自检：已采列表但未抓正文/评论，自动补齐');
+          harnessMessages.push({
+            role: 'user',
+            content: `【交付自检守卫】你已采到 ${rows.length} 条列表，但尚未调用 batch_extract_details 补齐正文${wantCommentsInPrompt ? `与前 ${effectiveCommentLimit} 条热门评论` : ''}。请立刻调用 batch_extract_details(max_items: ${Math.min(rows.length, maxItemsLimit)}${wantCommentsInPrompt ? `, want_comments: true, max_comments: ${effectiveCommentLimit}` : ''}) 后再总结！`,
+          });
+          continue;
+        }
+        if (wantCommentsInPrompt && rows.length > 0 && filledComments === 0 && workerInspectDomCalls === 0) {
+          workerDeliveryGuardUsed = true;
+          pushLog('交付前自检：评论 0 条，自动触发 DOM 排查');
+          harnessMessages.push({
+            role: 'user',
+            content: `【交付自检守卫】用户要求采集热门评论（top${effectiveCommentLimit}），当前评论为 0 条。请先打开第 1 篇详情页调用 inspect_dom(search_text="评论", scroll_into_view=true) 排查评论区选择器后再重试 batch_extract_details，或确认无评论再汇报。`,
+          });
+          continue;
+        }
+        if (rows.length === 0 && !article?.markdown && workerInspectDomCalls === 0) {
+          workerDeliveryGuardUsed = true;
+          pushLog('交付前自检：当前 0 条数据，自动触发 DOM 排查');
+          harnessMessages.push({
+            role: 'user',
+            content:
+              '【交付自检守卫】当前尚未提取到任何有效数据（0 条），且尚未调用 inspect_dom 排查页面真实结构。请先调用 inspect_dom(scroll_into_view=true) 检查真实列表/搜索框，或若遇到登录/验证码弹窗立刻调用 ask_human。',
+          });
+          continue;
+        }
+      }
       aiSummaryNote = (stepRes.assistantMessage.content || '').trim();
       break;
     }
@@ -1085,6 +1121,7 @@ async function runWorkerAiAgentLoop(params: {
           );
           toolOut = res as unknown as Record<string, unknown>;
         } else if (toolName === 'inspect_dom') {
+          workerInspectDomCalls += 1;
           updateStage('放大镜检查 DOM 结构...');
           const res = await driver.inspectDom({
             selector: typeof args.selector === 'string' ? args.selector : undefined,
@@ -1235,6 +1272,7 @@ async function runWorkerAiAgentLoop(params: {
             };
           }
         } else if (toolName === 'batch_extract_details') {
+          workerBatchDetailCalls += 1;
           if (rows.length === 0) {
             toolOut = { ok: false, error: '尚无已提取的列表数据，请先调 extract_list' };
           } else {

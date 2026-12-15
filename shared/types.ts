@@ -131,6 +131,7 @@ export interface AppSettings {
   delayMsMax: number;
   respectRobotsAdvisory: boolean;
   authorName: string;
+  autoChromeDomains?: string[];
 }
 
 export type HarvestStatus =

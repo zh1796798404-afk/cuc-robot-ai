@@ -57,8 +57,17 @@ const api: HarvesterAPI = {
     ipcRenderer.invoke(IPC_CHANNELS.BROWSER_SET_ENGINE_MODE, mode),
   openChromeExtensionDir: () => ipcRenderer.invoke(IPC_CHANNELS.BROWSER_OPEN_EXTENSION_DIR),
   activateChromeApp: () => ipcRenderer.invoke(IPC_CHANNELS.BROWSER_ACTIVATE_CHROME),
-  resolveEngineSwitchPrompt: (requestId: string, approved: boolean) =>
-    ipcRenderer.invoke(IPC_CHANNELS.BROWSER_RESOLVE_SWITCH_PROMPT, requestId, approved),
+  resolveEngineSwitchPrompt: (
+    requestId: string,
+    approved: boolean,
+    rememberDomain?: boolean
+  ) =>
+    ipcRenderer.invoke(
+      IPC_CHANNELS.BROWSER_RESOLVE_SWITCH_PROMPT,
+      requestId,
+      approved,
+      rememberDomain
+    ),
   onBrowserState: (cb: (state: BrowserState) => void) => {
     const listener = (_event: Electron.IpcRendererEvent, state: BrowserState) => cb(state);
     ipcRenderer.on(IPC_CHANNELS.BROWSER_STATE_EVENT, listener);

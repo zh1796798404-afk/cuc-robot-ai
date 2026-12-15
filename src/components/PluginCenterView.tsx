@@ -14,6 +14,7 @@ import {
   IconSearch,
   IconUpload,
   IconBolt,
+  IconClock,
   IconExport,
   IconMore,
   IconLink,
@@ -37,6 +38,7 @@ interface PluginCenterViewProps {
   inspectingPlugin: WebHarvesterPlugin | null;
   onInspectPlugin: (plugin: WebHarvesterPlugin | null) => void;
   onRunPlugin: (plugin: WebHarvesterPlugin, customUrl?: string) => void;
+  onAddToSchedule?: (plugin: WebHarvesterPlugin) => void;
   onExportPluginFile: (plugin: WebHarvesterPlugin) => void;
   onCopyPluginJson: (plugin: WebHarvesterPlugin) => void;
   onDeletePlugin: (pluginId: string) => void;
@@ -50,6 +52,7 @@ export const PluginCenterView: React.FC<PluginCenterViewProps> = ({
   inspectingPlugin,
   onInspectPlugin,
   onRunPlugin,
+  onAddToSchedule,
   onExportPluginFile,
   onCopyPluginJson,
   onDeletePlugin,
@@ -180,6 +183,17 @@ export const PluginCenterView: React.FC<PluginCenterViewProps> = ({
                           >
                             0 Token 运行
                           </Button>
+                          {onAddToSchedule && (
+                            <Button
+                              size="small"
+                              theme="borderless"
+                              type="tertiary"
+                              icon={<IconClock size="small" />}
+                              onClick={() => onAddToSchedule(plugin)}
+                            >
+                              加入定时
+                            </Button>
+                          )}
                           <Button
                             size="small"
                             theme="borderless"

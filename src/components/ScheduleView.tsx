@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   Button,
   Card,
@@ -18,6 +18,7 @@ import {
 import {
   IconAlertTriangle,
   IconBolt,
+  IconBox,
   IconCheckCircleStroked,
   IconClock,
   IconDelete,
@@ -52,6 +53,10 @@ interface ScheduleViewProps {
   onToggleWorkerWindow?: (taskId: string, targetId: string, visible?: boolean) => Promise<void>;
   onResumeWorker?: (taskId: string, targetId: string) => Promise<void>;
   onOpenResultRun: (runId: string) => void;
+  preseedPlugin?: WebHarvesterPlugin | null;
+  onConsumePreseedPlugin?: () => void;
+  historyDraftPlugins?: Record<string, WebHarvesterPlugin>;
+  onPackageDraftPlugin?: (draft: WebHarvesterPlugin) => void;
 }
 
 const FREQUENCY_OPTIONS: Array<{ value: ScheduleFrequency; label: string }> = [
@@ -121,10 +126,37 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({
   onToggleWorkerWindow,
   onResumeWorker,
   onOpenResultRun,
+  preseedPlugin,
+  onConsumePreseedPlugin,
+  historyDraftPlugins,
+  onPackageDraftPlugin,
 }) => {
   const [draft, setDraft] = useState<ScheduleTask>(createEmptyTask);
   const [isSaving, setIsSaving] = useState(false);
   const [expandedLogIds, setExpandedLogIds] = useState<Record<string, boolean>>({});
+
+  useEffect(() => {
+    if (!preseedPlugin) return;
+    const base = createEmptyTask();
+    const target: ScheduleTarget = {
+      id: `tgt_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`,
+      label: preseedPlugin.name,
+      mode: 'plugin',
+      pluginId: preseedPlugin.id,
+      url: preseedPlugin.defaultUrl || '',
+      maxItems: preseedPlugin.extract.maxItems || 15,
+      fetchDetail: Boolean(preseedPlugin.detail?.enabled),
+    };
+    setDraft({
+      ...base,
+      name: `定时采集 · ${preseedPlugin.name}`,
+      frequency: 'daily',
+      dailyTime: '08:00',
+      targets: [target],
+    });
+    onChangeModalOpen(true);
+    onConsumePreseedPlugin?.();
+  }, [onChangeModalOpen, onConsumePreseedPlugin, preseedPlugin]);
 
   const toggleWorkerLogs = (workerKey: string) => {
     setExpandedLogIds((prev) => ({ ...prev, [workerKey]: !prev[workerKey] }));
@@ -594,15 +626,33 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({
                                 )}
 
                                 {isDone && (
-                                  <div className="text-right">
-                                    <div className="text-[11.5px] font-medium text-[#0064fa]">
-                                      查看 ({w.rowCount} 条)
-                                    </div>
-                                    {w.elapsedMs > 0 && (
-                                      <div className="text-[10.5px] font-mono-code text-[rgba(28,31,35,0.44)]">
-                                        {(w.elapsedMs / 1000).toFixed(1)}s
+                                  <div className="flex items-center gap-2">
+                                    {w.runId &&
+                                      historyDraftPlugins?.[w.runId] &&
+                                      onPackageDraftPlugin && (
+                                        <Button
+                                          size="small"
+                                          theme="light"
+                                          type="primary"
+                                          icon={<IconBox size="extra-small" />}
+                                          onClick={(e) => {
+                                            e.stopPropagation();
+                                            onPackageDraftPlugin(historyDraftPlugins[w.runId!]);
+                                          }}
+                                        >
+                                          沉淀插件
+                                        </Button>
+                                      )}
+                                    <div className="text-right">
+                                      <div className="text-[11.5px] font-medium text-[#0064fa]">
+                                        查看 ({w.rowCount} 条)
                                       </div>
-                                    )}
+                                      {w.elapsedMs > 0 && (
+                                        <div className="text-[10.5px] font-mono-code text-[rgba(28,31,35,0.44)]">
+                                          {(w.elapsedMs / 1000).toFixed(1)}s
+                                        </div>
+                                      )}
+                                    </div>
                                   </div>
                                 )}
 

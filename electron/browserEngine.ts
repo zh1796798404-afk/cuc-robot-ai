@@ -29,6 +29,7 @@ import type {
 } from '@shared/types';
 import type { BridgeTabInfo } from '@shared/chromeBridgeProtocol';
 import { normalizeDateTime, pickHigherPrecisionDate } from '@shared/dateNormalizer';
+import { localStore } from './store';
 import { IPC_CHANNELS } from '@shared/ipc';
 import type { PageInspectionSnapshot } from './aiClient';
 import { applyRowFilters, formatLocalDateYMD } from './rowFilter';
@@ -153,9 +154,30 @@ export interface PaginationStepResult {
   reason?: string;
 }
 
+export function extractPolicyDomain(rawUrl?: string): string {
+  if (!rawUrl) return '';
+  try {
+    const normalized = /^https?:\/\//i.test(rawUrl.trim())
+      ? rawUrl.trim()
+      : `https://${rawUrl.trim()}`;
+    const host = new URL(normalized).hostname.toLowerCase().replace(/^www\./, '');
+    if (!host || host === 'localhost' || /^\d+\.\d+\.\d+\.\d+$/.test(host)) return host;
+    const parts = host.split('.').filter(Boolean);
+    if (parts.length <= 2) return host;
+    const lastTwo = parts.slice(-2).join('.');
+    if (/^(?:com|net|org|gov|edu|ac|co)\.(?:cn|uk|jp|hk|tw|sg|au|kr)$/i.test(lastTwo)) {
+      return parts.slice(-3).join('.');
+    }
+    return lastTwo;
+  } catch {
+    return '';
+  }
+}
+
 export interface SwitchToChromeResult {
   approved: boolean;
   connected: boolean;
+  autoApproved?: boolean;
   currentUrl?: string;
   currentTitle?: string;
   error?: string;
@@ -642,6 +664,49 @@ export class BrowserEngine {
     const cleanTarget =
       rawTarget && !/^about:/i.test(rawTarget) ? normalizeTargetUrl(rawTarget) : '';
 
+    // DeepSeek Harness Approval Policy Memory:
+    // If user previously remembered this domain for auto-Chrome and Chrome is connected, switch seamlessly without modal interruption!
+    const policyDomain = extractPolicyDomain(cleanTarget);
+    const savedAutoDomains = localStore.getSettings().autoChromeDomains || [];
+    if (
+      policyDomain &&
+      this.chromeBridge?.isConnected() &&
+      savedAutoDomains.some(
+        (d) => d === policyDomain || policyDomain.endsWith(`.${d}`)
+      )
+    ) {
+      this.setEngineMode('chrome_extension');
+      if (!this.chromeBridge.getActiveTab()) {
+        const tab = await this.chromeBridge
+          .call<BridgeTabInfo | null>('get_active_tab', {}, 4000)
+          .catch(() => null);
+        if (tab && typeof tab === 'object') {
+          this.chromeBridge.updateActiveTabHint(tab);
+        }
+      }
+      let navError: string | undefined;
+      const currentChromeUrl = this.getCurrentUrl();
+      if (
+        cleanTarget &&
+        /^https?:\/\//i.test(cleanTarget) &&
+        !this.isSameTargetDestination(currentChromeUrl, cleanTarget)
+      ) {
+        try {
+          await this.navigate(cleanTarget, 20_000);
+        } catch (err) {
+          navError = err instanceof Error ? err.message : String(err);
+        }
+      }
+      return {
+        approved: true,
+        connected: true,
+        autoApproved: true,
+        currentUrl: this.getCurrentUrl(),
+        currentTitle: this.getCurrentTitle(),
+        ...(navError ? { error: navError } : {}),
+      };
+    }
+
     if (this.pendingSwitchPrompt) {
       const prev = this.pendingSwitchPrompt;
       this.pendingSwitchPrompt = null;
@@ -672,7 +737,8 @@ export class BrowserEngine {
 
   async resolveEngineSwitchPrompt(
     requestId: string,
-    approved: boolean
+    approved: boolean,
+    rememberDomain = false
   ): Promise<{ ok: boolean; error?: string }> {
     const pending = this.pendingSwitchPrompt;
     if (!pending || pending.prompt.requestId !== requestId) {
@@ -695,6 +761,16 @@ export class BrowserEngine {
         ok: false,
         error: '请先在 Chrome 中加载扩展，显示已连接后再点允许',
       };
+    }
+
+    if (rememberDomain) {
+      const domain = extractPolicyDomain(pending.prompt.targetUrl);
+      if (domain) {
+        const cur = localStore.getSettings().autoChromeDomains || [];
+        if (!cur.includes(domain)) {
+          localStore.saveSettings({ autoChromeDomains: [...cur, domain] });
+        }
+      }
     }
 
     this.pendingSwitchPrompt = null;

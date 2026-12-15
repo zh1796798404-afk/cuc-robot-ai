@@ -1,5 +1,5 @@
-import React from 'react';
-import { Banner, Button, Modal, Tag } from '@douyinfe/semi-ui-19';
+import React, { useMemo, useState } from 'react';
+import { Banner, Button, Checkbox, Modal, Tag } from '@douyinfe/semi-ui-19';
 import {
   IconAlertTriangle,
   IconCopy,
@@ -14,7 +14,7 @@ interface ChromeSwitchModalProps {
   engineStatus: ChromeBridgeStatus;
   isResolving: boolean;
   errorMessage?: string | null;
-  onApprove: () => void;
+  onApprove: (rememberDomain: boolean) => void;
   onDecline: () => void;
   onOpenChromeExtensionDir: () => void;
   onActivateChromeApp: () => void;
@@ -33,6 +33,25 @@ export const ChromeSwitchModal: React.FC<ChromeSwitchModalProps> = ({
   onCopyText,
 }) => {
   const isConnected = engineStatus.connected;
+  const [rememberDomain, setRememberDomain] = useState(true);
+  const policyDomain = useMemo(() => {
+    const raw = (prompt.targetUrl || '').trim();
+    if (!raw) return '';
+    try {
+      const host = new URL(/^https?:\/\//i.test(raw) ? raw : `https://${raw}`).hostname
+        .toLowerCase()
+        .replace(/^www\./, '');
+      const parts = host.split('.').filter(Boolean);
+      if (parts.length <= 2) return host;
+      const lastTwo = parts.slice(-2).join('.');
+      if (/^(?:com|net|org|gov|edu|ac|co)\.(?:cn|uk|jp|hk|tw|sg|au|kr)$/i.test(lastTwo)) {
+        return parts.slice(-3).join('.');
+      }
+      return lastTwo;
+    } catch {
+      return '';
+    }
+  }, [prompt.targetUrl]);
 
   return (
     <Modal
@@ -65,7 +84,7 @@ export const ChromeSwitchModal: React.FC<ChromeSwitchModalProps> = ({
               type="primary"
               loading={isResolving}
               disabled={!isConnected}
-              onClick={onApprove}
+              onClick={() => onApprove(rememberDomain)}
             >
               允许切换并继续
             </Button>
@@ -127,6 +146,20 @@ export const ChromeSwitchModal: React.FC<ChromeSwitchModalProps> = ({
             <div className="text-[12px] text-[rgba(28,31,35,0.55)] leading-[1.5]">
               将复用你本机 Chrome 的真实登录态与环境继续采集，完成后可随时在顶栏切回内置浏览器。
             </div>
+            {policyDomain && (
+              <div className="pt-1.5 mt-1" style={{ borderTop: '1px solid rgba(59, 179, 70, 0.16)' }}>
+                <Checkbox
+                  checked={rememberDomain}
+                  onChange={(e) => setRememberDomain(Boolean(e.target.checked))}
+                >
+                  <span className="text-[12px] text-[#1c1f23]">
+                    记住{' '}
+                    <code className="font-mono-code text-[#0064fa]">{policyDomain}</code>
+                    ，以后遇到风控自动切换本机 Chrome（不再弹窗，可在设置中管理）
+                  </span>
+                </Checkbox>
+              </div>
+            )}
           </div>
         ) : (
           <div

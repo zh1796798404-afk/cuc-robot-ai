@@ -216,8 +216,8 @@ function registerIpcHandlers(): void {
   );
   ipcMain.handle(
     IPC_CHANNELS.BROWSER_RESOLVE_SWITCH_PROMPT,
-    (_event, requestId: string, approved: boolean) =>
-      browserEngine.resolveEngineSwitchPrompt(requestId, approved)
+    (_event, requestId: string, approved: boolean, rememberDomain?: boolean) =>
+      browserEngine.resolveEngineSwitchPrompt(requestId, approved, rememberDomain)
   );
 
   // Conversational multimodal Agent (persisted multi-session)

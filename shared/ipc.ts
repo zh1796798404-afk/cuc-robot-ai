@@ -138,7 +138,8 @@ export interface HarvesterAPI {
   activateChromeApp: () => Promise<{ ok: boolean }>;
   resolveEngineSwitchPrompt: (
     requestId: string,
-    approved: boolean
+    approved: boolean,
+    rememberDomain?: boolean
   ) => Promise<{ ok: boolean; error?: string }>;
   onBrowserState: (cb: (state: BrowserState) => void) => () => void;
   onBrowserEngineStatus: (cb: (status: ChromeBridgeStatus) => void) => () => void;
