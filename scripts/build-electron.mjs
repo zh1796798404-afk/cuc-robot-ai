@@ -29,12 +29,17 @@ export async function buildElectron() {
       entryPoints: [path.resolve(rootDir, 'electron/preload.ts')],
       outfile: path.resolve(rootDir, 'dist-electron/preload.cjs'),
     }),
+    esbuild.build({
+      ...sharedConfig,
+      entryPoints: [path.resolve(rootDir, 'electron/webStealthPreload.ts')],
+      outfile: path.resolve(rootDir, 'dist-electron/web-stealth-preload.cjs'),
+    }),
   ]);
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
   buildElectron()
-    .then(() => console.log('[build-electron] Built main.cjs & preload.cjs'))
+    .then(() => console.log('[build-electron] Built main.cjs, preload.cjs & web-stealth-preload.cjs'))
     .catch((err) => {
       console.error(err);
       process.exit(1);

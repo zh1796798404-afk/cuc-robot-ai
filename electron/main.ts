@@ -16,6 +16,7 @@ import type {
   WebHarvesterPlugin,
 } from '@shared/types';
 import { ChromeBridgeServer } from './chromeBridgeServer';
+import { applyStealthAppSwitches } from './browserStealth';
 import { BrowserEngine } from './browserEngine';
 import { HarvestOrchestrator } from './harvestOrchestrator';
 import { ChatAgent } from './chatAgent';
@@ -27,6 +28,9 @@ import {
   exportPluginPackage,
   importPluginPackageFromFile,
 } from './exporter';
+
+// Disable Blink AutomationControlled before app.whenReady() so embedded Chromium matches genuine desktop Chrome
+applyStealthAppSwitches();
 
 let mainWindow: BrowserWindow | null = null;
 const chromeBridgeServer = new ChromeBridgeServer();

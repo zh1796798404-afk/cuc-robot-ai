@@ -10,6 +10,7 @@ import type {
   PluginPaginationRule,
 } from '@shared/types';
 import { applyRowFilters } from './rowFilter';
+import { getRealChromeProfile } from './browserStealth';
 import { normalizeTargetUrl, USER_PARTITION } from './browserEngine';
 import {
   normalizeDateTime,
@@ -222,7 +223,8 @@ export async function fetchHtmlWithSession(
     };
   }
 
-  const ua = getSessionUserAgent(userAgent);
+  const chromeProfile = getRealChromeProfile();
+  const ua = userAgent?.trim() ? cleanUserAgent(userAgent) : chromeProfile.userAgent;
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), Math.max(1500, timeoutMs));
 
@@ -240,8 +242,12 @@ export async function fetchHtmlWithSession(
 
   const baseHeaders: Record<string, string> = {
     'User-Agent': ua,
-    Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
-    'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8',
+    Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8',
+    'Accept-Language': chromeProfile.acceptLanguage,
+    'Sec-CH-UA': chromeProfile.secChUa,
+    'Sec-CH-UA-Mobile': chromeProfile.secChUaMobile,
+    'Sec-CH-UA-Platform': chromeProfile.secChUaPlatform,
+    'Upgrade-Insecure-Requests': '1',
     'Cache-Control': 'no-cache',
   };
 

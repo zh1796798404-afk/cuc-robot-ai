@@ -33,6 +33,7 @@ import { localStore } from './store';
 import { IPC_CHANNELS } from '@shared/ipc';
 import type { PageInspectionSnapshot } from './aiClient';
 import { applyRowFilters, formatLocalDateYMD } from './rowFilter';
+import { applyStealthToSession, getRealChromeProfile } from './browserStealth';
 import { ChromeBridgeServer, resolveChromeExtensionDir } from './chromeBridgeServer';
 
 export { applyRowFilters, formatLocalDateYMD };
@@ -309,6 +310,7 @@ export class BrowserEngine {
     this.win = win;
     this.bindBridgeListeners();
     const userSession = session.fromPartition(USER_PARTITION);
+    const chromeProfile = applyStealthToSession(userSession);
 
     this.view = new WebContentsView({
       webPreferences: {
@@ -321,9 +323,8 @@ export class BrowserEngine {
     });
 
     const wc = this.view.webContents;
-    const desktopUa = cleanUserAgent(wc.getUserAgent());
-    const acceptLang = 'zh-CN,zh;q=0.9,en;q=0.8';
-    userSession.setUserAgent(desktopUa, acceptLang);
+    const desktopUa = chromeProfile.userAgent || cleanUserAgent(wc.getUserAgent());
+    userSession.setUserAgent(desktopUa, chromeProfile.sessionAcceptLanguages);
     wc.setUserAgent(desktopUa);
 
     this.view.setBackgroundColor('#FFFFFF');
