@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   Banner,
   Button,
@@ -7,7 +7,6 @@ import {
   Input,
   InputNumber,
   Modal,
-  Popconfirm,
   Select,
   Tag,
   Tooltip,
@@ -44,6 +43,7 @@ interface ResultStagePaneProps {
   readingDetail: DetailReaderItem | null;
   onSelectResult: (runId: string) => void;
   onDeleteResult: (runId: string) => Promise<void>;
+  onDeleteModalOpenChange?: (open: boolean) => void;
   onExportResult: (
     item: ResultSnapshot,
     format: ExportDataRequest['format']
@@ -182,6 +182,7 @@ export const ResultStagePane: React.FC<ResultStagePaneProps> = ({
   readingDetail,
   onSelectResult,
   onDeleteResult,
+  onDeleteModalOpenChange,
   onExportResult,
   onChangeEnrichModalOpen,
   onChangeReadingDetail,
@@ -194,9 +195,19 @@ export const ResultStagePane: React.FC<ResultStagePaneProps> = ({
   const [listCollapsed, setListCollapsed] = useState(false);
   const [listSearch, setListSearch] = useState('');
   const [exporting, setExporting] = useState(false);
+  const [openExportRunId, setOpenExportRunId] = useState<string | null>(null);
+  const [deletingItem, setDeletingItem] = useState<ResultSnapshot | null>(null);
+  const [isDeleting, setIsDeleting] = useState(false);
   const [enrichLinkKey, setEnrichLinkKey] = useState('');
   const [enrichMaxItems, setEnrichMaxItems] = useState(5);
   const [isEnrichSubmitting, setIsEnrichSubmitting] = useState(false);
+
+  useEffect(() => {
+    onDeleteModalOpenChange?.(Boolean(deletingItem));
+    return () => {
+      onDeleteModalOpenChange?.(false);
+    };
+  }, [deletingItem, onDeleteModalOpenChange]);
 
   const [refinedOverride, setRefinedOverride] = useState<{
     runId: string;
@@ -292,10 +303,11 @@ export const ResultStagePane: React.FC<ResultStagePaneProps> = ({
     if (!snapshot || !enrichLinkKey || isEnrichSubmitting) return;
     setIsEnrichSubmitting(true);
     try {
+      const clampedMax = Math.min(Math.max(1, activeRows.length), Math.max(1, enrichMaxItems));
       onChangeEnrichModalOpen(false);
       await onEnrichDetail({
         linkFieldKey: enrichLinkKey,
-        maxItems: enrichMaxItems,
+        maxItems: clampedMax,
         rows: activeRows,
         columns: activeColumns,
         title: snapshot.title,
@@ -304,6 +316,21 @@ export const ResultStagePane: React.FC<ResultStagePaneProps> = ({
       });
     } finally {
       setIsEnrichSubmitting(false);
+    }
+  };
+
+  const handleConfirmDelete = async () => {
+    if (!deletingItem || isDeleting || deletingItem.runId === runningRunId) return;
+    const targetRunId = deletingItem.runId;
+    setIsDeleting(true);
+    try {
+      await onDeleteResult(targetRunId);
+      if (refinedOverride?.runId === targetRunId) {
+        setRefinedOverride(null);
+      }
+      setDeletingItem(null);
+    } finally {
+      setIsDeleting(false);
     }
   };
 
@@ -476,15 +503,21 @@ export const ResultStagePane: React.FC<ResultStagePaneProps> = ({
 
                       <div
                         className={`flex items-center gap-0.5 shrink-0 transition-opacity ${
-                          isSelected
+                          isSelected || openExportRunId === item.runId
                             ? 'opacity-100'
-                            : 'opacity-0 group-hover:opacity-100'
+                            : 'opacity-55 group-hover:opacity-100 focus-within:opacity-100'
                         }`}
                         onClick={(e) => e.stopPropagation()}
                       >
                         <Dropdown
                           trigger="click"
                           position="bottomLeft"
+                          clickToHide
+                          stopPropagation
+                          motion={false}
+                          onVisibleChange={(visible) => {
+                            setOpenExportRunId(visible ? item.runId : null);
+                          }}
                           render={
                             <Dropdown.Menu>
                               <Dropdown.Item
@@ -512,6 +545,7 @@ export const ResultStagePane: React.FC<ResultStagePaneProps> = ({
                         >
                           <button
                             type="button"
+                            onClick={(e) => e.stopPropagation()}
                             className="h-5 w-5 inline-flex items-center justify-center rounded-[4px] text-[rgba(28,31,35,0.52)] hover:bg-[rgba(28,31,35,0.07)] hover:text-[#1c1f23] cursor-pointer bg-transparent border-0 p-0"
                             title="快速导出"
                             aria-label="快速导出"
@@ -521,24 +555,18 @@ export const ResultStagePane: React.FC<ResultStagePaneProps> = ({
                         </Dropdown>
 
                         {!isItemRunning && (
-                          <Popconfirm
-                            title="删除该条采集结果？"
-                            content="删除后将无法恢复。"
-                            okText="删除"
-                            cancelText="取消"
-                            okType="danger"
-                            position="right"
-                            onConfirm={() => void onDeleteResult(item.runId)}
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setDeletingItem(item);
+                            }}
+                            className="h-5 w-5 inline-flex items-center justify-center rounded-[4px] text-[rgba(28,31,35,0.48)] hover:bg-[rgba(249,57,32,0.08)] hover:text-[#f93920] cursor-pointer bg-transparent border-0 p-0"
+                            title="删除结果"
+                            aria-label="删除结果"
                           >
-                            <button
-                              type="button"
-                              className="h-5 w-5 inline-flex items-center justify-center rounded-[4px] text-[rgba(28,31,35,0.48)] hover:bg-[rgba(249,57,32,0.08)] hover:text-[#f93920] cursor-pointer bg-transparent border-0 p-0"
-                              title="删除结果"
-                              aria-label="删除结果"
-                            >
-                              <IconDelete size="extra-small" />
-                            </button>
-                          </Popconfirm>
+                            <IconDelete size="extra-small" />
+                          </button>
                         )}
                       </div>
                     </div>
@@ -645,6 +673,8 @@ export const ResultStagePane: React.FC<ResultStagePaneProps> = ({
               <Dropdown
                 trigger="click"
                 position="bottomRight"
+                clickToHide
+                motion={false}
                 render={
                   <Dropdown.Menu>
                     <Dropdown.Item onClick={() => void handleExportCurrent('xlsx')}>
@@ -678,27 +708,19 @@ export const ResultStagePane: React.FC<ResultStagePaneProps> = ({
             )}
 
             {snapshot && (
-              <Popconfirm
-                title="删除当前采集结果？"
-                content="删除后不可恢复，如需保留请先导出数据。"
-                okText="删除"
-                cancelText="取消"
-                okType="danger"
-                position="bottomRight"
-                disabled={isSnapshotRunning}
-                onConfirm={() => void onDeleteResult(snapshot.runId)}
-              >
-                <Tooltip content="删除当前结果" position="bottomRight">
-                  <Button
-                    size="small"
-                    theme="borderless"
-                    type="tertiary"
-                    icon={<IconDelete size="small" />}
-                    disabled={isSnapshotRunning}
-                    aria-label="删除当前结果"
-                  />
-                </Tooltip>
-              </Popconfirm>
+              <Tooltip content="删除当前结果" position="bottomRight">
+                <Button
+                  size="small"
+                  theme="borderless"
+                  type="tertiary"
+                  icon={<IconDelete size="small" />}
+                  disabled={isSnapshotRunning}
+                  onClick={() => {
+                    if (!isSnapshotRunning) setDeletingItem(snapshot);
+                  }}
+                  aria-label="删除当前结果"
+                />
+              </Tooltip>
             )}
           </div>
         </div>
@@ -800,6 +822,49 @@ export const ResultStagePane: React.FC<ResultStagePaneProps> = ({
             <div className="mt-1.5 text-[12px] text-[rgba(28,31,35,0.56)]">
               仅首篇使用 AI 识别正文结构，后续篇目及沉淀为插件后全部 0 Token 提取。
             </div>
+          </div>
+        </div>
+      </Modal>
+
+      {/* Controlled Delete Result Confirmation Modal */}
+      <Modal
+        visible={Boolean(deletingItem)}
+        motion={false}
+        title="删除采集结果？"
+        width={420}
+        centered
+        maskClosable={!isDeleting}
+        closable={!isDeleting}
+        onCancel={() => {
+          if (!isDeleting) setDeletingItem(null);
+        }}
+        footer={
+          <div className="flex items-center justify-end gap-2">
+            <Button
+              theme="light"
+              type="tertiary"
+              disabled={isDeleting}
+              onClick={() => setDeletingItem(null)}
+            >
+              取消
+            </Button>
+            <Button
+              theme="solid"
+              type="danger"
+              loading={isDeleting}
+              onClick={() => void handleConfirmDelete()}
+            >
+              删除
+            </Button>
+          </div>
+        }
+      >
+        <div className="space-y-1.5 text-[13px] leading-[1.6]">
+          <div className="font-medium text-[#1c1f23] break-words">
+            {deletingItem?.title || deletingItem?.pluginName || deletingItem?.url || '该条采集结果'}
+          </div>
+          <div className="text-[rgba(28,31,35,0.62)]">
+            删除后不可恢复，如需保留请先导出数据。
           </div>
         </div>
       </Modal>

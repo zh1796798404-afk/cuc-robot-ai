@@ -12,6 +12,7 @@ import type {
 import { applyRowFilters } from './rowFilter';
 import { getRealChromeProfile } from './browserStealth';
 import { normalizeTargetUrl, USER_PARTITION } from './browserEngine';
+import { fetchWithSystemProxy } from './systemProxy';
 import {
   normalizeDateTime,
   pickHigherPrecisionDate,
@@ -272,7 +273,7 @@ export async function fetchHtmlWithSession(
             // Electron's Chromium session.fetch throws "Redirect was cancelled" on 3xx when redirect:'manual';
             // retry this hop with Node fetch + session cookies to cleanly read the Location header!
             const cookieHeader = await getSessionCookieHeader(currentUrl);
-            resp = await fetch(currentUrl, {
+            resp = await fetchWithSystemProxy(currentUrl, {
               method: 'GET',
               redirect: 'manual',
               signal: controller.signal,
@@ -287,7 +288,7 @@ export async function fetchHtmlWithSession(
         }
       } else {
         const cookieHeader = await getSessionCookieHeader(currentUrl);
-        resp = await fetch(currentUrl, {
+        resp = await fetchWithSystemProxy(currentUrl, {
           method: 'GET',
           redirect: 'manual',
           signal: controller.signal,

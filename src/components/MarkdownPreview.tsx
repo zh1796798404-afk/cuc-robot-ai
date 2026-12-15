@@ -1,4 +1,5 @@
 import React from 'react';
+import { openExternalLinkSafe, stripThinkingBlocks } from './types';
 
 interface MarkdownPreviewProps {
   markdown: string;
@@ -40,7 +41,13 @@ function renderInline(text: string, keyPrefix: string): React.ReactNode[] {
       const m = /^\[([^\]]+)\]\((https?:\/\/[^)]+)\)$/.exec(token);
       if (m) {
         nodes.push(
-          <a key={`${keyPrefix}-a-${idx}`} href={m[2]} target="_blank" rel="noreferrer">
+          <a
+            key={`${keyPrefix}-a-${idx}`}
+            href={m[2]}
+            target="_blank"
+            rel="noreferrer"
+            onClick={(e) => openExternalLinkSafe(e, m[2])}
+          >
             {m[1]}
           </a>
         );
@@ -59,7 +66,7 @@ function renderInline(text: string, keyPrefix: string): React.ReactNode[] {
 }
 
 export const MarkdownPreview: React.FC<MarkdownPreviewProps> = ({ markdown }) => {
-  const lines = markdown.replace(/\r\n/g, '\n').split('\n');
+  const lines = stripThinkingBlocks(markdown).replace(/\r\n/g, '\n').split('\n');
   const elements: React.ReactNode[] = [];
   let i = 0;
 

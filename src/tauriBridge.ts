@@ -75,9 +75,15 @@ export async function initTauriBridgeIfNeeded(): Promise<void> {
       },
       body: JSON.stringify({ args }),
     });
-    const data = (await resp.json()) as { ok: boolean; result?: T; error?: string };
-    if (!data.ok) {
-      throw new Error(data.error || `Engine RPC failed: ${method}`);
+    const rawText = await resp.text();
+    let data: { ok?: boolean; result?: T; error?: string };
+    try {
+      data = JSON.parse(rawText) as { ok?: boolean; result?: T; error?: string };
+    } catch {
+      throw new Error(`Engine RPC HTTP ${resp.status}: ${method}`);
+    }
+    if (!resp.ok || !data.ok) {
+      throw new Error(data.error || `Engine RPC failed (${resp.status}): ${method}`);
     }
     return data.result as T;
   };
@@ -85,14 +91,18 @@ export async function initTauriBridgeIfNeeded(): Promise<void> {
   // Re-sync live snapshots after SSE reconnect so UI can never stay stuck spinning across sleep/wake
   const resyncSnapshots = async () => {
     try {
-      const [messages, harvest, browser] = await Promise.all([
+      const [messages, chatSessions, harvest, browser, schedules] = await Promise.all([
         callRpc('getChatMessages').catch(() => null),
+        callRpc('listChatSessions').catch(() => null),
         callRpc('getHarvestState').catch(() => null),
         callRpc('getBrowserState').catch(() => null),
+        callRpc('listSchedules').catch(() => null),
       ]);
       if (messages) dispatchEvent(IPC_CHANNELS.CHAT_MESSAGES_EVENT, messages);
+      if (chatSessions) dispatchEvent(IPC_CHANNELS.CHAT_SESSIONS_EVENT, chatSessions);
       if (harvest) dispatchEvent(IPC_CHANNELS.HARVEST_UPDATE_EVENT, harvest);
       if (browser) dispatchEvent(IPC_CHANNELS.BROWSER_STATE_EVENT, browser);
+      if (schedules) dispatchEvent(IPC_CHANNELS.SCHEDULES_UPDATE_EVENT, schedules);
     } catch {
       // Ignore silent resync error
     }
@@ -131,9 +141,9 @@ export async function initTauriBridgeIfNeeded(): Promise<void> {
         while (!sseAborted) {
           const { value, done } = await reader.read();
           if (done) break;
-          buffer += decoder.decode(value, { stream: true });
+          buffer = (buffer + decoder.decode(value, { stream: true })).replace(/\r\n/g, '\n');
 
-          // Process complete SSE frames separated by blank line (\n\n or \r\n\r\n)
+          // Process complete SSE frames separated by blank line (\n\n or normalized \r\n\r\n)
           let sepIdx: number;
           while ((sepIdx = buffer.indexOf('\n\n')) !== -1) {
             const rawFrame = buffer.slice(0, sepIdx);

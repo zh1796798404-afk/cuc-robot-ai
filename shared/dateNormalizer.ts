@@ -173,7 +173,7 @@ export function normalizeDateTime(raw?: string, nowInput?: Date): NormalizedDate
 
   // 2. ISO 8601 with explicit timezone (Z or +/-HH:MM) -> convert accurately to local time!
   const isoTzMatch = s.match(
-    /(19\d{2}|20\d{2})[-/](1[0-2]|0?\d)[-/](3[01]|[12]\d|0?\d)[T\s](\d{1,2}):(\d{2})(?::(\d{2}))?(?:\.\d+)?\s*(Z|[+-]\d{2}:?\d{2})/i
+    /(19\d{2}|20\d{2})[-/](1[0-2]|0?[1-9])[-/](3[01]|[12]\d|0?[1-9])[T\s](\d{1,2}):(\d{2})(?::(\d{2}))?(?:\.\d+)?\s*(Z|[+-]\d{2}:?\d{2})/i
   );
   if (isoTzMatch) {
     const hasSeconds = Boolean(isoTzMatch[6]);
@@ -254,7 +254,7 @@ export function normalizeDateTime(raw?: string, nowInput?: Date): NormalizedDate
   }
 
   const enDayFirst = s.match(
-    /\b(\d{1,2})(?:st|nd|rd|th)?\s+(Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:t|tember)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)\.?,?\s+(19\d{2}|20\d{2})(?:[\s,]+(\d{1,2}):(\d{2})(?::(\d{2}))?)?(?:\s*(UTC|GMT))?/i
+    /\b(\d{1,2})(?:st|nd|rd|th)?\s+(Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:t|tember)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)\.?,?\s+(19\d{2}|20\d{2})(?:[\s,]+(\d{1,2}):(\d{2})(?::(\d{2}))?\s*(AM|PM)?)?(?:\s*(UTC|GMT))?/i
   );
   if (enDayFirst) {
     const d = Number(enDayFirst[1]);
@@ -262,11 +262,14 @@ export function normalizeDateTime(raw?: string, nowInput?: Date): NormalizedDate
     const y = Number(enDayFirst[3]);
     if (m && isValidYmd(y, m, d)) {
       if (enDayFirst[4] !== undefined && enDayFirst[5] !== undefined) {
-        const hh = Number(enDayFirst[4]);
+        let hh = Number(enDayFirst[4]);
         const mm = Number(enDayFirst[5]);
         const ss = enDayFirst[6] !== undefined ? Number(enDayFirst[6]) : undefined;
+        const ampm = enDayFirst[7]?.toUpperCase();
+        if (ampm === 'PM' && hh < 12) hh += 12;
+        if (ampm === 'AM' && hh === 12) hh = 0;
         if (isValidHms(hh, mm, ss ?? 0)) {
-          if (enDayFirst[7]) {
+          if (enDayFirst[8]) {
             const utc = new Date(Date.UTC(y, m - 1, d, hh, mm, ss ?? 0));
             const precision: DatePrecisionTier = ss !== undefined ? 5 : 4;
             return { formatted: formatLocal(utc, precision), precision };
@@ -415,6 +418,23 @@ export function normalizeDateTime(raw?: string, nowInput?: Date): NormalizedDate
   return { formatted: original, precision: 0 };
 }
 
+function extractClockOnlyMatch(raw?: string): { hh: number; mm: number; ss?: number } | null {
+  const rawStr = String(raw || '');
+  const trimmed = rawStr.replace(/\s+/g, ' ').trim();
+  if (!trimmed) return null;
+  const firstLine = rawStr.split(/\r?\n/)[0]?.trim() || trimmed;
+  const clockSource = /^\d{1,2}:\d{2}(?::\d{2})?$/.test(firstLine)
+    ? firstLine
+    : preprocessRawDateText(trimmed);
+  const m = clockSource.match(/^(\d{1,2}):(\d{2})(?::(\d{2}))?$/);
+  if (!m) return null;
+  const hh = Number(m[1]);
+  const mm = Number(m[2]);
+  const ss = m[3] !== undefined ? Number(m[3]) : undefined;
+  if (!isValidHms(hh, mm, ss ?? 0)) return null;
+  return { hh, mm, ss };
+}
+
 /**
  * Given an existing list-page date, a newly fetched detail-page date, and an optional article URL,
  * return the normalized timestamp with the HIGHEST precision (second > minute > day > month > year).
@@ -426,9 +446,28 @@ export function pickHigherPrecisionDate(params: {
   now?: Date;
 }): NormalizedDateResult {
   const now = params.now || new Date();
-  const cur = normalizeDateTime(params.existing, now);
-  const inc = normalizeDateTime(params.incoming, now);
   const fromUrl = extractDateFromUrl(params.url);
+
+  const normalizeWithUrlClockHint = (rawVal?: string): NormalizedDateResult => {
+    if (fromUrl && fromUrl.precision === 3) {
+      const clock = extractClockOnlyMatch(rawVal);
+      if (clock) {
+        return clock.ss !== undefined
+          ? {
+              formatted: `${fromUrl.formatted} ${pad2(clock.hh)}:${pad2(clock.mm)}:${pad2(clock.ss)}`,
+              precision: 5,
+            }
+          : {
+              formatted: `${fromUrl.formatted} ${pad2(clock.hh)}:${pad2(clock.mm)}`,
+              precision: 4,
+            };
+      }
+    }
+    return normalizeDateTime(rawVal, now);
+  };
+
+  const cur = normalizeWithUrlClockHint(params.existing);
+  const inc = normalizeWithUrlClockHint(params.incoming);
 
   let best = cur;
   if (inc.formatted && (inc.precision > best.precision || (inc.precision === best.precision && !best.formatted))) {

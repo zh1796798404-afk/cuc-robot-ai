@@ -1,3 +1,4 @@
+import type React from 'react';
 import type {
   ArticleResult,
   ColumnDef,
@@ -7,6 +8,7 @@ import type {
   TokenUsage,
   WebHarvesterPlugin,
 } from '@shared/types';
+import { matchUrlPattern } from '@shared/pluginSchema';
 
 export type MainView = 'browser' | 'result' | 'plugins' | 'schedules';
 
@@ -195,4 +197,129 @@ export function getActiveTierBadge(
     return { label: '浏览器模式', color: 'grey' };
   }
   return null;
+}
+
+const MULTI_PART_TLDS = new Set([
+  'com.cn',
+  'net.cn',
+  'org.cn',
+  'gov.cn',
+  'edu.cn',
+  'com.sg',
+  'com.hk',
+  'com.tw',
+  'co.uk',
+  'co.jp',
+  'com.au',
+]);
+
+function extractHttpHostname(rawUrl?: string): string {
+  if (!rawUrl) return '';
+  try {
+    const parsed = new URL(rawUrl.trim());
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return '';
+    return parsed.hostname.toLowerCase();
+  } catch {
+    return '';
+  }
+}
+
+function getRegistrableDomain(hostname: string): string {
+  const host = hostname.toLowerCase().replace(/^www\./, '');
+  const parts = host.split('.').filter(Boolean);
+  if (parts.length <= 2) return host;
+  const lastTwo = parts.slice(-2).join('.');
+  if (MULTI_PART_TLDS.has(lastTwo) && parts.length >= 3) {
+    return parts.slice(-3).join('.');
+  }
+  return lastTwo;
+}
+
+function deriveUrlFromPattern(pattern: string): string {
+  const trimmed = pattern.trim();
+  if (!trimmed || trimmed === '*') return '';
+  const stripped = trimmed.replace(/\*+$/g, '').replace(/\*/g, '');
+  if (/^https?:\/\/[^/\s]+/i.test(stripped)) {
+    return stripped;
+  }
+  return '';
+}
+
+/**
+ * Resolves the safe target URL for AI self-healing a plugin.
+ * Prefers `candidateUrl` ONLY when it belongs to the plugin's own domain/patterns;
+ * otherwise falls back strictly to `plugin.defaultUrl` or its concrete URL patterns.
+ * Never returns an unrelated browser tab URL.
+ */
+export function resolvePluginHealUrl(
+  plugin: WebHarvesterPlugin,
+  candidateUrl?: string
+): string {
+  const defaultUrl = (plugin.defaultUrl || '').trim();
+  const concretePatternUrls = (plugin.urlPatterns || [])
+    .map(deriveUrlFromPattern)
+    .filter(Boolean);
+
+  const allowedDomains = new Set<string>();
+  const defaultHost = extractHttpHostname(defaultUrl);
+  if (defaultHost) {
+    allowedDomains.add(getRegistrableDomain(defaultHost));
+  }
+  for (const pUrl of concretePatternUrls) {
+    const h = extractHttpHostname(pUrl);
+    if (h) allowedDomains.add(getRegistrableDomain(h));
+  }
+
+  const candidate = (candidateUrl || '').trim();
+  const candidateHost = extractHttpHostname(candidate);
+  if (candidate && candidateHost) {
+    const concretePatterns = (plugin.urlPatterns || []).filter((p) => {
+      const t = p.trim();
+      return t && t !== '*' && t !== 'http://*' && t !== 'https://*';
+    });
+    const matchesPattern = concretePatterns.some((p) => matchUrlPattern(candidate, p));
+    const matchesDomain =
+      allowedDomains.size > 0 && allowedDomains.has(getRegistrableDomain(candidateHost));
+    if (matchesPattern || matchesDomain) {
+      return candidate;
+    }
+  }
+
+  if (defaultUrl && defaultHost) {
+    return defaultUrl;
+  }
+  if (concretePatternUrls[0]) {
+    return concretePatternUrls[0];
+  }
+  return '';
+}
+
+export function isImeComposingKeyEvent(
+  e: React.KeyboardEvent<HTMLElement>
+): boolean {
+  return Boolean(e.nativeEvent.isComposing || e.keyCode === 229);
+}
+
+export function openExternalLinkSafe(
+  e: React.MouseEvent<HTMLAnchorElement>,
+  url: string
+): void {
+  const api = typeof window !== 'undefined' ? window.harvesterAPI : undefined;
+  if (api?.openExternalUrl) {
+    e.preventDefault();
+    void api.openExternalUrl(url).catch(() => {});
+  }
+}
+
+/**
+ * Strips model reasoning tags (`<think>...</think>` / `<thinking>...</thinking>`)
+ * that some LLM models occasionally emit inside response content.
+ */
+export function stripThinkingBlocks(raw?: string): string {
+  if (!raw) return '';
+  let text = raw.replace(/<(think|thinking)\b[^>]*>[\s\S]*?<\/\1>\s*/gi, '');
+  if (/^\s*<(think|thinking)\b[^>]*>/i.test(text) && !/<\/(think|thinking)>/i.test(text)) {
+    text = '';
+  }
+  return text.trimStart();
 }

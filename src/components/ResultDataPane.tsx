@@ -22,7 +22,12 @@ import {
 import type { ColumnDef } from '@shared/types';
 import { isDateColumnDef } from '@shared/dateNormalizer';
 import { MarkdownPreview } from './MarkdownPreview';
-import type { DetailReaderItem, ResultSnapshot } from './types';
+import {
+  isImeComposingKeyEvent,
+  openExternalLinkSafe,
+  type DetailReaderItem,
+  type ResultSnapshot,
+} from './types';
 
 interface ResultDataPaneProps {
   snapshot: ResultSnapshot | null;
@@ -295,6 +300,8 @@ export const ResultDataPane: React.FC<ResultDataPaneProps> = ({
       setViewMode('table');
     }
     setSearchQuery('');
+    setRefineInput('');
+    setRefineOpen(false);
   }, [snapshot?.runId, snapshot?.source]);
 
   const filteredRows = useMemo(() => {
@@ -464,11 +471,13 @@ export const ResultDataPane: React.FC<ResultDataPaneProps> = ({
             );
           }
           if (/^https?:\/\/\S+$/i.test(text.trim())) {
+            const safeUrl = text.trim();
             return (
               <a
-                href={text.trim()}
+                href={safeUrl}
                 target="_blank"
                 rel="noreferrer"
+                onClick={(e) => openExternalLinkSafe(e, safeUrl)}
                 className="inline-flex items-center gap-1 max-w-[260px] text-[#0064fa] hover:underline font-mono-code text-[12px]"
                 title={text}
               >
@@ -631,6 +640,11 @@ export const ResultDataPane: React.FC<ResultDataPaneProps> = ({
                   size="small"
                   value={refineInput}
                   onChange={(val) => setRefineInput(val)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' && isImeComposingKeyEvent(e)) {
+                      e.preventDefault();
+                    }
+                  }}
                   placeholder="AI 微调数据：例如“去掉空白行”、“提取纯数字价格”、“按排名倒序”"
                   style={{ flex: 1 }}
                 />
@@ -765,6 +779,7 @@ export const ResultDataPane: React.FC<ResultDataPaneProps> = ({
                     href={readingDetail.url}
                     target="_blank"
                     rel="noreferrer"
+                    onClick={(e) => openExternalLinkSafe(e, readingDetail.url!)}
                     className="inline-flex items-center gap-1 text-[#0064fa] hover:underline font-mono-code max-w-[340px]"
                     title={readingDetail.url}
                   >

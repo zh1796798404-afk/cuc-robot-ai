@@ -228,7 +228,11 @@ const handlers: Record<string, ApiHandler> = {
   switchChatSession: ([sessionId]) => chatAgent.switchSession(String(sessionId || '')),
   renameChatSession: ([sessionId, title]) =>
     chatAgent.renameSession(String(sessionId || ''), String(title || '')),
-  deleteChatSession: ([sessionId]) => chatAgent.deleteSession(String(sessionId || '')),
+  deleteChatSession: ([sessionId]) => {
+    const id = String(sessionId || '').trim();
+    if (!id) throw new Error('缺少要删除的对话会话 ID');
+    return chatAgent.deleteSession(id);
+  },
 
   // Harvest
   startHarvest: ([req]) => orchestrator.startHarvest(req as StartHarvestRequest),
@@ -247,7 +251,11 @@ const handlers: Record<string, ApiHandler> = {
   // Plugins
   listPlugins: () => localStore.getPlugins(),
   savePlugin: ([plugin]) => localStore.savePlugin(plugin as WebHarvesterPlugin),
-  deletePlugin: ([pluginId]) => localStore.deletePlugin(String(pluginId || '')),
+  deletePlugin: ([pluginId]) => {
+    const id = String(pluginId || '').trim();
+    if (!id) throw new Error('缺少要删除的插件 ID');
+    return localStore.deletePlugin(id);
+  },
   exportPluginFile: ([plugin]) =>
     exportPluginPackage(mainWindow as never, plugin as WebHarvesterPlugin),
   importPluginFile: async () => {
@@ -273,13 +281,21 @@ const handlers: Record<string, ApiHandler> = {
 
   // History & Export
   listHistory: () => localStore.getHistory(),
-  deleteHistory: ([runId]) => localStore.deleteHistory(String(runId || '')),
+  deleteHistory: ([runId]) => {
+    const id = String(runId || '').trim();
+    if (!id) throw new Error('缺少要删除的采集记录 ID');
+    return localStore.deleteHistory(id);
+  },
   exportData: ([req]) => exportHarvestData(mainWindow as never, req as ExportDataRequest),
 
   // Scheduled & Multi-Tab Parallel Tasks
   listSchedules: () => schedulerService.listTasks(),
   saveSchedule: ([task]) => schedulerService.saveTask(task as ScheduleTask),
-  deleteSchedule: ([taskId]) => schedulerService.deleteTask(String(taskId || '')),
+  deleteSchedule: ([taskId]) => {
+    const id = String(taskId || '').trim();
+    if (!id) throw new Error('缺少要删除的定时任务 ID');
+    return schedulerService.deleteTask(id);
+  },
   toggleSchedule: ([taskId, enabled]) =>
     schedulerService.toggleTask(String(taskId || ''), Boolean(enabled)),
   runScheduleNow: ([taskId]) => schedulerService.runTaskNow(String(taskId || '')),
@@ -314,7 +330,14 @@ const server = http.createServer(async (req, res) => {
     return;
   }
 
-  const urlObj = new URL(req.url || '/', `http://127.0.0.1:${ENGINE_PORT}`);
+  let urlObj: URL;
+  try {
+    urlObj = new URL(req.url || '/', `http://127.0.0.1:${ENGINE_PORT}`);
+  } catch {
+    res.writeHead(400, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ ok: false, error: 'Invalid request URL' }));
+    return;
+  }
   if (urlObj.pathname === '/health') {
     res.writeHead(200, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify({ ok: true }));
@@ -341,19 +364,33 @@ const server = http.createServer(async (req, res) => {
       'Access-Control-Allow-Origin': '*',
     });
     res.flushHeaders?.();
-    res.write(': connected\n\n');
+    try {
+      res.write(': connected\n\n');
+    } catch {
+      try {
+        res.end();
+      } catch {
+        // Ignore dead socket
+      }
+      return;
+    }
 
     sseClients.add(res);
     logEngine(`SSE client connected (total=${sseClients.size})`);
 
-    // Push immediate state snapshot so freshly connected or reconnected UI is always in sync
+    // Push immediate state snapshots so freshly connected or reconnected UI is always in sync
     writeSseEvent(res, IPC_CHANNELS.BROWSER_STATE_EVENT, browserEngine.getState());
+    const currentHarvest = orchestrator.getState();
+    if (currentHarvest) {
+      writeSseEvent(res, IPC_CHANNELS.HARVEST_UPDATE_EVENT, currentHarvest);
+    }
 
     const cleanup = () => {
       if (sseClients.delete(res)) {
         logEngine(`SSE client disconnected (total=${sseClients.size})`);
       }
     };
+    req.on('aborted', cleanup);
     req.on('close', cleanup);
     res.on('close', cleanup);
     res.on('error', cleanup);
@@ -417,7 +454,10 @@ if (PARENT_PID > 1) {
   }, 1500).unref();
 }
 
+let shuttingDown = false;
 function shutdown() {
+  if (shuttingDown) return;
+  shuttingDown = true;
   logEngine('shutting down cleanly');
   clearInterval(sseKeepaliveTimer);
   for (const res of Array.from(sseClients)) {
@@ -428,6 +468,16 @@ function shutdown() {
     }
   }
   sseClients.clear();
+  try {
+    chatAgent.stopActiveRun();
+  } catch {
+    // Ignore
+  }
+  try {
+    void orchestrator.stopHarvest();
+  } catch {
+    // Ignore
+  }
   schedulerService.stop();
   browserEngine.destroy();
   server.close();

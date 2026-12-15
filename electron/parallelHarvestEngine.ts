@@ -17,7 +17,15 @@ import type {
   TokenUsage,
   WebHarvesterPlugin,
 } from '@shared/types';
-import { deriveUrlPattern, findMatchingPlugins } from '@shared/pluginSchema';
+import {
+  deriveUrlPattern,
+  findMatchingPlugins,
+  isSameSiteUrl,
+  isValidHttpUrl,
+  resolvePluginTargetUrl,
+  sanitizeUrlPatterns,
+  validatePluginPackage,
+} from '@shared/pluginSchema';
 import {
   isDateColumnDef,
   normalizeDateTime,
@@ -573,7 +581,7 @@ const WORKER_AGENT_TOOLS: HarnessToolDefinition[] = [
                 attr: { type: 'string', enum: ['text', 'href', 'src', 'title', 'datetime'] },
                 transform: {
                   type: 'string',
-                  enum: ['trim', 'number', 'absolute_url', 'clean_whitespace'],
+                  enum: ['trim', 'number', 'absolute_url', 'collapse_whitespace'],
                 },
               },
               required: ['key', 'label', 'selector'],
@@ -591,7 +599,7 @@ const WORKER_AGENT_TOOLS: HarnessToolDefinition[] = [
                 field: { type: 'string' },
                 operator: {
                   type: 'string',
-                  enum: ['is_today', 'contains', 'not_contains', 'equals', 'regex'],
+                  enum: ['is_today', 'includes', 'not_includes', 'not_empty', 'regex'],
                 },
                 value: { type: 'string' },
               },
@@ -698,6 +706,7 @@ async function runWorkerAiAgentLoop(params: {
   commentLimit?: number;
   wantDetail: boolean;
   settings: AppSettings;
+  signal?: AbortSignal;
   checkAborted: () => boolean;
   updateStage: (stage: string, extra?: Partial<ScheduleWorkerProgress>) => void;
   pushLog: (entry: string) => void;
@@ -720,6 +729,7 @@ async function runWorkerAiAgentLoop(params: {
     commentLimit,
     wantDetail,
     settings,
+    signal,
     checkAborted,
     updateStage,
     pushLog,
@@ -850,11 +860,20 @@ async function runWorkerAiAgentLoop(params: {
       compactOldWorkerSnapshots(harnessMessages, ctxBudgets.maxSnapshots),
       ctxBudgets.maxScreenshots
     );
-    const stepRes = await callHarnessStep({
-      settings,
-      messages: compacted,
-      tools: WORKER_AGENT_TOOLS,
-    });
+    let stepRes;
+    try {
+      stepRes = await callHarnessStep({
+        settings,
+        messages: compacted,
+        tools: WORKER_AGENT_TOOLS,
+        signal,
+      });
+    } catch (stepErr) {
+      if (checkAborted() || (stepErr instanceof Error && stepErr.message === 'USER_ABORTED')) {
+        break;
+      }
+      throw stepErr;
+    }
     tokenUsage = addUsage(tokenUsage, stepRes.usage);
     updateStage(`AI 第 ${step + 1} 步执行中...`, { tokenUsed: tokenUsage.totalTokens });
 
@@ -1048,14 +1067,38 @@ async function runWorkerAiAgentLoop(params: {
                 attr: (['text', 'href', 'src', 'title', 'datetime'].includes(String(f.attr))
                   ? String(f.attr)
                   : 'text') as PluginFieldRule['attr'],
-                transform: (['trim', 'number', 'absolute_url', 'clean_whitespace'].includes(
-                  String(f.transform)
-                )
-                  ? String(f.transform)
-                  : 'trim') as PluginFieldRule['transform'],
+                transform: (
+                  String(f.transform) === 'clean_whitespace'
+                    ? 'collapse_whitespace'
+                    : ['trim', 'number', 'absolute_url', 'collapse_whitespace'].includes(
+                          String(f.transform)
+                        )
+                      ? String(f.transform)
+                      : 'trim'
+                ) as PluginFieldRule['transform'],
               }));
-            const rowFilters = Array.isArray(args.row_filters)
-              ? (args.row_filters as PluginRowFilter[])
+            const rawRowFilters = Array.isArray(args.row_filters) ? args.row_filters : undefined;
+            const rowFilters: PluginRowFilter[] | undefined = rawRowFilters
+              ? rawRowFilters
+                  .filter((rf): rf is Record<string, unknown> => Boolean(rf && typeof rf === 'object'))
+                  .map((rf) => {
+                    const rawOp = String(rf.operator || '').trim().toLowerCase();
+                    const mappedOp =
+                      rawOp === 'contains'
+                        ? 'includes'
+                        : rawOp === 'not_contains'
+                          ? 'not_includes'
+                          : rawOp;
+                    return {
+                      field: String(rf.field || '*'),
+                      operator: (
+                        ['includes', 'not_includes', 'regex', 'is_today', 'not_empty'].includes(mappedOp)
+                          ? mappedOp
+                          : 'includes'
+                      ) as PluginRowFilter['operator'],
+                      ...(typeof rf.value === 'string' ? { value: rf.value } : {}),
+                    };
+                  })
               : undefined;
             const reqMaxItems =
               typeof args.max_items === 'number' && args.max_items >= 1
@@ -1099,7 +1142,10 @@ async function runWorkerAiAgentLoop(params: {
             };
             lastExtractRule = rule;
             lastPaginationRule = pagRule;
-            resolvedListUrl = driver.getCurrentUrl() || resolvedListUrl;
+            const liveAfterExtract = driver.getCurrentUrl();
+            if (isValidHttpUrl(liveAfterExtract)) {
+              resolvedListUrl = liveAfterExtract;
+            }
 
             const dedup = new Set<string>();
             let collectedCols: ColumnDef[] = fields.map((f) => ({ key: f.key, label: f.label }));
@@ -1421,7 +1467,8 @@ async function runWorkerAiAgentLoop(params: {
   let draftPlugin: WebHarvesterPlugin | undefined;
   if (rows.length > 0 && lastExtractRule) {
     const nowIso = new Date().toISOString();
-    draftPlugin = {
+    const safePluginUrl = isValidHttpUrl(resolvedListUrl) ? resolvedListUrl : targetUrl;
+    const candidate: WebHarvesterPlugin = {
       kind: 'webharvester-plugin',
       schemaVersion: '1.0',
       id: `plugin_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
@@ -1432,8 +1479,8 @@ async function runWorkerAiAgentLoop(params: {
       createdAt: nowIso,
       updatedAt: nowIso,
       tags: ['定时并行'],
-      urlPatterns: [deriveUrlPattern(resolvedListUrl || targetUrl)],
-      defaultUrl: resolvedListUrl || targetUrl,
+      urlPatterns: sanitizeUrlPatterns([deriveUrlPattern(safePluginUrl)], safePluginUrl, true),
+      defaultUrl: safePluginUrl,
       preActions: recordedPreActions.length > 0 ? recordedPreActions : undefined,
       extract: lastExtractRule,
       pagination: lastPaginationRule || {
@@ -1452,6 +1499,8 @@ async function runWorkerAiAgentLoop(params: {
         allowAiSelfHeal: true,
       },
     };
+    const validated = validatePluginPackage(candidate);
+    draftPlugin = validated.ok ? validated.plugin : candidate;
   }
 
   return {
@@ -1613,6 +1662,7 @@ export async function runParallelHarvestBatch(
       }, 30_000);
       workerReminderTimer.unref?.();
 
+      let onAbortHandler: (() => void) | null = null;
       const resumed = await new Promise<boolean>((resolve) => {
         resumeResolver = resolve;
         const onAbort = () => {
@@ -1622,6 +1672,7 @@ export async function runParallelHarvestBatch(
             fn(false);
           }
         };
+        onAbortHandler = onAbort;
         if (options.signal) {
           if (options.signal.aborted) {
             onAbort();
@@ -1631,6 +1682,9 @@ export async function runParallelHarvestBatch(
         }
       });
 
+      if (onAbortHandler && options.signal) {
+        options.signal.removeEventListener('abort', onAbortHandler);
+      }
       clearInterval(workerReminderTimer);
       try {
         if (workerBounceId !== null && app.dock?.cancelBounce) {
@@ -1670,8 +1724,10 @@ export async function runParallelHarvestBatch(
           ? plugins.find((p) => p.id === target.pluginId)
           : undefined;
 
-      const rawUrl = target.url || plugin?.defaultUrl || '';
-      const targetUrl = normalizeTargetUrl(rawUrl);
+      const rawUrl = target.url && !/^about:/i.test(target.url.trim()) ? target.url.trim() : '';
+      const targetUrl = plugin
+        ? resolvePluginTargetUrl(plugin, rawUrl)
+        : normalizeTargetUrl(rawUrl);
       if (!targetUrl) {
         throw new Error('缺少有效的目标网址');
       }
@@ -1711,7 +1767,16 @@ export async function runParallelHarvestBatch(
       // PATH A: Installed 0-Token Plugin
       // -----------------------------------------------------------------------
       if (plugin) {
-        const startUrl = plugin.execution?.resolvedListUrl || targetUrl;
+        const normU = (u?: string) => (u || '').trim().replace(/\/+$/, '').toLowerCase();
+        const validResolvedExec =
+          isValidHttpUrl(plugin.execution?.resolvedListUrl) &&
+          isSameSiteUrl(plugin.execution!.resolvedListUrl, targetUrl)
+            ? plugin.execution!.resolvedListUrl!
+            : undefined;
+        const startUrl =
+          validResolvedExec && (!rawUrl || normU(targetUrl) === normU(plugin.defaultUrl))
+            ? validResolvedExec
+            : targetUrl;
         const preferL1 =
           plugin.execution?.tier === 'http_fast' &&
           (!plugin.preActions || plugin.preActions.length === 0);
@@ -1965,6 +2030,7 @@ export async function runParallelHarvestBatch(
           commentLimit,
           wantDetail,
           settings,
+          signal: options.signal,
           checkAborted,
           updateStage: (stage, extra) => {
             progress.stage = stage;

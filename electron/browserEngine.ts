@@ -22,6 +22,7 @@ import { IPC_CHANNELS } from '@shared/ipc';
 import type { PageInspectionSnapshot } from './aiClient';
 import { applyRowFilters, formatLocalDateYMD } from './rowFilter';
 import { applyStealthToSession } from './browserStealth';
+import { fetchWithSystemProxy } from './systemProxy';
 
 export { applyRowFilters, formatLocalDateYMD };
 
@@ -636,7 +637,7 @@ export class BrowserEngine {
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), 3000);
       try {
-        const resp = await fetch(robotsUrl, {
+        const resp = await fetchWithSystemProxy(robotsUrl, {
           method: 'GET',
           signal: controller.signal,
           headers: { Accept: 'text/plain,*/*' },

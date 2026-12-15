@@ -395,6 +395,16 @@ app.whenReady().then(() => {
 });
 
 app.on('before-quit', () => {
+  try {
+    chatAgent.stopActiveRun();
+  } catch {
+    // Ignore
+  }
+  try {
+    void orchestrator.stopHarvest();
+  } catch {
+    // Ignore
+  }
   schedulerService.stop();
 });
 

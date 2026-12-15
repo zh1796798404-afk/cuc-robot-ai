@@ -131,7 +131,23 @@ export const OnboardingView: React.FC<OnboardingViewProps> = ({
     setFeedback(null);
   };
 
+  const switchSetupMode = (nextMode: SetupMode) => {
+    if (nextMode === 'advanced' && noviceKey.trim() && !apiKey.trim()) {
+      setApiKey(noviceKey.trim());
+    } else if (
+      nextMode === 'novice' &&
+      apiKey.trim() &&
+      !noviceKey.trim() &&
+      apiBaseUrl.includes('api.deepseek.com')
+    ) {
+      setNoviceKey(apiKey.trim());
+    }
+    setMode(nextMode);
+    setFeedback(null);
+  };
+
   const handleNoviceVerifyAndStart = async () => {
+    if (isTesting || isSaving) return;
     const trimmed = noviceKey.trim();
     if (!trimmed) {
       setFeedback({ ok: false, message: '请先粘贴从 DeepSeek 开放平台复制的 API Key（以 sk- 开头）。' });
@@ -155,6 +171,11 @@ export const OnboardingView: React.FC<OnboardingViewProps> = ({
           onboardingCompleted: true,
         });
       }
+    } catch (err) {
+      setFeedback({
+        ok: false,
+        message: err instanceof Error ? err.message : '连接验证失败，请检查网络或 API Key 后重试。',
+      });
     } finally {
       setIsTesting(false);
       setIsSaving(false);
@@ -162,6 +183,7 @@ export const OnboardingView: React.FC<OnboardingViewProps> = ({
   };
 
   const handleAdvancedTest = async () => {
+    if (isTesting || isSaving) return;
     const candidate = buildAdvancedCandidate();
     if (!candidate.apiBaseUrl || !candidate.apiKey) {
       setFeedback({ ok: false, message: '请先填写完整的 Base URL 和 API Key。' });
@@ -172,12 +194,18 @@ export const OnboardingView: React.FC<OnboardingViewProps> = ({
     try {
       const res = await onTestAiConnection(candidate);
       setFeedback(res);
+    } catch (err) {
+      setFeedback({
+        ok: false,
+        message: err instanceof Error ? err.message : '连接测试失败，请检查接口地址与密钥。',
+      });
     } finally {
       setIsTesting(false);
     }
   };
 
   const handleAdvancedSaveAndStart = async () => {
+    if (isSaving || isTesting) return;
     const candidate = buildAdvancedCandidate();
     if (!candidate.apiBaseUrl || !candidate.apiKey || !candidate.model) {
       setFeedback({ ok: false, message: '请完整填写 Base URL、API Key 与模型名称。' });
@@ -195,12 +223,18 @@ export const OnboardingView: React.FC<OnboardingViewProps> = ({
         useVision: candidate.useVision,
         onboardingCompleted: true,
       });
+    } catch (err) {
+      setFeedback({
+        ok: false,
+        message: err instanceof Error ? err.message : '保存配置失败，请重试。',
+      });
     } finally {
       setIsSaving(false);
     }
   };
 
   const handleSkipNow = async () => {
+    if (isSkipping) return;
     setIsSkipping(true);
     try {
       await onSkip();
@@ -295,10 +329,7 @@ export const OnboardingView: React.FC<OnboardingViewProps> = ({
                 type="button"
                 buttonSize="middle"
                 value={mode}
-                onChange={(e) => {
-                  setMode(e.target.value as SetupMode);
-                  setFeedback(null);
-                }}
+                onChange={(e) => switchSetupMode(e.target.value as SetupMode)}
               >
                 <Radio value="novice">
                   <span className="inline-flex items-center gap-1.5">
@@ -658,10 +689,7 @@ export const OnboardingView: React.FC<OnboardingViewProps> = ({
               {mode === 'novice' ? (
                 <button
                   type="button"
-                  onClick={() => {
-                    setMode('advanced');
-                    setFeedback(null);
-                  }}
+                  onClick={() => switchSetupMode('advanced')}
                   className="text-[rgba(28,31,35,0.6)] hover:text-[#0064fa] bg-transparent border-0 cursor-pointer p-0"
                 >
                   使用中转网关、Anthropic 或本地 Ollama？切换高级配置
@@ -669,10 +697,7 @@ export const OnboardingView: React.FC<OnboardingViewProps> = ({
               ) : (
                 <button
                   type="button"
-                  onClick={() => {
-                    setMode('novice');
-                    setFeedback(null);
-                  }}
+                  onClick={() => switchSetupMode('novice')}
                   className="text-[rgba(28,31,35,0.6)] hover:text-[#0064fa] bg-transparent border-0 cursor-pointer p-0"
                 >
                   返回 DeepSeek 官方 3 步快速配置

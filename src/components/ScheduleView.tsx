@@ -8,7 +8,6 @@ import {
   Input,
   InputNumber,
   Modal,
-  Popconfirm,
   Select,
   Spin,
   Switch,
@@ -47,6 +46,7 @@ interface ScheduleViewProps {
   onChangeModalOpen: (open: boolean) => void;
   onSaveTask: (task: ScheduleTask) => Promise<void>;
   onDeleteTask: (taskId: string) => Promise<void>;
+  onDeleteModalOpenChange?: (open: boolean) => void;
   onToggleTask: (taskId: string, enabled: boolean) => Promise<void>;
   onRunTaskNow: (taskId: string) => Promise<void>;
   onStopTaskRun: (taskId: string) => Promise<void>;
@@ -120,6 +120,7 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({
   onChangeModalOpen,
   onSaveTask,
   onDeleteTask,
+  onDeleteModalOpenChange,
   onToggleTask,
   onRunTaskNow,
   onStopTaskRun,
@@ -133,7 +134,27 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({
 }) => {
   const [draft, setDraft] = useState<ScheduleTask>(createEmptyTask);
   const [isSaving, setIsSaving] = useState(false);
+  const [deletingTask, setDeletingTask] = useState<ScheduleTask | null>(null);
+  const [isDeleting, setIsDeleting] = useState(false);
   const [expandedLogIds, setExpandedLogIds] = useState<Record<string, boolean>>({});
+
+  useEffect(() => {
+    onDeleteModalOpenChange?.(Boolean(deletingTask));
+    return () => {
+      onDeleteModalOpenChange?.(false);
+    };
+  }, [deletingTask, onDeleteModalOpenChange]);
+
+  const handleConfirmDelete = async () => {
+    if (!deletingTask || isDeleting) return;
+    setIsDeleting(true);
+    try {
+      await onDeleteTask(deletingTask.id);
+      setDeletingTask(null);
+    } finally {
+      setIsDeleting(false);
+    }
+  };
 
   useEffect(() => {
     if (!preseedPlugin) return;
@@ -485,23 +506,19 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({
                       >
                         编辑
                       </Button>
-                      <Popconfirm
-                        title={`删除定时任务「${task.name}」？`}
-                        content="仅删除该定时配置，已采集到结果页的数据不受影响。"
-                        okText="删除"
-                        cancelText="取消"
-                        okType="danger"
-                        onConfirm={() => void onDeleteTask(task.id)}
-                      >
+                      <Tooltip content="删除任务" position="top">
                         <Button
                           size="small"
                           theme="borderless"
                           type="tertiary"
                           icon={<IconDelete size="small" />}
                           disabled={isRunning}
+                          onClick={() => {
+                            if (!isRunning) setDeletingTask(task);
+                          }}
                           aria-label="删除任务"
                         />
-                      </Popconfirm>
+                      </Tooltip>
                     </div>
                   </div>
 
@@ -858,6 +875,8 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({
                   <Dropdown
                     trigger="click"
                     position="bottomRight"
+                    clickToHide
+                    motion={false}
                     render={
                       <Dropdown.Menu>
                         {plugins.map((p) => (
@@ -983,10 +1002,48 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({
               }
             >
               <span className="text-[12.5px] text-[rgba(28,31,35,0.75)]">
-                定时采集完成时弹出 macOS 系统通知
+                定时采集完成时弹出系统通知
               </span>
             </Checkbox>
           </div>
+        </div>
+      </Modal>
+
+      {/* Controlled Delete Schedule Confirmation Modal */}
+      <Modal
+        visible={Boolean(deletingTask)}
+        motion={false}
+        title={deletingTask ? `删除定时任务「${deletingTask.name}」？` : '删除定时任务'}
+        width={420}
+        centered
+        maskClosable={!isDeleting}
+        closable={!isDeleting}
+        onCancel={() => {
+          if (!isDeleting) setDeletingTask(null);
+        }}
+        footer={
+          <div className="flex items-center justify-end gap-2">
+            <Button
+              theme="light"
+              type="tertiary"
+              disabled={isDeleting}
+              onClick={() => setDeletingTask(null)}
+            >
+              取消
+            </Button>
+            <Button
+              theme="solid"
+              type="danger"
+              loading={isDeleting}
+              onClick={() => void handleConfirmDelete()}
+            >
+              删除
+            </Button>
+          </div>
+        }
+      >
+        <div className="text-[13px] leading-[1.6] text-[rgba(28,31,35,0.72)]">
+          仅删除该定时配置，已采集到结果页的数据不受影响。
         </div>
       </Modal>
     </div>

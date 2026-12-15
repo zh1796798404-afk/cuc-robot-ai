@@ -20,7 +20,13 @@ import type {
   WebHarvesterPlugin,
 } from '@shared/types';
 import { IPC_CHANNELS } from '@shared/ipc';
-import { encodePluginShareCode, findMatchingPlugins, validatePluginPackage } from '@shared/pluginSchema';
+import {
+  encodePluginShareCode,
+  findMatchingPlugins,
+  isSameSiteUrl,
+  isValidHttpUrl,
+  validatePluginPackage,
+} from '@shared/pluginSchema';
 import { exportHarvestData } from './exporter';
 import type { SchedulerService } from './schedulerService';
 import {
@@ -59,7 +65,65 @@ function addUsage(a: TokenUsage, b: TokenUsage): TokenUsage {
 
 function extractFirstUrlFromText(text: string): string | undefined {
   const match = (text || '').match(/https?:\/\/[^\s"'<>，。；！？、）)]+/i);
-  return match?.[0];
+  if (match?.[0]) return match[0];
+  // Also recognize bare hostnames like "quotes.toscrape.com" or "bbc.com/news"
+  const bareMatch = (text || '').match(
+    /(?:^|[\s，。；！？、：（(])([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9-]{2,})+(?:\/[^\s"'<>，。；！？、）)]*)?)/i
+  );
+  if (bareMatch?.[1] && /\.(?:com|cn|sg|org|net|io|gov|edu|uk|jp|hk|tw|news|co|ai|tv|me)\b/i.test(bareMatch[1])) {
+    return `https://${bareMatch[1]}`;
+  }
+  return undefined;
+}
+
+const KNOWN_SITE_HINT_MAP: Array<{ pattern: RegExp; sampleUrl: string }> = [
+  { pattern: /联合早报|早报|zaobao/i, sampleUrl: 'https://www.zaobao.com.sg/realtime' },
+  { pattern: /quotes\.toscrape|toscrape|名言金句/i, sampleUrl: 'https://quotes.toscrape.com/' },
+  { pattern: /\bbbc\b|bbc\s*news/i, sampleUrl: 'https://www.bbc.com/news' },
+  { pattern: /澎湃新闻|澎湃|thepaper/i, sampleUrl: 'https://www.thepaper.cn/' },
+  { pattern: /小红书|xiaohongshu/i, sampleUrl: 'https://www.xiaohongshu.com/explore' },
+  { pattern: /微博|weibo/i, sampleUrl: 'https://weibo.com/' },
+  { pattern: /知乎|zhihu/i, sampleUrl: 'https://www.zhihu.com/hot' },
+  { pattern: /hacker\s*news|\bhn\b|ycombinator/i, sampleUrl: 'https://news.ycombinator.com/' },
+  { pattern: /快手|kuaishou/i, sampleUrl: 'https://www.kuaishou.com/' },
+  { pattern: /抖音|douyin/i, sampleUrl: 'https://www.douyin.com/' },
+  { pattern: /哔哩哔哩|b站|bilibili/i, sampleUrl: 'https://www.bilibili.com/' },
+];
+
+/**
+ * Detects if the user's new prompt in the same chat session explicitly targets a DIFFERENT website
+ * from `prevUrl` (e.g., Turn 1 Zaobao -> Turn 2 quotes.toscrape.com -> Turn 3 BBC/ThePaper).
+ */
+function detectNewSiteTargetUrl(userText: string, prevUrl?: string): string | undefined {
+  const cleanText = (userText || '').trim();
+  if (!cleanText) return undefined;
+
+  const explicitUrl = extractFirstUrlFromText(cleanText);
+  if (explicitUrl && isValidHttpUrl(explicitUrl)) {
+    if (!prevUrl || !isValidHttpUrl(prevUrl) || !isSameSiteUrl(explicitUrl, prevUrl)) {
+      return explicitUrl;
+    }
+    return undefined;
+  }
+
+  for (const hint of KNOWN_SITE_HINT_MAP) {
+    if (hint.pattern.test(cleanText)) {
+      if (!prevUrl || !isValidHttpUrl(prevUrl) || !isSameSiteUrl(hint.sampleUrl, prevUrl)) {
+        // Also treat zaobao.com and zaobao.com.sg as the same brand
+        if (
+          prevUrl &&
+          /zaobao\./i.test(prevUrl) &&
+          /zaobao\./i.test(hint.sampleUrl)
+        ) {
+          return undefined;
+        }
+        return hint.sampleUrl;
+      }
+      return undefined;
+    }
+  }
+
+  return undefined;
 }
 
 function safeJsonParse(raw: string): Record<string, unknown> {
@@ -700,6 +764,7 @@ function buildHarnessSystemPrompt(params: {
   browserTitle: string;
   plugins: WebHarvesterPlugin[];
   currentRun?: HarvestRunState | null;
+  switchingToNewSiteUrl?: string;
 }): string {
   const {
     todayDate,
@@ -707,6 +772,7 @@ function buildHarnessSystemPrompt(params: {
     browserTitle,
     plugins,
     currentRun,
+    switchingToNewSiteUrl,
   } = params;
   const pluginLines =
     plugins.length > 0
@@ -724,8 +790,9 @@ function buildHarnessSystemPrompt(params: {
           .join('\n')
       : '（暂无已安装插件）';
 
-  const currentRunLine =
-    currentRun && currentRun.rows.length > 0
+  const currentRunLine = switchingToNewSiteUrl
+    ? `【新站点独立任务】本轮用户要求采集新目标网站（${switchingToNewSiteUrl}），与上一轮采集站点不同。请直接调用 navigate 打开新目标网站并独立采集，严禁复用上一网站的网址、旧列表或旧选择器！`
+    : currentRun && currentRun.rows.length > 0
       ? `当前已有采集结果：runId=${currentRun.runId}，url=${currentRun.url}，共 ${currentRun.rows.length} 条，列=[${currentRun.columns
           .map((c) => `${c.key}(${c.label})`)
           .join(', ')}]`
@@ -789,7 +856,8 @@ ${pluginLines}
    - 用户说「同时打开多个网页并行采集 / 多 Agent 并发采集」→ 直接调用 \`run_parallel_harvest\`，开启多个独立标签页并行抓取，并在回复中汇总各站点条数与耗时！
    - 用户说「每天早上 8 点定时采集 / 每小时自动抓这几个网站」→ 直接调用 \`create_schedule_task\` 创建持久化定时并行任务，并告知下次触发时间及可在顶部「定时」页随时管理！
    - 若某页面（例如实时直播流/重型视频页）出现单步超时或工具报错，**严禁死循环反复调用同一失败工具超过 1 次**：立刻根据 \`diagnosticHint\` 切换策略（如直接跳过详情单篇检视改用 \`batch_extract_details\` 通用提取、或换第 2 篇普通文章检视结构）。
-10. **输出规范**：最终回复给用户时用简洁专业的中文（**不要使用任何 Emoji**），清晰列出采集到的条数、包含哪些列（如时间、标题、摘要、正文）、筛选条件与耗时/零 Token 详情复用情况，并提示可点击「查看结果」或「沉淀为插件」。`;
+10. **多轮换站采集铁律**：在同一对话中，如果用户本轮要求采集与当前浏览器或上轮结果不同的新网站（例如先采联合早报，再采 quotes.toscrape.com / BBC / 澎湃新闻），务必立刻调用 \`navigate\` 打开新目标网址并重新 \`take_snapshot\` / \`extract_list\`，绝不要沿用上一个网站的 URL、选择器或结果！
+11. **输出规范**：最终回复给用户时用简洁专业的中文（**不要使用任何 Emoji**），清晰列出采集到的条数、包含哪些列（如时间、标题、摘要、正文）、筛选条件与耗时/零 Token 详情复用情况，并提示可点击「查看结果」或「沉淀为插件」。`;
 }
 
 function deriveSessionTitle(messages: AgentChatMessage[], fallback = '新对话'): string {
@@ -855,7 +923,7 @@ export class ChatAgent {
   private readonly msgIdToSessionId = new Map<string, string>();
   private readonly pluginRunToMsgId = new Map<string, string>();
   private readonly planTokensByMsgId = new Map<string, number>();
-  private readonly activeRunAborts = new Map<string, AbortController>();
+  private readonly activeRunAborts = new Map<string, { controller: AbortController; sessionId: string }>();
   private persistTimers = new Map<string, NodeJS.Timeout>();
 
   constructor(
@@ -873,32 +941,32 @@ export class ChatAgent {
   }
 
   stopActiveRun(): void {
-    for (const [id, ctrl] of Array.from(this.activeRunAborts.entries())) {
+    for (const [id, entry] of Array.from(this.activeRunAborts.entries())) {
       try {
-        ctrl.abort();
+        entry.controller.abort();
       } catch {
         // Ignore abort errors
       }
       this.activeRunAborts.delete(id);
     }
-    const active = this.sessions.get(this.activeSessionId);
-    if (!active) return;
-    let changed = false;
-    for (const msg of active.messages) {
-      if (
-        msg.role === 'assistant' &&
-        (msg.status === 'thinking' || msg.status === 'running' || msg.status === 'paused_human')
-      ) {
-        msg.status = 'done';
-        msg.actionSummary = '已停止';
-        if (msg.text === '正在规划并观察网页...') {
-          msg.text = '已停止当前任务。';
+    for (const session of this.sessions.values()) {
+      let changed = false;
+      for (const msg of session.messages) {
+        if (
+          msg.role === 'assistant' &&
+          (msg.status === 'thinking' || msg.status === 'running' || msg.status === 'paused_human')
+        ) {
+          msg.status = 'done';
+          msg.actionSummary = '已停止';
+          if (msg.text === '正在规划并观察网页...') {
+            msg.text = '已停止当前任务。';
+          }
+          changed = true;
         }
-        changed = true;
       }
-    }
-    if (changed) {
-      this.emitMessages(active.id, true);
+      if (changed) {
+        this.emitMessages(session.id, true);
+      }
     }
   }
 
@@ -1113,6 +1181,23 @@ export class ChatAgent {
 
   deleteSession(sessionId: string): ChatSessionsState {
     this.ensureInitialized();
+    // Abort any active harness run belonging to the deleted session so it stops immediately
+    let stoppedDeletedRun = false;
+    for (const [runId, entry] of Array.from(this.activeRunAborts.entries())) {
+      if (entry.sessionId === sessionId) {
+        try {
+          entry.controller.abort();
+        } catch {
+          // Ignore abort errors
+        }
+        this.activeRunAborts.delete(runId);
+        stoppedDeletedRun = true;
+      }
+    }
+    if (stoppedDeletedRun) {
+      void this.orchestrator.stopHarvest().catch(() => {});
+    }
+
     const pendingTimer = this.persistTimers.get(sessionId);
     if (pendingTimer) {
       clearTimeout(pendingTimer);
@@ -1122,6 +1207,7 @@ export class ChatAgent {
     if (target) {
       for (const m of target.messages) {
         this.msgIdToSessionId.delete(m.id);
+        this.planTokensByMsgId.delete(m.id);
       }
     }
     this.sessions.delete(sessionId);
@@ -1241,6 +1327,7 @@ export class ChatAgent {
       msg.actionSummary = `零 Token 插件运行完成：共 ${runState.rows.length} 条`;
       msg.resultCard = this.buildResultCard(runState, detailCount);
       this.pluginRunToMsgId.delete(runState.runId);
+      this.planTokensByMsgId.delete(msgId);
       isTerminal = true;
     } else if (runState.status === 'failed') {
       msg.status = 'error';
@@ -1249,6 +1336,7 @@ export class ChatAgent {
         msg.text = `${msg.text}\n\n${runState.error}`;
       }
       this.pluginRunToMsgId.delete(runState.runId);
+      this.planTokensByMsgId.delete(msgId);
       isTerminal = true;
     } else if (runState.status === 'stopped') {
       msg.status = 'done';
@@ -1257,6 +1345,7 @@ export class ChatAgent {
         msg.resultCard = this.buildResultCard(runState, detailCount);
       }
       this.pluginRunToMsgId.delete(runState.runId);
+      this.planTokensByMsgId.delete(msgId);
       isTerminal = true;
     }
 
@@ -1384,13 +1473,39 @@ export class ChatAgent {
       return;
     }
 
+    // Abort any previous still-in-flight harness LLM call before launching the new run
+    for (const [prevId, prevEntry] of Array.from(this.activeRunAborts.entries())) {
+      try {
+        prevEntry.controller.abort();
+      } catch {
+        // Ignore
+      }
+      this.activeRunAborts.delete(prevId);
+    }
+
     const prevRunState = this.orchestrator.getState();
+    const switchingToNewSiteUrl = detectNewSiteTargetUrl(
+      userMsg.text,
+      prevRunState?.url || browserUrl
+    );
+    const forceFreshRun = Boolean(switchingToNewSiteUrl);
     const runId = this.orchestrator.beginHarnessRun({
-      url: browserUrl,
+      url: forceFreshRun ? '' : browserUrl,
       prompt: userMsg.text,
+      forceFresh: forceFreshRun,
     });
     const runAbortCtrl = new AbortController();
-    this.activeRunAborts.set(runId, runAbortCtrl);
+    this.activeRunAborts.set(runId, { controller: runAbortCtrl, sessionId });
+    let delegatedToPlugin = false;
+    let activeDelegatedRunId: string | null = null;
+    let explicitFailure = false;
+    const isCurrentTurnAborted = (): boolean => {
+      if (runAbortCtrl.signal.aborted) return true;
+      if (delegatedToPlugin) {
+        return activeDelegatedRunId ? this.orchestrator.isRunAborted(activeDelegatedRunId) : false;
+      }
+      return this.orchestrator.isRunAborted(runId);
+    };
     try {
 
     let totalUsage: TokenUsage = {
@@ -1401,12 +1516,11 @@ export class ChatAgent {
     };
 
     // Track recorded workflow actions so the compiled 0-Token plugin faithfully replays everything!
-    let listStartUrl = browserUrl;
+    let listStartUrl = forceFreshRun ? '' : browserUrl;
     let resolvedListUrl = '';
     let enteredDetailInspection = false;
     const recordedListPreActions: PluginPreAction[] = [];
     const recordedDetailPreActions: PluginPreAction[] = [];
-    let delegatedToPlugin = false;
     let didMutateData = false;
     let didInteractWithBrowser = false;
     let usedUtilityOnlyTool = false;
@@ -1458,7 +1572,8 @@ export class ChatAgent {
       browserUrl,
       browserTitle,
       plugins,
-      currentRun: prevRunState,
+      currentRun: forceFreshRun ? null : prevRunState,
+      switchingToNewSiteUrl,
     });
 
     const ctxBudgets = computeContextBudgets(settings.contextWindowTokens);
@@ -1507,12 +1622,14 @@ export class ChatAgent {
     let finalReplyText = '';
 
     for (let step = 0; step < MAX_HARNESS_STEPS; step++) {
-      if (this.orchestrator.isRunAborted(runId)) {
+      if (isCurrentTurnAborted()) {
         assistantMsg.status = 'done';
         assistantMsg.actionSummary = '已停止采集';
         assistantMsg.text = finalReplyText || '已按你的要求停止本次采集任务。';
         const cur = this.orchestrator.getState();
-        if (cur && cur.rows.length > 0) {
+        const curMatchesTurn =
+          cur && (cur.runId === runId || (activeDelegatedRunId && cur.runId === activeDelegatedRunId));
+        if (didMutateData && curMatchesTurn && cur.rows.length > 0) {
           assistantMsg.resultCard = this.buildResultCard(cur);
         }
         this.emitMessages(sessionId, true);
@@ -1544,14 +1661,16 @@ export class ChatAgent {
           signal: runAbortCtrl.signal,
         });
       } catch (stepErr) {
-        if (runAbortCtrl.signal.aborted || this.orchestrator.isRunAborted(runId)) {
+        if (isCurrentTurnAborted()) {
           assistantMsg.status = 'done';
           assistantMsg.actionSummary = '已停止';
           if (assistantMsg.text === '正在规划并观察网页...') {
             assistantMsg.text = '已停止当前任务。';
           }
           const cur = this.orchestrator.getState();
-          if (cur && cur.rows.length > 0) {
+          const curMatchesTurn =
+            cur && (cur.runId === runId || (activeDelegatedRunId && cur.runId === activeDelegatedRunId));
+          if (didMutateData && curMatchesTurn && cur.rows.length > 0) {
             assistantMsg.resultCard = this.buildResultCard(cur);
           }
           this.emitMessages(sessionId, true);
@@ -1566,11 +1685,12 @@ export class ChatAgent {
           )}），已为你完整保留结果与零 Token 插件规则。`;
           break;
         }
-        await this.orchestrator.finalizeHarnessRun(runId, 'failed', errText);
+        explicitFailure = true;
+        await this.orchestrator.finalizeHarnessRun(runId, 'failed', errText, undefined, false);
         throw stepErr;
       }
 
-      if (this.orchestrator.isRunAborted(runId)) {
+      if (isCurrentTurnAborted()) {
         assistantMsg.status = 'done';
         assistantMsg.actionSummary = '已停止采集';
         this.emitMessages(sessionId, true);
@@ -1661,7 +1781,7 @@ export class ChatAgent {
       let pendingScreenshot: { label: string; base64: string } | null = null;
 
       for (const tc of toolCalls) {
-        if (this.orchestrator.isRunAborted(runId)) break;
+        if (isCurrentTurnAborted()) break;
 
         const toolName = tc.function.name;
         if (
@@ -1669,6 +1789,7 @@ export class ChatAgent {
             'navigate',
             'take_snapshot',
             'click_element',
+            'fill_input',
             'type_text',
             'scroll_page',
             'inspect_dom',
@@ -1856,7 +1977,20 @@ export class ChatAgent {
             const landed = this.browserEngine.getCurrentUrl();
             const title = this.browserEngine.getCurrentTitle();
             enteredDetailInspection = false;
-            listStartUrl = landed || targetUrl;
+            const nextStartUrl = isValidHttpUrl(landed) ? landed : targetUrl;
+            const curRunUrl = this.orchestrator.getState()?.url || listStartUrl;
+            if (nextStartUrl && (!curRunUrl || !isSameSiteUrl(curRunUrl, nextStartUrl))) {
+              recordedListPreActions.length = 0;
+              recordedDetailPreActions.length = 0;
+              resolvedListUrl = '';
+              extractListCalls = 0;
+              inspectDomCalls = 0;
+              hasExtractedDetails = false;
+              lastExtractListSig = '';
+              lastCompletedDetailBatch = null;
+              this.orchestrator.resetHarnessRunData(runId, nextStartUrl);
+            }
+            listStartUrl = nextStartUrl;
             this.updateTraceStep(assistantMsg, stepId, {
               status: 'done',
               title: '已打开网页',
@@ -2074,9 +2208,21 @@ export class ChatAgent {
               delayMsMax: settings.delayMsMax,
             };
 
+            const liveUrlNow = this.browserEngine.getCurrentUrl();
+            const safeListUrl =
+              isValidHttpUrl(listStartUrl) &&
+              (!isValidHttpUrl(liveUrlNow) || isSameSiteUrl(listStartUrl, liveUrlNow))
+                ? listStartUrl
+                : isValidHttpUrl(liveUrlNow)
+                  ? liveUrlNow
+                  : listStartUrl;
+            if (safeListUrl) {
+              listStartUrl = safeListUrl;
+            }
+
             const res = await this.orchestrator.runListRuleDirect({
               runId,
-              url: listStartUrl || this.browserEngine.getCurrentUrl(),
+              url: safeListUrl,
               siteTitle:
                 typeof args.site_title === 'string' ? args.site_title : undefined,
               summary: typeof args.summary === 'string' ? args.summary : undefined,
@@ -2088,7 +2234,10 @@ export class ChatAgent {
                   : undefined,
               maxPages,
             });
-            resolvedListUrl = this.browserEngine.getCurrentUrl() || resolvedListUrl;
+            const afterExtractUrl = this.browserEngine.getCurrentUrl();
+            if (isValidHttpUrl(afterExtractUrl)) {
+              resolvedListUrl = afterExtractUrl;
+            }
             lastCompletedDetailBatch = null;
             didMutateData = true;
 
@@ -2509,6 +2658,7 @@ export class ChatAgent {
                     ? args.detail_max_items
                     : undefined,
               });
+              activeDelegatedRunId = pluginRun.runId;
               this.pluginRunToMsgId.set(pluginRun.runId, assistantMsg.id);
               const settled = await this.orchestrator.waitUntilRunSettled(pluginRun.runId);
               this.updateTraceStep(assistantMsg, stepId, {
@@ -3035,6 +3185,16 @@ export class ChatAgent {
       }
     }
 
+    if (isCurrentTurnAborted()) {
+      assistantMsg.status = 'done';
+      assistantMsg.actionSummary = '已停止采集';
+      if (assistantMsg.text === '正在规划并观察网页...') {
+        assistantMsg.text = '已按你的要求停止本次采集任务。';
+      }
+      this.emitMessages(sessionId, true);
+      return;
+    }
+
     // Finalize run (runs ~1s L1 auto-benchmark tiering on draftPlugin) & compose final assistant message
     const finalRunState = delegatedToPlugin
       ? this.orchestrator.getState()
@@ -3042,7 +3202,8 @@ export class ChatAgent {
           runId,
           'completed',
           undefined,
-          resolvedListUrl || undefined
+          resolvedListUrl || undefined,
+          didMutateData
         )) || this.orchestrator.getState();
 
     assistantMsg.status = 'done';
@@ -3070,6 +3231,22 @@ export class ChatAgent {
         : '已完成当前页面操作。如需进一步采集或筛选，请直接告诉我。');
 
     this.emitMessages(sessionId, true);
+    } catch (unhandledErr) {
+      if (!explicitFailure && isCurrentTurnAborted()) {
+        assistantMsg.status = 'done';
+        assistantMsg.actionSummary = '已停止';
+        if (assistantMsg.text === '正在规划并观察网页...') {
+          assistantMsg.text = '已停止当前任务。';
+        }
+        this.emitMessages(sessionId, true);
+        return;
+      }
+      const errMsg = unhandledErr instanceof Error ? unhandledErr.message : String(unhandledErr);
+      const curState = this.orchestrator.getState();
+      if (curState && curState.runId === runId && curState.status === 'running') {
+        await this.orchestrator.finalizeHarnessRun(runId, 'failed', errMsg, undefined, false).catch(() => {});
+      }
+      throw unhandledErr;
     } finally {
       this.activeRunAborts.delete(runId);
     }

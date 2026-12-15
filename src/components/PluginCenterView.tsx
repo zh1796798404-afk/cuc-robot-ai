@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   Button,
   Card,
@@ -41,7 +41,8 @@ interface PluginCenterViewProps {
   onAddToSchedule?: (plugin: WebHarvesterPlugin) => void;
   onExportPluginFile: (plugin: WebHarvesterPlugin) => void;
   onCopyPluginJson: (plugin: WebHarvesterPlugin) => void;
-  onDeletePlugin: (pluginId: string) => void;
+  onDeletePlugin: (pluginId: string) => Promise<void> | void;
+  onDeleteModalOpenChange?: (open: boolean) => void;
   onImportPluginFile: () => void;
   onOpenImportPluginJson: () => void;
 }
@@ -56,12 +57,22 @@ export const PluginCenterView: React.FC<PluginCenterViewProps> = ({
   onExportPluginFile,
   onCopyPluginJson,
   onDeletePlugin,
-  onImportPluginFile,
+  onDeleteModalOpenChange,
+  onImportPluginFile: _onImportPluginFile,
   onOpenImportPluginJson,
 }) => {
   const [search, setSearch] = useState('');
   const [customUrlCardId, setCustomUrlCardId] = useState<string | null>(null);
   const [customUrlInput, setCustomUrlInput] = useState('');
+  const [deletingPlugin, setDeletingPlugin] = useState<WebHarvesterPlugin | null>(null);
+  const [isDeleting, setIsDeleting] = useState(false);
+
+  useEffect(() => {
+    onDeleteModalOpenChange?.(Boolean(deletingPlugin));
+    return () => {
+      onDeleteModalOpenChange?.(false);
+    };
+  }, [deletingPlugin, onDeleteModalOpenChange]);
 
   const filteredPlugins = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -75,16 +86,19 @@ export const PluginCenterView: React.FC<PluginCenterViewProps> = ({
     );
   }, [plugins, search]);
 
-  const confirmDelete = (plugin: WebHarvesterPlugin) => {
-    Modal.confirm({
-      title: `删除插件「${plugin.name}」？`,
-      content: '删除后不可恢复，如需再次使用需重新导入插件文件。',
-      okText: '删除',
-      cancelText: '取消',
-      okButtonProps: { type: 'danger' },
-      centered: true,
-      onOk: () => onDeletePlugin(plugin.id),
-    });
+  const handleConfirmDelete = async () => {
+    if (!deletingPlugin || isDeleting) return;
+    const targetId = deletingPlugin.id;
+    setIsDeleting(true);
+    try {
+      await onDeletePlugin(targetId);
+      if (customUrlCardId === targetId) {
+        setCustomUrlCardId(null);
+      }
+      setDeletingPlugin(null);
+    } finally {
+      setIsDeleting(false);
+    }
   };
 
   return (
@@ -199,6 +213,9 @@ export const PluginCenterView: React.FC<PluginCenterViewProps> = ({
                         <Dropdown
                           trigger="click"
                           position="bottomRight"
+                          clickToHide
+                          stopPropagation
+                          motion={false}
                           render={
                             <Dropdown.Menu>
                               <Dropdown.Item
@@ -233,7 +250,7 @@ export const PluginCenterView: React.FC<PluginCenterViewProps> = ({
                               <Dropdown.Item
                                 type="danger"
                                 icon={<IconDelete />}
-                                onClick={() => confirmDelete(plugin)}
+                                onClick={() => setDeletingPlugin(plugin)}
                               >
                                 删除插件
                               </Dropdown.Item>
@@ -623,6 +640,44 @@ export const PluginCenterView: React.FC<PluginCenterViewProps> = ({
           </div>
         )}
       </SideSheet>
+
+      {/* Controlled Delete Plugin Confirmation Modal */}
+      <Modal
+        visible={Boolean(deletingPlugin)}
+        motion={false}
+        title={deletingPlugin ? `删除插件「${deletingPlugin.name}」？` : '删除插件'}
+        width={420}
+        centered
+        maskClosable={!isDeleting}
+        closable={!isDeleting}
+        onCancel={() => {
+          if (!isDeleting) setDeletingPlugin(null);
+        }}
+        footer={
+          <div className="flex items-center justify-end gap-2">
+            <Button
+              theme="light"
+              type="tertiary"
+              disabled={isDeleting}
+              onClick={() => setDeletingPlugin(null)}
+            >
+              取消
+            </Button>
+            <Button
+              theme="solid"
+              type="danger"
+              loading={isDeleting}
+              onClick={() => void handleConfirmDelete()}
+            >
+              删除
+            </Button>
+          </div>
+        }
+      >
+        <div className="text-[13px] leading-[1.6] text-[rgba(28,31,35,0.72)]">
+          删除后不可恢复，如需再次使用需重新导入插件文件或重新沉淀规则。
+        </div>
+      </Modal>
     </div>
   );
 };

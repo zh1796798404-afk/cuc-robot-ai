@@ -28,12 +28,13 @@ import { OnboardingView } from './components/OnboardingView';
 import { PackagePluginModal } from './components/PackagePluginModal';
 import { ImportPluginJsonModal } from './components/ImportPluginJsonModal';
 import { ToastStack } from './components/Toast';
-import type {
-  DetailReaderItem,
-  MainView,
-  ResultSnapshot,
-  ToastItem,
-  ToastLevel,
+import {
+  resolvePluginHealUrl,
+  type DetailReaderItem,
+  type MainView,
+  type ResultSnapshot,
+  type ToastItem,
+  type ToastLevel,
 } from './components/types';
 
 const INITIAL_BROWSER_STATE: BrowserState = {
@@ -152,14 +153,20 @@ export const App: React.FC = () => {
   const [readingDetail, setReadingDetail] = useState<DetailReaderItem | null>(null);
   const [inspectingPlugin, setInspectingPlugin] = useState<WebHarvesterPlugin | null>(null);
   const [previewImage, setPreviewImage] = useState<ChatImageAttachment | null>(null);
+  const [chatDeleteModalOpen, setChatDeleteModalOpen] = useState(false);
+  const [resultDeleteModalOpen, setResultDeleteModalOpen] = useState(false);
+  const [pluginDeleteModalOpen, setPluginDeleteModalOpen] = useState(false);
+  const [scheduleDeleteModalOpen, setScheduleDeleteModalOpen] = useState(false);
 
   // Async action flags
   const [isStarting, setIsStarting] = useState(false);
   const [isHealing, setIsHealing] = useState(false);
 
-  // Toasts (docked exclusively inside right 376px chat zone)
+  // Toasts (docked exclusively inside right chat zone)
   const [toasts, setToasts] = useState<ToastItem[]>([]);
   const prevStatusRef = useRef<HarvestRunState['status']>('idle');
+  const prevRunIdRef = useRef<string | null>(null);
+  const activeChatSessionIdRef = useRef<string>('');
   const prevBrowserUrlRef = useRef<string>('');
   const lastLiveRunIdRef = useRef<string | null>(null);
   const pausedScheduleWorkersRef = useRef<Set<string>>(new Set());
@@ -229,8 +236,10 @@ export const App: React.FC = () => {
         if (loadedHarvest) {
           setHarvestState(loadedHarvest);
           prevStatusRef.current = loadedHarvest.status;
+          prevRunIdRef.current = loadedHarvest.runId;
         }
         if (loadedChatSessions) {
+          activeChatSessionIdRef.current = loadedChatSessions.activeSessionId;
           setActiveChatSessionId(loadedChatSessions.activeSessionId);
           setChatSessions(loadedChatSessions.sessions);
           setChatMessages(loadedChatSessions.messages);
@@ -242,7 +251,9 @@ export const App: React.FC = () => {
     );
 
     const unsubHarvest = api.onHarvestUpdate((nextState) => {
-      const prevStatus = prevStatusRef.current;
+      const isNewRun = prevRunIdRef.current !== nextState.runId;
+      const prevStatus: HarvestRunState['status'] = isNewRun ? 'idle' : prevStatusRef.current;
+      prevRunIdRef.current = nextState.runId;
       prevStatusRef.current = nextState.status;
       setHarvestState(nextState);
 
@@ -282,6 +293,8 @@ export const App: React.FC = () => {
               : `消耗 ${nextState.tokenUsage.totalTokens.toLocaleString()} Tokens`;
           pushToast('success', `采集完成，共 ${count} ${unit}`, tokenHint);
         }
+      } else if (prevStatus !== 'stopped' && nextState.status === 'stopped') {
+        void refreshHistory();
       } else if (prevStatus !== 'failed' && nextState.status === 'failed') {
         pushToast('error', '采集任务未能完成', nextState.error);
       }
@@ -300,8 +313,15 @@ export const App: React.FC = () => {
     });
 
     const unsubChatSessions = api.onChatSessions((nextState) => {
+      const sessionChanged =
+        Boolean(nextState.activeSessionId) &&
+        nextState.activeSessionId !== activeChatSessionIdRef.current;
+      activeChatSessionIdRef.current = nextState.activeSessionId;
       setActiveChatSessionId(nextState.activeSessionId);
       setChatSessions(nextState.sessions);
+      if (sessionChanged && Array.isArray(nextState.messages)) {
+        setChatMessages(nextState.messages);
+      }
     });
 
     const unsubSchedules = api.onSchedulesUpdate((nextTasks) => {
@@ -381,7 +401,11 @@ export const App: React.FC = () => {
       enrichModalOpen ||
       readingDetail ||
       inspectingPlugin ||
-      previewImage
+      previewImage ||
+      chatDeleteModalOpen ||
+      resultDeleteModalOpen ||
+      pluginDeleteModalOpen ||
+      scheduleDeleteModalOpen
   );
 
   const shouldShowBrowser =
@@ -449,7 +473,7 @@ export const App: React.FC = () => {
   // Browser zoom & refresh keyboard shortcuts (Cmd/Ctrl +, -, 0, R)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (!(e.metaKey || e.ctrlKey) || activeView !== 'browser' || !canOperateBrowser) return;
+      if (!(e.metaKey || e.ctrlKey) || !shouldShowBrowser) return;
       if (e.key === '=' || e.key === '+') {
         e.preventDefault();
         handleSetBrowserZoom((browserState.zoomFactor || 1) + 0.1);
@@ -466,7 +490,7 @@ export const App: React.FC = () => {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [activeView, canOperateBrowser, browserState.zoomFactor, handleSetBrowserZoom, handleBrowserReload]);
+  }, [shouldShowBrowser, browserState.zoomFactor, handleSetBrowserZoom, handleBrowserReload]);
 
   const handleStartRegionCapture = useCallback(() => {
     const api = window.harvesterAPI;
@@ -519,17 +543,22 @@ export const App: React.FC = () => {
 
   // Conversational multimodal Agent callbacks
   const handleSendChatMessage = useCallback(
-    async (text: string, images: ChatImageAttachment[]) => {
+    async (text: string, images: ChatImageAttachment[]): Promise<boolean> => {
       const api = window.harvesterAPI;
       if (!api) {
         pushToast('warning', '当前不在桌面客户端环境中', '请通过桌面应用启动');
-        return;
+        return false;
+      }
+      if (regionCaptureActive) {
+        setRegionCaptureActive(false);
+        api.cancelRegionCapture().catch(() => {});
       }
       setIsSendingChat(true);
       setPendingImages([]);
       try {
         const nextMessages = await api.sendChatMessage({ text, images });
         setChatMessages(nextMessages);
+        return true;
       } catch (err) {
         setPendingImages(images);
         pushToast(
@@ -537,11 +566,12 @@ export const App: React.FC = () => {
           '发送指令失败',
           err instanceof Error ? err.message : String(err)
         );
+        return false;
       } finally {
         setIsSendingChat(false);
       }
     },
-    [pushToast]
+    [pushToast, regionCaptureActive]
   );
 
   const handleClearChat = useCallback(async () => {
@@ -549,28 +579,41 @@ export const App: React.FC = () => {
     if (!api) return;
     try {
       const next = await api.createChatSession();
+      activeChatSessionIdRef.current = next.activeSessionId;
       setActiveChatSessionId(next.activeSessionId);
       setChatSessions(next.sessions);
       setChatMessages(next.messages);
       setPendingImages([]);
-    } catch {
-      // Ignore create session failure
+    } catch (err) {
+      pushToast(
+        'error',
+        '新建对话失败',
+        err instanceof Error ? err.message : undefined
+      );
     }
-  }, []);
+  }, [pushToast]);
 
-  const handleSwitchChatSession = useCallback(async (sessionId: string) => {
-    const api = window.harvesterAPI;
-    if (!api) return;
-    try {
-      const next = await api.switchChatSession(sessionId);
-      setActiveChatSessionId(next.activeSessionId);
-      setChatSessions(next.sessions);
-      setChatMessages(next.messages);
-      setPendingImages([]);
-    } catch {
-      // Ignore switch failure
-    }
-  }, []);
+  const handleSwitchChatSession = useCallback(
+    async (sessionId: string) => {
+      const api = window.harvesterAPI;
+      if (!api) return;
+      try {
+        const next = await api.switchChatSession(sessionId);
+        activeChatSessionIdRef.current = next.activeSessionId;
+        setActiveChatSessionId(next.activeSessionId);
+        setChatSessions(next.sessions);
+        setChatMessages(next.messages);
+        setPendingImages([]);
+      } catch (err) {
+        pushToast(
+          'error',
+          '切换会话失败',
+          err instanceof Error ? err.message : undefined
+        );
+      }
+    },
+    [pushToast]
+  );
 
   const handleRenameChatSession = useCallback(
     async (sessionId: string, title: string) => {
@@ -578,30 +621,50 @@ export const App: React.FC = () => {
       if (!api) return;
       try {
         const next = await api.renameChatSession(sessionId, title);
+        activeChatSessionIdRef.current = next.activeSessionId;
         setActiveChatSessionId(next.activeSessionId);
         setChatSessions(next.sessions);
-      } catch {
-        // Ignore rename failure
+      } catch (err) {
+        pushToast(
+          'error',
+          '重命名会话失败',
+          err instanceof Error ? err.message : undefined
+        );
       }
     },
-    []
+    [pushToast]
   );
 
   const handleDeleteChatSession = useCallback(
     async (sessionId: string) => {
       const api = window.harvesterAPI;
       if (!api) return;
+      const deletingActive = sessionId === activeChatSessionId;
       try {
         const next = await api.deleteChatSession(sessionId);
+        activeChatSessionIdRef.current = next.activeSessionId;
         setActiveChatSessionId(next.activeSessionId);
         setChatSessions(next.sessions);
         setChatMessages(next.messages);
+        if (deletingActive) {
+          setPendingImages([]);
+          const freshHarvest = await api.getHarvestState().catch(() => null);
+          if (freshHarvest) {
+            setHarvestState(freshHarvest);
+            prevStatusRef.current = freshHarvest.status;
+            prevRunIdRef.current = freshHarvest.runId;
+          }
+        }
         pushToast('info', '已删除历史会话');
-      } catch {
-        pushToast('error', '删除会话失败');
+      } catch (err) {
+        pushToast(
+          'error',
+          '删除会话失败',
+          err instanceof Error ? err.message : undefined
+        );
       }
     },
-    [pushToast]
+    [activeChatSessionId, pushToast]
   );
 
   const handleAddPendingImages = useCallback((imgs: ChatImageAttachment[]) => {
@@ -626,6 +689,7 @@ export const App: React.FC = () => {
         const nextState = await api.startHarvest(req);
         setHarvestState(nextState);
         prevStatusRef.current = nextState.status;
+        prevRunIdRef.current = nextState.runId;
       } catch (err) {
         pushToast(
           'error',
@@ -643,23 +707,51 @@ export const App: React.FC = () => {
     window.harvesterAPI?.resumeFromHuman().catch(() => {});
   }, []);
 
-  const handleStopHarvest = useCallback(() => {
-    window.harvesterAPI?.stopHarvest().catch(() => {});
+  const handleStopHarvest = useCallback(async () => {
+    const api = window.harvesterAPI;
+    if (!api) return;
     pushToast('info', '已发送停止指令');
-  }, [pushToast]);
+    try {
+      await api.stopHarvest();
+      const [freshMessages, freshHarvest] = await Promise.all([
+        api.getChatMessages().catch(() => null),
+        api.getHarvestState().catch(() => null),
+      ]);
+      if (freshMessages) setChatMessages(freshMessages);
+      if (freshHarvest) {
+        setHarvestState(freshHarvest);
+        prevStatusRef.current = freshHarvest.status;
+        prevRunIdRef.current = freshHarvest.runId;
+      }
+      void refreshHistory();
+    } catch {
+      // Ignore transient stop error
+    }
+  }, [pushToast, refreshHistory]);
 
   const handleHealPlugin = useCallback(
     async (pluginId: string, url: string) => {
       const api = window.harvesterAPI;
       if (!api || isHealing) return;
+      const targetPlugin = plugins.find((p) => p.id === pluginId);
+      if (!targetPlugin) {
+        pushToast('warning', '未找到待修复插件', '该插件可能已被删除，请刷新插件列表');
+        return;
+      }
+      const safeTargetUrl = resolvePluginHealUrl(targetPlugin, url);
+      if (!safeTargetUrl) {
+        pushToast('warning', '插件缺少有效目标网址', '无法确定该插件的修复目标页面');
+        return;
+      }
       setIsHealing(true);
       setActiveView('browser');
       try {
-        const nextState = await api.healPluginAndRetry(pluginId, url);
+        const nextState = await api.healPluginAndRetry(pluginId, safeTargetUrl);
         setHarvestState(nextState);
         prevStatusRef.current = nextState.status;
+        prevRunIdRef.current = nextState.runId;
         await refreshPlugins();
-        pushToast('success', '已启动 AI 自动修复', '修复完成后将自动更新插件并重试');
+        pushToast('success', '已启动 AI 自动修复', '修复验证通过后将自动更新插件并重试');
       } catch (err) {
         pushToast(
           'error',
@@ -670,7 +762,7 @@ export const App: React.FC = () => {
         setIsHealing(false);
       }
     },
-    [isHealing, pushToast, refreshPlugins]
+    [isHealing, plugins, pushToast, refreshPlugins]
   );
 
   const handleEnrichDetail = useCallback(
@@ -686,6 +778,7 @@ export const App: React.FC = () => {
         const nextState = await api.enrichDetailContent(req);
         setHarvestState(nextState);
         prevStatusRef.current = nextState.status;
+        prevRunIdRef.current = nextState.runId;
       } catch (err) {
         pushToast(
           'error',
@@ -706,10 +799,13 @@ export const App: React.FC = () => {
         harvestState?.runId === runId ||
         history.some((item) => item.runId === runId);
       if (!hasInMemory) {
-        await refreshHistory();
+        const latest = await refreshHistory();
+        if (!latest.some((item) => item.runId === runId) && harvestState?.runId !== runId) {
+          pushToast('info', '该条采集结果已被删除或已过期');
+        }
       }
     },
-    [harvestState?.runId, history, refreshHistory]
+    [harvestState?.runId, history, pushToast, refreshHistory]
   );
 
   const handlePackageResultPluginFromChat = useCallback(
@@ -727,10 +823,6 @@ export const App: React.FC = () => {
       const freshMatch = latestHistory.find((item) => item.runId === runId);
       if (freshMatch?.draftPlugin) {
         setPackagingDraft(freshMatch.draftPlugin);
-        return;
-      }
-      if (harvestState?.draftPlugin) {
-        setPackagingDraft(harvestState.draftPlugin);
         return;
       }
       pushToast('info', '当前结果未生成可沉淀的插件规则');
@@ -762,9 +854,18 @@ export const App: React.FC = () => {
     async (plugin: WebHarvesterPlugin) => {
       const api = window.harvesterAPI;
       if (!api) return;
-      const updated = await api.savePlugin(plugin);
-      setPlugins(updated);
-      pushToast('success', `已安装插件「${plugin.name}」`, '后续访问匹配网址可 0 Token 运行');
+      try {
+        const updated = await api.savePlugin(plugin);
+        setPlugins(updated);
+        pushToast('success', `已安装插件「${plugin.name}」`, '后续访问匹配网址可 0 Token 运行');
+      } catch (err) {
+        pushToast(
+          'error',
+          '安装插件失败',
+          err instanceof Error ? err.message : String(err)
+        );
+        throw err;
+      }
     },
     [pushToast]
   );
@@ -773,12 +874,20 @@ export const App: React.FC = () => {
     async (plugin: WebHarvesterPlugin) => {
       const api = window.harvesterAPI;
       if (!api) return;
-      const res = await api.exportPluginFile(plugin);
-      if (res.cancelled) return;
-      if (res.ok) {
-        pushToast('success', '插件文件已导出', res.filePath);
-      } else {
-        pushToast('error', '导出插件失败', res.error);
+      try {
+        const res = await api.exportPluginFile(plugin);
+        if (res.cancelled) return;
+        if (res.ok) {
+          pushToast('success', '插件文件已导出', res.filePath);
+        } else {
+          pushToast('error', '导出插件失败', res.error);
+        }
+      } catch (err) {
+        pushToast(
+          'error',
+          '导出插件失败',
+          err instanceof Error ? err.message : String(err)
+        );
       }
     },
     [pushToast]
@@ -807,27 +916,46 @@ export const App: React.FC = () => {
     async (pluginId: string) => {
       const api = window.harvesterAPI;
       if (!api) return;
-      const updated = await api.deletePlugin(pluginId);
-      setPlugins(updated);
-      if (inspectingPlugin?.id === pluginId) {
-        setInspectingPlugin(null);
+      try {
+        const updated = await api.deletePlugin(pluginId);
+        setPlugins(updated);
+        if (inspectingPlugin?.id === pluginId) {
+          setInspectingPlugin(null);
+        }
+        if (schedulePreseedPlugin?.id === pluginId) {
+          setSchedulePreseedPlugin(null);
+        }
+        pushToast('info', '已删除该插件');
+      } catch (err) {
+        pushToast(
+          'error',
+          '删除插件失败',
+          err instanceof Error ? err.message : String(err)
+        );
       }
-      pushToast('info', '已删除该插件');
     },
-    [inspectingPlugin?.id, pushToast]
+    [inspectingPlugin?.id, schedulePreseedPlugin?.id, pushToast]
   );
 
   const handleImportPluginFile = useCallback(async () => {
     const api = window.harvesterAPI;
     if (!api) return;
-    const res = await api.importPluginFile();
-    if (res.cancelled) return;
-    if (res.ok && res.plugins) {
-      setPlugins(res.plugins);
-      pushToast('success', `已导入插件「${res.plugin?.name || '采集插件'}」`);
-      setActiveView('plugins');
-    } else {
-      pushToast('error', '导入插件失败', res.error);
+    try {
+      const res = await api.importPluginFile();
+      if (res.cancelled) return;
+      if (res.ok && res.plugins) {
+        setPlugins(res.plugins);
+        pushToast('success', `已导入插件「${res.plugin?.name || '采集插件'}」`);
+        setActiveView('plugins');
+      } else {
+        pushToast('error', '导入插件失败', res.error);
+      }
+    } catch (err) {
+      pushToast(
+        'error',
+        '导入插件失败',
+        err instanceof Error ? err.message : String(err)
+      );
     }
   }, [pushToast]);
 
@@ -835,15 +963,24 @@ export const App: React.FC = () => {
     async (jsonText: string): Promise<boolean> => {
       const api = window.harvesterAPI;
       if (!api) return false;
-      const res = await api.importPluginJson(jsonText);
-      if (res.ok && res.plugins) {
-        setPlugins(res.plugins);
-        pushToast('success', `已导入插件「${res.plugin?.name || '采集插件'}」`);
-        setActiveView('plugins');
-        return true;
+      try {
+        const res = await api.importPluginJson(jsonText);
+        if (res.ok && res.plugins) {
+          setPlugins(res.plugins);
+          pushToast('success', `已导入插件「${res.plugin?.name || '采集插件'}」`);
+          setActiveView('plugins');
+          return true;
+        }
+        pushToast('error', '导入失败', res.error);
+        return false;
+      } catch (err) {
+        pushToast(
+          'error',
+          '导入失败',
+          err instanceof Error ? err.message : String(err)
+        );
+        return false;
       }
-      pushToast('error', '导入失败', res.error);
-      return false;
     },
     [pushToast]
   );
@@ -853,12 +990,20 @@ export const App: React.FC = () => {
     async (req: ExportDataRequest) => {
       const api = window.harvesterAPI;
       if (!api) return;
-      const res = await api.exportData(req);
-      if (res.cancelled) return;
-      if (res.ok) {
-        pushToast('success', `已导出 ${req.format.toUpperCase()}`, res.filePath);
-      } else {
-        pushToast('error', '导出失败', res.error);
+      try {
+        const res = await api.exportData(req);
+        if (res.cancelled) return;
+        if (res.ok) {
+          pushToast('success', `已导出 ${req.format.toUpperCase()}`, res.filePath);
+        } else {
+          pushToast('error', '导出失败', res.error);
+        }
+      } catch (err) {
+        pushToast(
+          'error',
+          '导出失败',
+          err instanceof Error ? err.message : String(err)
+        );
       }
     },
     [pushToast]
@@ -872,13 +1017,19 @@ export const App: React.FC = () => {
     }) => {
       const api = window.harvesterAPI;
       if (!api) return { ok: false, error: '桌面接口未就绪' };
-      const res = await api.refineRows(params);
-      if (res.ok) {
-        pushToast('success', '数据微调完成', res.note);
-      } else {
-        pushToast('error', '数据微调失败', res.error);
+      try {
+        const res = await api.refineRows(params);
+        if (res.ok) {
+          pushToast('success', '数据微调完成', res.note);
+        } else {
+          pushToast('error', '数据微调失败', res.error);
+        }
+        return res;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        pushToast('error', '数据微调失败', msg);
+        return { ok: false, error: msg };
       }
-      return res;
     },
     [pushToast]
   );
@@ -900,9 +1051,18 @@ export const App: React.FC = () => {
     async (task: ScheduleTask) => {
       const api = window.harvesterAPI;
       if (!api) return;
-      const updated = await api.saveSchedule(task);
-      setSchedules(updated);
-      pushToast('success', `已保存任务「${task.name}」`);
+      try {
+        const updated = await api.saveSchedule(task);
+        setSchedules(updated);
+        pushToast('success', `已保存任务「${task.name}」`);
+      } catch (err) {
+        pushToast(
+          'error',
+          '保存定时任务失败',
+          err instanceof Error ? err.message : String(err)
+        );
+        throw err;
+      }
     },
     [pushToast]
   );
@@ -911,9 +1071,17 @@ export const App: React.FC = () => {
     async (taskId: string) => {
       const api = window.harvesterAPI;
       if (!api) return;
-      const updated = await api.deleteSchedule(taskId);
-      setSchedules(updated);
-      pushToast('info', '已删除定时任务');
+      try {
+        const updated = await api.deleteSchedule(taskId);
+        setSchedules(updated);
+        pushToast('info', '已删除定时任务');
+      } catch (err) {
+        pushToast(
+          'error',
+          '删除定时任务失败',
+          err instanceof Error ? err.message : String(err)
+        );
+      }
     },
     [pushToast]
   );
@@ -922,9 +1090,17 @@ export const App: React.FC = () => {
     async (taskId: string, enabled: boolean) => {
       const api = window.harvesterAPI;
       if (!api) return;
-      const updated = await api.toggleSchedule(taskId, enabled);
-      setSchedules(updated);
-      pushToast('info', enabled ? '已启用定时自动触发' : '已暂停定时自动触发');
+      try {
+        const updated = await api.toggleSchedule(taskId, enabled);
+        setSchedules(updated);
+        pushToast('info', enabled ? '已启用定时自动触发' : '已暂停定时自动触发');
+      } catch (err) {
+        pushToast(
+          'error',
+          '切换定时状态失败',
+          err instanceof Error ? err.message : String(err)
+        );
+      }
     },
     [pushToast]
   );
@@ -933,9 +1109,17 @@ export const App: React.FC = () => {
     async (taskId: string) => {
       const api = window.harvesterAPI;
       if (!api) return;
-      const updated = await api.runScheduleNow(taskId);
-      setSchedules(updated);
-      pushToast('info', '已启动多标签页并行采集', '各个站点将独立并行抓取并保存至「结果」页');
+      try {
+        const updated = await api.runScheduleNow(taskId);
+        setSchedules(updated);
+        pushToast('info', '已启动多标签页并行采集', '各个站点将独立并行抓取并保存至「结果」页');
+      } catch (err) {
+        pushToast(
+          'error',
+          '启动并行采集失败',
+          err instanceof Error ? err.message : String(err)
+        );
+      }
     },
     [pushToast]
   );
@@ -944,9 +1128,17 @@ export const App: React.FC = () => {
     async (taskId: string) => {
       const api = window.harvesterAPI;
       if (!api) return;
-      const updated = await api.stopScheduleRun(taskId);
-      setSchedules(updated);
-      pushToast('info', '已停止当前并行采集任务');
+      try {
+        const updated = await api.stopScheduleRun(taskId);
+        setSchedules(updated);
+        pushToast('info', '已停止当前并行采集任务');
+      } catch (err) {
+        pushToast(
+          'error',
+          '停止并行采集失败',
+          err instanceof Error ? err.message : String(err)
+        );
+      }
     },
     [pushToast]
   );
@@ -955,8 +1147,12 @@ export const App: React.FC = () => {
     async (taskId: string, targetId: string, visible?: boolean) => {
       const api = window.harvesterAPI;
       if (!api) return;
-      const updated = await api.toggleScheduleWorkerWindow(taskId, targetId, visible);
-      setSchedules(updated);
+      try {
+        const updated = await api.toggleScheduleWorkerWindow(taskId, targetId, visible);
+        setSchedules(updated);
+      } catch {
+        // ignore transient window toggle errors
+      }
     },
     []
   );
@@ -965,9 +1161,17 @@ export const App: React.FC = () => {
     async (taskId: string, targetId: string) => {
       const api = window.harvesterAPI;
       if (!api) return;
-      const updated = await api.resumeScheduleWorker(taskId, targetId);
-      setSchedules(updated);
-      pushToast('info', '已通知该并行标签页继续采集');
+      try {
+        const updated = await api.resumeScheduleWorker(taskId, targetId);
+        setSchedules(updated);
+        pushToast('info', '已通知该并行标签页继续采集');
+      } catch (err) {
+        pushToast(
+          'error',
+          '恢复并行采集失败',
+          err instanceof Error ? err.message : String(err)
+        );
+      }
     },
     [pushToast]
   );
@@ -1002,9 +1206,18 @@ export const App: React.FC = () => {
     async (patch: Partial<AppSettings>) => {
       const api = window.harvesterAPI;
       if (!api) return;
-      const updated = await api.saveSettings(patch);
-      setSettings(updated);
-      pushToast('success', '设置已保存');
+      try {
+        const updated = await api.saveSettings(patch);
+        setSettings(updated);
+        pushToast('success', '设置已保存');
+      } catch (err) {
+        pushToast(
+          'error',
+          '保存设置失败',
+          err instanceof Error ? err.message : String(err)
+        );
+        throw err;
+      }
     },
     [pushToast]
   );
@@ -1020,8 +1233,16 @@ export const App: React.FC = () => {
   const handleClearBrowserSession = useCallback(async () => {
     const api = window.harvesterAPI;
     if (!api) return;
-    await api.clearBrowserSession();
-    pushToast('success', '已清理浏览器登录态', '站点 Cookie 与缓存已清空');
+    try {
+      await api.clearBrowserSession();
+      pushToast('success', '已清理浏览器登录态', '站点 Cookie 与缓存已清空');
+    } catch (err) {
+      pushToast(
+        'error',
+        '清理浏览器登录态失败',
+        err instanceof Error ? err.message : String(err)
+      );
+    }
   }, [pushToast]);
 
   const handleOpenExternalUrl = useCallback(
@@ -1040,10 +1261,19 @@ export const App: React.FC = () => {
     async (patch: Partial<AppSettings>) => {
       const api = window.harvesterAPI;
       if (!api) return;
-      const updated = await api.saveSettings({ ...patch, onboardingCompleted: true });
-      setSettings(updated);
-      setManualOnboardingOpen(false);
-      pushToast('success', 'AI 配置完成，可以开始采集了', `当前模型：${updated.model}`);
+      try {
+        const updated = await api.saveSettings({ ...patch, onboardingCompleted: true });
+        setSettings(updated);
+        setManualOnboardingOpen(false);
+        pushToast('success', 'AI 配置完成，可以开始采集了', `当前模型：${updated.model}`);
+      } catch (err) {
+        pushToast(
+          'error',
+          '保存 AI 配置失败',
+          err instanceof Error ? err.message : String(err)
+        );
+        throw err;
+      }
     },
     [pushToast]
   );
@@ -1054,10 +1284,18 @@ export const App: React.FC = () => {
       setManualOnboardingOpen(false);
       return;
     }
-    const updated = await api.saveSettings({ onboardingCompleted: true });
-    setSettings(updated);
-    setManualOnboardingOpen(false);
-    pushToast('info', '已进入工作台', '可先导入 0-Token 本地插件，随时点击右上角设置配置 AI Key');
+    try {
+      const updated = await api.saveSettings({ onboardingCompleted: true });
+      setSettings(updated);
+      setManualOnboardingOpen(false);
+      pushToast('info', '已进入工作台', '可先导入 0-Token 本地插件，随时点击右上角设置配置 AI Key');
+    } catch (err) {
+      pushToast(
+        'error',
+        '进入工作台失败',
+        err instanceof Error ? err.message : String(err)
+      );
+    }
   }, [pushToast]);
 
   // Unified deduplicated reverse-chronological multi-task results list (live run overrides same runId in history)
@@ -1087,6 +1325,17 @@ export const App: React.FC = () => {
 
     if (harvestState && (harvestState.rows.length > 0 || harvestState.article)) {
       const existingHistory = map.get(harvestState.runId);
+      const browserMatchesHarvest =
+        Boolean(browserState.title) &&
+        Boolean(browserState.url) &&
+        Boolean(harvestState.url) &&
+        (() => {
+          try {
+            return new URL(browserState.url).origin === new URL(harvestState.url).origin;
+          } catch {
+            return browserState.url === harvestState.url;
+          }
+        })();
       map.set(harvestState.runId, {
         source: 'live',
         runId: harvestState.runId,
@@ -1095,7 +1344,7 @@ export const App: React.FC = () => {
           harvestState.draftPlugin?.name ||
           harvestState.pluginName ||
           existingHistory?.title ||
-          browserState.title ||
+          (browserMatchesHarvest ? browserState.title : '') ||
           harvestState.url,
         url: harvestState.url,
         prompt: harvestState.prompt,
@@ -1120,7 +1369,7 @@ export const App: React.FC = () => {
       if (tb !== ta) return tb - ta;
       return (b.startedAt || '').localeCompare(a.startedAt || '');
     });
-  }, [history, harvestState, browserState.title]);
+  }, [history, harvestState, browserState.title, browserState.url]);
 
   const handleSelectResult = useCallback((runId: string) => {
     setReadingDetail(null);
@@ -1130,19 +1379,28 @@ export const App: React.FC = () => {
   const handleDeleteResult = useCallback(
     async (runId: string) => {
       const api = window.harvesterAPI;
+      const deletedIdx = resultItems.findIndex((it) => it.runId === runId);
       const remaining = resultItems.filter((it) => it.runId !== runId);
-      const nextSelectedId =
+      const isDeletingCurrent =
         selectedResultRunId === runId ||
-        (!selectedResultRunId && resultItems[0]?.runId === runId)
-          ? remaining[0]?.runId ?? null
-          : selectedResultRunId;
+        (!selectedResultRunId && resultItems[0]?.runId === runId);
+      const nextSelectedId = isDeletingCurrent
+        ? (deletedIdx >= 0 && deletedIdx < remaining.length
+            ? remaining[deletedIdx].runId
+            : remaining[remaining.length - 1]?.runId ?? null)
+        : selectedResultRunId;
 
       if (api) {
         try {
           const updated = await api.deleteHistory(runId);
           setHistory(updated);
-        } catch {
-          setHistory((prev) => prev.filter((item) => item.runId !== runId));
+        } catch (err) {
+          pushToast(
+            'error',
+            '删除采集结果失败',
+            err instanceof Error ? err.message : String(err)
+          );
+          return;
         }
       } else {
         setHistory((prev) => prev.filter((item) => item.runId !== runId));
@@ -1151,6 +1409,13 @@ export const App: React.FC = () => {
       if (harvestState?.runId === runId) {
         setHarvestState(null);
         prevStatusRef.current = 'idle';
+        prevRunIdRef.current = null;
+      }
+      if (lastLiveRunIdRef.current === runId) {
+        lastLiveRunIdRef.current = null;
+      }
+      if (isDeletingCurrent) {
+        setEnrichModalOpen(false);
       }
 
       setReadingDetail(null);
@@ -1181,6 +1446,11 @@ export const App: React.FC = () => {
     (harvestState.status === 'running' || harvestState.status === 'paused_human')
       ? harvestState.runId
       : null;
+
+  const healablePlugin = useMemo(() => {
+    if (!harvestState?.pluginId) return null;
+    return plugins.find((p) => p.id === harvestState.pluginId) ?? null;
+  }, [harvestState?.pluginId, plugins]);
 
   return (
     <div className="h-screen w-screen overflow-hidden flex flex-col bg-white text-[#1c1f23]">
@@ -1233,6 +1503,7 @@ export const App: React.FC = () => {
               readingDetail={readingDetail}
               onSelectResult={handleSelectResult}
               onDeleteResult={handleDeleteResult}
+              onDeleteModalOpenChange={setResultDeleteModalOpen}
               onExportResult={handleExportResult}
               onChangeEnrichModalOpen={setEnrichModalOpen}
               onChangeReadingDetail={setReadingDetail}
@@ -1255,6 +1526,7 @@ export const App: React.FC = () => {
               onExportPluginFile={handleExportPluginFile}
               onCopyPluginJson={handleCopyPluginJson}
               onDeletePlugin={handleDeletePlugin}
+              onDeleteModalOpenChange={setPluginDeleteModalOpen}
               onImportPluginFile={handleImportPluginFile}
               onOpenImportPluginJson={() => setShowImportJsonModal(true)}
             />
@@ -1268,6 +1540,7 @@ export const App: React.FC = () => {
               onChangeModalOpen={setScheduleModalOpen}
               onSaveTask={handleSaveSchedule}
               onDeleteTask={handleDeleteSchedule}
+              onDeleteModalOpenChange={setScheduleDeleteModalOpen}
               onToggleTask={handleToggleSchedule}
               onRunTaskNow={handleRunScheduleNow}
               onStopTaskRun={handleStopScheduleRun}
@@ -1311,10 +1584,12 @@ export const App: React.FC = () => {
           onCancelRegionCapture={handleCancelRegionCapture}
           onCaptureViewport={() => void handleCaptureViewport()}
           onResumeHuman={handleResumeHuman}
-          onStopHarvest={handleStopHarvest}
+          onStopHarvest={() => void handleStopHarvest()}
           onViewResult={(runId) => void handleViewResultFromChat(runId)}
           onPackageResultPlugin={(runId) => void handlePackageResultPluginFromChat(runId)}
           onHealPlugin={(pluginId, url) => void handleHealPlugin(pluginId, url)}
+          healablePlugin={healablePlugin}
+          onConfirmModalOpenChange={setChatDeleteModalOpen}
         />
       </div>
 
@@ -1357,6 +1632,7 @@ export const App: React.FC = () => {
       {/* Package Plugin Modal */}
       {packagingDraft && (
         <PackagePluginModal
+          key={packagingDraft.id || packagingDraft.defaultUrl || 'draft'}
           draft={packagingDraft}
           defaultAuthorName={settings?.authorName}
           onClose={() => setPackagingDraft(null)}
@@ -1429,8 +1705,12 @@ export const App: React.FC = () => {
         )}
       </Modal>
 
-      {/* Non-Occluded Floating Toast Stack (strictly inside right 376px chat column) */}
-      <ToastStack toasts={toasts} onDismiss={dismissToast} />
+      {/* Non-Occluded Floating Toast Stack (strictly inside right chat column) */}
+      <ToastStack
+        toasts={toasts}
+        onDismiss={dismissToast}
+        maxWidth={chatCollapsed ? undefined : Math.max(240, chatWidth - 24)}
+      />
     </div>
   );
 };

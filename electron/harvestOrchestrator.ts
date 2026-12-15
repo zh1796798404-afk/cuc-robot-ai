@@ -19,7 +19,14 @@ import type {
   WebHarvesterPlugin,
 } from '@shared/types';
 import { IPC_CHANNELS } from '@shared/ipc';
-import { deriveUrlPattern, validatePluginPackage } from '@shared/pluginSchema';
+import {
+  deriveUrlPattern,
+  isSameSiteUrl,
+  isValidHttpUrl,
+  resolvePluginTargetUrl,
+  sanitizeUrlPatterns,
+  validatePluginPackage,
+} from '@shared/pluginSchema';
 import {
   isDateColumnDef,
   normalizeDateTime,
@@ -472,7 +479,12 @@ export class HarvestOrchestrator {
       return cloneState(failedState);
     }
 
-    const targetUrl = normalizeTargetUrl(req.url || plugin?.defaultUrl || '');
+    const rawReqUrl =
+      req.url && !/^about:/i.test(req.url.trim()) ? req.url.trim() : '';
+    const targetUrl =
+      isPluginMode && plugin
+        ? resolvePluginTargetUrl(plugin, rawReqUrl)
+        : normalizeTargetUrl(rawReqUrl);
     const maxPages = Math.max(
       1,
       Math.min(
@@ -825,9 +837,12 @@ export class HarvestOrchestrator {
       return cloneState(failedState);
     }
 
-    const targetUrl = normalizeTargetUrl(
-      url || plugin.defaultUrl || this.browserEngine.getCurrentUrl()
-    );
+    const rawPassedUrl = (url || '').trim();
+    const targetUrl = resolvePluginTargetUrl(plugin, rawPassedUrl);
+    const passedUrlNormalized =
+      rawPassedUrl && !/^about:/i.test(rawPassedUrl) ? normalizeTargetUrl(rawPassedUrl) : '';
+    const ignoredMismatchedUrl =
+      Boolean(passedUrlNormalized && targetUrl) && !isSameSiteUrl(passedUrlNormalized, targetUrl);
     const maxPages = Math.max(1, Math.min(30, plugin.pagination.maxPages || 3));
 
     const initialState: HarvestRunState = {
@@ -844,8 +859,17 @@ export class HarvestOrchestrator {
         makeStep(
           'info',
           `正在启动 AI 插件自愈诊断（${plugin.name} v${plugin.version}）`,
-          '将根据当前网页最新结构自动修复选择器，并升级插件版本后重新零 Token 运行'
+          '将在插件所属目标页面验证新选择器可真实提取数据后，再升级保存插件并零 Token 运行'
         ),
+        ...(ignoredMismatchedUrl
+          ? [
+              makeStep(
+                'warning',
+                '已忽略与插件域名不匹配的当前浏览页网址，自动锁定原目标站点',
+                `目标站点：${targetUrl}`
+              ),
+            ]
+          : []),
       ],
       columns: [],
       rows: [],
@@ -863,6 +887,27 @@ export class HarvestOrchestrator {
     return cloneState(initialState);
   }
 
+  private countValidDryRunItems(
+    extractRes: Awaited<ReturnType<BrowserEngine['executePluginExtract']>>,
+    extractRule: PluginExtractRule
+  ): { rawValidCount: number; filteredValidCount: number } {
+    if (extractRule.pageType === 'article') {
+      const hasArticle = (extractRes.article?.markdown || '').trim().length >= 40;
+      return { rawValidCount: hasArticle ? 1 : 0, filteredValidCount: hasArticle ? 1 : 0 };
+    }
+    const nonEmptyRows = (extractRes.rows || []).filter((row) =>
+      Object.values(row || {}).some((val) => String(val ?? '').trim().length > 0)
+    );
+    const filteredRows =
+      extractRule.rowFilters && extractRule.rowFilters.length > 0
+        ? applyRowFilters(nonEmptyRows, extractRule.rowFilters)
+        : nonEmptyRows;
+    return {
+      rawValidCount: nonEmptyRows.length,
+      filteredValidCount: filteredRows.length,
+    };
+  }
+
   private async runHealAndRetryWorkflow(
     runId: string,
     plugin: WebHarvesterPlugin,
@@ -870,69 +915,268 @@ export class HarvestOrchestrator {
     maxPages: number
   ): Promise<void> {
     const settings = localStore.getSettings();
-    if (!targetUrl) {
-      throw new Error('目标网址为空，无法执行自愈修复');
+    if (!targetUrl || !isValidHttpUrl(targetUrl)) {
+      throw new Error('插件缺少有效的目标网址，无法执行自愈修复（已保留原插件未被修改）');
+    }
+    if (!settings.apiBaseUrl || !settings.apiKey) {
+      throw new Error('尚未配置大模型 Base URL 或 API Key，请先在右上角「设置」中配置后再使用 AI 自愈修复。');
     }
 
+    const normComparable = (u?: string) => (u || '').trim().split('#')[0].replace(/\/+$/, '').toLowerCase();
     const currentUrl = this.browserEngine.getCurrentUrl();
-    if (!currentUrl || currentUrl === 'about:blank' || currentUrl !== targetUrl) {
-      this.pushStep(runId, 'info', '正在打开目标网页以分析最新页面结构...', targetUrl);
+    const needNavigate =
+      !currentUrl ||
+      currentUrl === 'about:blank' ||
+      !isSameSiteUrl(currentUrl, targetUrl) ||
+      normComparable(currentUrl) !== normComparable(targetUrl);
+
+    if (needNavigate) {
+      this.pushStep(runId, 'info', '正在打开插件所属目标网页以分析最新结构...', targetUrl);
       await this.browserEngine.navigate(targetUrl);
       if (this.isRunCancelled(runId)) return;
-      await this.browserEngine.smoothScroll(1, true);
+      await sleep(600);
     }
 
     if (!(await this.waitIfPaused(runId))) return;
 
-    this.pushStep(runId, 'info', '正在采集最新 DOM 特征与视觉截图...');
-    const snapshot = await this.browserEngine.inspectPage();
+    if (plugin.preActions && plugin.preActions.length > 0) {
+      this.pushStep(runId, 'info', `正在执行 ${plugin.preActions.length} 项前置动作并等待页面稳定...`);
+      await this.browserEngine.runPreActions(plugin.preActions).catch(() => {});
+      if (this.isRunCancelled(runId)) return;
+    }
+
+    await this.browserEngine.smoothScroll(1, true).catch(() => {});
+    if (this.isRunCancelled(runId)) return;
+    await sleep(400);
+
+    if (!(await this.waitIfPaused(runId))) return;
+
+    this.pushStep(runId, 'info', '正在采集目标页面最新 DOM 特征与视觉截图...');
+    let snapshot = await this.browserEngine.inspectPage();
     if (this.isRunCancelled(runId)) return;
 
-    const screenshotBase64 = settings.useVision
-      ? await this.browserEngine.captureScreenshotBase64()
-      : undefined;
+    // Check for login / anti-bot wall before asking AI to heal against an obstacle page
+    const antiBot = detectAntiBotObstacle(snapshot);
+    const sig = snapshot.obstacleSignals;
+    if (
+      antiBot.blocked ||
+      sig.hasCaptchaSignal ||
+      sig.hasPasswordInput ||
+      sig.hasLoginModalText
+    ) {
+      const reason =
+        antiBot.blocked || sig.hasCaptchaSignal
+          ? '目标网页出现人机验证或安全检查，请在左侧内置浏览器中完成验证后点击「我已完成，继续」再执行插件自愈。'
+          : '目标网页需要登录后才能查看内容，请在左侧内置浏览器中完成登录后点击「我已完成，继续」再执行插件自愈。';
+      const resumed = await this.enterHumanPause(runId, reason);
+      if (!resumed) return;
+      if (plugin.preActions && plugin.preActions.length > 0) {
+        await this.browserEngine.runPreActions(plugin.preActions).catch(() => {});
+      }
+      await this.browserEngine.smoothScroll(1, true).catch(() => {});
+      await sleep(500);
+      if (this.isRunCancelled(runId)) return;
+      snapshot = await this.browserEngine.inspectPage();
+      if (this.isRunCancelled(runId)) return;
+    }
 
-    this.pushStep(runId, 'info', `正在调用 ${settings.model} 修复失效选择器...`);
-    const healed = await healPluginWithAi({
-      settings,
-      plugin,
-      snapshot,
-      screenshotBase64,
-    });
-    if (this.isRunCancelled(runId) || !this.state || this.state.runId !== runId) return;
-
-    this.state.tokenUsage = addUsage(this.state.tokenUsage, healed.usage);
     const nextVersion = bumpPatchVersion(plugin.version);
-    const repairedPlugin: WebHarvesterPlugin = {
-      ...plugin,
-      version: nextVersion,
-      extract: healed.extract,
-      pagination: {
-        ...plugin.pagination,
-        ...healed.pagination,
-        maxPages,
-      },
-      policy: {
-        zeroTokenMode: true,
-        allowAiSelfHeal: plugin.policy?.allowAiSelfHeal ?? true,
-      },
-      updatedAt: new Date().toISOString(),
-    };
+    const cleanPatterns = sanitizeUrlPatterns(
+      [...(plugin.urlPatterns || []), deriveUrlPattern(targetUrl)],
+      targetUrl,
+      true
+    );
 
-    localStore.savePlugin(repairedPlugin);
+    let verifiedPlugin: WebHarvesterPlugin | null = null;
+    let verifiedCount = 0;
+    let verifiedNote = '';
+    let previousFailureHint: string | undefined;
+
+    for (let attempt = 0; attempt < 2; attempt++) {
+      if (this.isRunCancelled(runId) || !this.state || this.state.runId !== runId) return;
+
+      if (attempt > 0) {
+        this.pushStep(
+          runId,
+          'warning',
+          '首次修复试采未命中有效数据，正在重新渲染页面并尝试二次自愈诊断...'
+        );
+        await sleep(1200);
+        if (this.isRunCancelled(runId)) return;
+        await this.browserEngine.smoothScroll(1, true).catch(() => {});
+        await sleep(500);
+        if (this.isRunCancelled(runId)) return;
+        snapshot = await this.browserEngine.inspectPage();
+        if (this.isRunCancelled(runId)) return;
+      }
+
+      const screenshotBase64 = settings.useVision
+        ? await this.browserEngine.captureScreenshotBase64()
+        : undefined;
+
+      this.pushStep(
+        runId,
+        'info',
+        attempt === 0
+          ? `正在调用 ${settings.model} 诊断并修复失效选择器...`
+          : `正在调用 ${settings.model} 进行二次浏览器 DOM 修复...`
+      );
+
+      const healed = await healPluginWithAi({
+        settings,
+        plugin,
+        snapshot,
+        screenshotBase64,
+        previousFailureHint,
+      });
+      if (this.isRunCancelled(runId) || !this.state || this.state.runId !== runId) return;
+
+      this.state.tokenUsage = addUsage(this.state.tokenUsage, healed.usage);
+      this.emitState();
+
+      // Build candidate plugin with clean domain-locked URLs & reset stale execution profile
+      const cleanedDetail: PluginDetailRule | undefined = plugin.detail
+        ? {
+            ...plugin.detail,
+            extract: {
+              ...(plugin.detail.extract || {}),
+            },
+          }
+        : undefined;
+
+      const candidateRaw: WebHarvesterPlugin = {
+        ...plugin,
+        version: nextVersion,
+        defaultUrl: targetUrl,
+        urlPatterns: cleanPatterns,
+        extract: {
+          ...healed.extract,
+          pageType: healed.extract?.pageType || plugin.extract.pageType,
+        },
+        pagination: {
+          ...plugin.pagination,
+          ...healed.pagination,
+          maxPages,
+        },
+        detail: cleanedDetail,
+        execution: {
+          tier: 'auto',
+          ...(cleanedDetail?.enabled ? { detailTier: 'auto' } : {}),
+          autoEscalateToBrowser: true,
+        },
+        policy: {
+          zeroTokenMode: true,
+          allowAiSelfHeal: plugin.policy?.allowAiSelfHeal ?? true,
+        },
+        updatedAt: new Date().toISOString(),
+      };
+
+      const validated = validatePluginPackage(candidateRaw);
+      if (!validated.ok) {
+        previousFailureHint = `上一次生成的规则结构无效（${validated.error}），请严格基于 candidateLists 输出合法的 itemSelector 与 fields。`;
+        continue;
+      }
+
+      this.pushStep(runId, 'info', '正在当前目标页面试采验证修复后的选择器（验证通过前不会覆盖原插件）...');
+      const dryRunRes = await this.browserEngine.executePluginExtract(validated.plugin.extract);
+      if (this.isRunCancelled(runId) || !this.state || this.state.runId !== runId) return;
+
+      const { rawValidCount, filteredValidCount } = this.countValidDryRunItems(
+        dryRunRes,
+        validated.plugin.extract
+      );
+
+      if (filteredValidCount >= 1) {
+        verifiedPlugin = validated.plugin;
+        verifiedCount = filteredValidCount;
+        verifiedNote = healed.note;
+        break;
+      }
+
+      // If raw extraction worked but stale rowFilters referenced a renamed/missing field key, verify once without broken key mismatch
+      if (
+        rawValidCount >= 1 &&
+        validated.plugin.extract.rowFilters &&
+        validated.plugin.extract.rowFilters.length > 0
+      ) {
+        const fieldKeys = new Set((validated.plugin.extract.fields || []).map((f) => f.key));
+        const hasStaleFilterKey = validated.plugin.extract.rowFilters.some(
+          (rf) => rf.field && rf.field !== '*' && !fieldKeys.has(rf.field)
+        );
+        if (hasStaleFilterKey) {
+          const remappedFilters = validated.plugin.extract.rowFilters.map((rf) =>
+            rf.field && rf.field !== '*' && !fieldKeys.has(rf.field)
+              ? { ...rf, field: '*' }
+              : rf
+          );
+          const remappedExtract: PluginExtractRule = {
+            ...validated.plugin.extract,
+            rowFilters: remappedFilters,
+          };
+          const remappedCount = this.countValidDryRunItems(dryRunRes, remappedExtract).filteredValidCount;
+          if (remappedCount >= 1) {
+            verifiedPlugin = {
+              ...validated.plugin,
+              extract: remappedExtract,
+            };
+            verifiedCount = remappedCount;
+            verifiedNote = healed.note;
+            break;
+          }
+        }
+      }
+
+      const attemptedSel =
+        validated.plugin.extract.pageType === 'article'
+          ? validated.plugin.extract.contentSelector || '(空)'
+          : validated.plugin.extract.itemSelector || '(空)';
+      previousFailureHint = `上一次尝试的选择器 "${attemptedSel}" 在页面 ${snapshot.url} 上试采仅提取到 ${filteredValidCount} 条有效数据（原始命中 ${rawValidCount} 条）。请更换为 candidateLists / articleCandidate 中真实存在且有非空文本的稳定选择器！`;
+    }
+
+    if (!verifiedPlugin) {
+      throw new Error(
+        'AI 自愈尝试修复后，在目标页面试采仍未提取到有效数据（0 条），已中止覆盖并完整保留原插件。请确认网页是否需要登录/验证，或通过对话重新探索生成插件。'
+      );
+    }
+
+    // ONLY persist & bump version AFTER dry-run verification confirms >= 1 valid non-empty item!
+    localStore.savePlugin(verifiedPlugin);
     this.pushStep(
       runId,
       'success',
-      `插件自愈完成并已保存为 v${nextVersion}`,
-      `${healed.note} · 接下来将以 0 Token 本地执行修复后的规则`
+      `自愈验证通过（试采命中 ${verifiedCount} 条），已升级并保存为 v${verifiedPlugin.version}`,
+      `${verifiedNote} · 接下来将以 0 Token 本地完整执行修复后的规则`
     );
 
-    await this.executePluginExtractionLoop(runId, repairedPlugin, targetUrl, maxPages, {
+    await this.executePluginExtractionLoop(runId, verifiedPlugin, targetUrl, maxPages, {
       skipInitialNavigate: true,
+      skipPreActions: true,
       allowAiSelfHealHint: false,
-      fetchDetail: Boolean(repairedPlugin.detail?.enabled),
-      detailMaxItems: repairedPlugin.detail?.maxItems ?? 5,
+      fetchDetail: Boolean(verifiedPlugin.detail?.enabled),
+      detailMaxItems: verifiedPlugin.detail?.maxItems ?? 5,
     });
+
+    // If the verified run completed with rows, calibrate fresh execution tier & update saved plugin cleanly
+    if (
+      !this.isRunCancelled(runId) &&
+      this.state &&
+      this.state.runId === runId &&
+      this.state.status === 'completed' &&
+      this.state.rows.length > 0 &&
+      this.state.draftPlugin
+    ) {
+      const benchmarked = await this.attachExecutionBenchmark(
+        runId,
+        {
+          ...verifiedPlugin,
+          detail: this.state.draftPlugin.detail ?? verifiedPlugin.detail,
+        },
+        targetUrl
+      );
+      this.state.draftPlugin = benchmarked;
+      localStore.savePlugin(benchmarked);
+      this.emitState();
+    }
   }
 
   /**
@@ -1160,6 +1404,7 @@ export class HarvestOrchestrator {
     maxPages: number,
     options: {
       skipInitialNavigate: boolean;
+      skipPreActions?: boolean;
       allowAiSelfHealHint: boolean;
       fetchDetail: boolean;
       detailMaxItems: number;
@@ -1179,12 +1424,17 @@ export class HarvestOrchestrator {
           (hasOnlyPassivePreActions || Boolean(execProfile?.resolvedListUrl))));
 
     const normUrl = (u?: string) => (u || '').trim().replace(/\/+$/, '').toLowerCase();
+    const validResolvedUrl =
+      isValidHttpUrl(execProfile?.resolvedListUrl) &&
+      isSameSiteUrl(execProfile!.resolvedListUrl, targetUrl)
+        ? execProfile!.resolvedListUrl!
+        : undefined;
     const useResolvedUrl =
-      Boolean(execProfile?.resolvedListUrl) &&
+      Boolean(validResolvedUrl) &&
       (!targetUrl ||
         normUrl(targetUrl) === normUrl(plugin.defaultUrl) ||
-        normUrl(targetUrl) === normUrl(execProfile?.resolvedListUrl));
-    const l1StartUrl = useResolvedUrl ? execProfile!.resolvedListUrl! : targetUrl;
+        normUrl(targetUrl) === normUrl(validResolvedUrl));
+    const l1StartUrl = useResolvedUrl ? validResolvedUrl! : targetUrl;
 
     let effectiveDetailRule: PluginDetailRule | undefined = plugin.detail;
 
@@ -1239,11 +1489,11 @@ export class HarvestOrchestrator {
         }
 
         const now = new Date().toISOString();
+        const safeDefaultUrl = isValidHttpUrl(targetUrl) ? targetUrl : plugin.defaultUrl;
         const updatedDraft: WebHarvesterPlugin = {
           ...plugin,
-          defaultUrl: targetUrl,
-          urlPatterns:
-            plugin.urlPatterns.length > 0 ? plugin.urlPatterns : [deriveUrlPattern(targetUrl)],
+          defaultUrl: safeDefaultUrl,
+          urlPatterns: sanitizeUrlPatterns(plugin.urlPatterns, safeDefaultUrl, true),
           pagination: {
             ...plugin.pagination,
             maxPages,
@@ -1290,11 +1540,11 @@ export class HarvestOrchestrator {
 
     if (!(await this.waitIfPaused(runId))) return;
 
-    if (plugin.preActions && plugin.preActions.length > 0) {
+    if (!options.skipPreActions && plugin.preActions && plugin.preActions.length > 0) {
       this.pushStep(runId, 'info', `正在执行 ${plugin.preActions.length} 项页面前置动作...`);
       await this.browserEngine.runPreActions(plugin.preActions);
       if (this.isRunCancelled(runId)) return;
-    } else if (plugin.extract.pageType === 'list' && plugin.extract.itemSelector) {
+    } else if (!options.skipPreActions && plugin.extract.pageType === 'list' && plugin.extract.itemSelector) {
       // Gentle optional wait for SPA hydration when plugin defines no explicit preActions
       await this.browserEngine.runPreActions([
         { type: 'wait_selector', selector: plugin.extract.itemSelector, ms: 4000, optional: true },
@@ -1464,12 +1714,12 @@ export class HarvestOrchestrator {
     // Build reusable shareable draft plugin
     const now = new Date().toISOString();
     const nextExecution: PluginExecutionProfile | undefined = execProfile;
+    const safeDefaultUrl = isValidHttpUrl(targetUrl) ? targetUrl : plugin.defaultUrl;
 
     const updatedDraft: WebHarvesterPlugin = {
       ...plugin,
-      defaultUrl: targetUrl,
-      urlPatterns:
-        plugin.urlPatterns.length > 0 ? plugin.urlPatterns : [deriveUrlPattern(targetUrl)],
+      defaultUrl: safeDefaultUrl,
+      urlPatterns: sanitizeUrlPatterns(plugin.urlPatterns, safeDefaultUrl, true),
       pagination: {
         ...plugin.pagination,
         maxPages,
@@ -1778,10 +2028,12 @@ export class HarvestOrchestrator {
     }
 
     // Assemble reusable zero-token draft plugin & auto-benchmark execution tier (~1s)
+    const landedAiUrl = this.browserEngine.getCurrentUrl();
     let draftPlugin = this.buildDraftPlugin({
       siteTitle: plan.siteTitle,
       summary: plan.summary,
       url: targetUrl,
+      landedUrl: landedAiUrl,
       requiresLogin: Boolean(plan.requiresLogin),
       extract: plan.extract,
       pagination: {
@@ -2554,7 +2806,7 @@ export class HarvestOrchestrator {
   /**
    * --- Direct atomic methods for the DeepSeek Tool-Calling Harness (`chatAgent.ts`) ---
    */
-  beginHarnessRun(params: { url: string; prompt: string }): string {
+  beginHarnessRun(params: { url: string; prompt: string; forceFresh?: boolean }): string {
     if (this.activeRunId) {
       this.stopRequestedForRun = this.activeRunId;
       this.releasePauseGate();
@@ -2565,17 +2817,24 @@ export class HarvestOrchestrator {
     this.activeRunId = runId;
     this.stopRequestedForRun = null;
 
-    const nextUrl = normalizeTargetUrl(
-      params.url || this.browserEngine.getCurrentUrl() || prev?.url || ''
+    const cleanParamUrl =
+      params.url && !/^about:/i.test(params.url.trim()) ? normalizeTargetUrl(params.url) : '';
+    const liveUrl = this.browserEngine.getCurrentUrl();
+    const cleanLiveUrl =
+      liveUrl && !/^about:/i.test(liveUrl.trim()) ? normalizeTargetUrl(liveUrl) : '';
+    const nextUrl = params.forceFresh
+      ? cleanParamUrl
+      : cleanParamUrl || cleanLiveUrl || prev?.url || '';
+
+    const prevHasUsableData = Boolean(
+      prev &&
+        prev.status !== 'failed' &&
+        (prev.rows.length > 0 || Boolean(prev.article?.markdown?.trim()))
     );
-    const sameOriginAsPrev = (() => {
-      if (!prev?.url || !nextUrl) return false;
-      try {
-        return new URL(prev.url).origin === new URL(nextUrl).origin;
-      } catch {
-        return false;
-      }
-    })();
+    const sameOriginAsPrev =
+      !params.forceFresh &&
+      prevHasUsableData &&
+      Boolean(prev?.url && nextUrl && isSameSiteUrl(prev.url, nextUrl));
 
     const initialState: HarvestRunState = {
       runId,
@@ -2602,8 +2861,39 @@ export class HarvestOrchestrator {
     return runId;
   }
 
+  /**
+   * Clears inherited prior-turn rows/columns/article/draftPlugin when a harness run navigates
+   * to a brand-new site domain within the same conversation, preventing cross-site bleed-over.
+   */
+  resetHarnessRunData(runId: string, newUrl: string): void {
+    if (!this.state || this.state.runId !== runId) return;
+    this.state.url = isValidHttpUrl(newUrl) ? newUrl.trim() : '';
+    this.state.pageType = undefined;
+    this.state.currentPage = 0;
+    this.state.maxPages = 1;
+    this.state.detailProgress = undefined;
+    this.state.pluginId = undefined;
+    this.state.pluginName = undefined;
+    this.state.columns = [];
+    this.state.rows = [];
+    this.state.article = undefined;
+    this.state.draftPlugin = undefined;
+    this.resolvedListUrlByRun.delete(runId);
+    this.detailBenchHintByRun.delete(runId);
+    this.emitState();
+  }
+
   isRunAborted(runId: string): boolean {
-    return this.isRunCancelled(runId);
+    if (this.stopRequestedForRun === runId) return true;
+    if (this.state?.runId === runId && this.state.status === 'stopped') return true;
+    // Never misclassify an explicitly failed or completed run of this same runId as user-aborted
+    if (
+      this.state?.runId === runId &&
+      (this.state.status === 'failed' || this.state.status === 'completed')
+    ) {
+      return false;
+    }
+    return this.activeRunId !== runId;
   }
 
   syncHarnessTokenUsage(runId: string, usage: TokenUsage): void {
@@ -2636,13 +2926,23 @@ export class HarvestOrchestrator {
     const { runId, extract, preActions } = params;
     const settings = localStore.getSettings();
     const maxPages = Math.max(1, Math.min(20, params.maxPages ?? params.pagination?.maxPages ?? 1));
-    const currentUrl = this.browserEngine.getCurrentUrl() || params.url;
-    const targetUrl = normalizeTargetUrl(params.url || currentUrl);
+    const liveBeforeExtract = this.browserEngine.getCurrentUrl();
+    const cleanLiveUrl = isValidHttpUrl(liveBeforeExtract) ? liveBeforeExtract.trim() : '';
+    const cleanParamUrl = isValidHttpUrl(params.url) ? params.url.trim() : '';
+    // Guard against stale cross-domain params.url (e.g. previous browser tab) leaking into defaultUrl
+    const targetUrl =
+      cleanParamUrl && (!cleanLiveUrl || isSameSiteUrl(cleanParamUrl, cleanLiveUrl))
+        ? cleanParamUrl
+        : cleanLiveUrl || normalizeTargetUrl(params.url || '');
 
     if (this.state && this.state.runId === runId) {
-      this.state.url = currentUrl || targetUrl;
+      this.state.url = cleanLiveUrl || targetUrl;
       this.state.maxPages = maxPages;
       this.state.pageType = 'list';
+      this.state.article = undefined;
+      this.state.detailProgress = undefined;
+      this.state.pluginId = undefined;
+      this.state.pluginName = undefined;
     }
 
     const firstRes = await this.browserEngine.executePluginExtract({
@@ -2698,8 +2998,12 @@ export class HarvestOrchestrator {
       maxListItems && filteredAfterRules.length > maxListItems
         ? filteredAfterRules.slice(0, maxListItems)
         : filteredAfterRules;
-    const landedListUrl = this.browserEngine.getCurrentUrl() || targetUrl;
-    if (landedListUrl && /^https?:\/\//i.test(landedListUrl)) {
+    const rawLandedUrl = this.browserEngine.getCurrentUrl();
+    const landedListUrl =
+      isValidHttpUrl(rawLandedUrl) && isSameSiteUrl(rawLandedUrl, targetUrl)
+        ? rawLandedUrl.trim()
+        : targetUrl;
+    if (isValidHttpUrl(landedListUrl)) {
       this.resolvedListUrlByRun.set(runId, landedListUrl);
     }
 
@@ -2713,6 +3017,7 @@ export class HarvestOrchestrator {
       siteTitle: params.siteTitle || this.browserEngine.getCurrentTitle() || '网页采集',
       summary: params.summary || `针对 ${deriveUrlPattern(targetUrl)} 的零 Token 采集插件`,
       url: targetUrl,
+      landedUrl: landedListUrl,
       requiresLogin: false,
       preActions,
       extract: {
@@ -2837,6 +3142,7 @@ export class HarvestOrchestrator {
       siteTitle: params.siteTitle || article.title,
       summary: article.summary || `文章详情采集插件`,
       url: currentUrl,
+      landedUrl: currentUrl,
       requiresLogin: false,
       preActions: params.preActions,
       extract: {
@@ -2861,6 +3167,9 @@ export class HarvestOrchestrator {
     if (this.state && this.state.runId === params.runId) {
       this.state.pageType = 'article';
       this.state.url = currentUrl;
+      this.state.detailProgress = undefined;
+      this.state.pluginId = undefined;
+      this.state.pluginName = undefined;
       this.state.article = article;
       this.state.columns = columns;
       this.state.rows = rows;
@@ -3425,7 +3734,8 @@ export class HarvestOrchestrator {
     runId: string,
     status: 'completed' | 'failed' | 'stopped',
     error?: string,
-    resolvedListUrl?: string
+    resolvedListUrl?: string,
+    shouldPersistHistory = true
   ): Promise<HarvestRunState | null> {
     if (!this.state || this.state.runId !== runId) return null;
 
@@ -3440,6 +3750,7 @@ export class HarvestOrchestrator {
     this.emitState();
 
     if (
+      shouldPersistHistory &&
       status === 'completed' &&
       this.state.draftPlugin &&
       !this.state.draftPlugin.execution?.benchmarkedAt &&
@@ -3453,7 +3764,11 @@ export class HarvestOrchestrator {
     }
 
     this.emitState();
-    if (status === 'completed' || (status === 'stopped' && this.state.rows.length > 0)) {
+    if (
+      shouldPersistHistory &&
+      (status === 'completed' || (status === 'stopped' && this.state.rows.length > 0)) &&
+      (this.state.rows.length > 0 || Boolean(this.state.article?.markdown?.trim()))
+    ) {
       this.saveStateToHistory(this.state);
     }
     this.resolvedListUrlByRun.delete(runId);
@@ -3519,6 +3834,7 @@ export class HarvestOrchestrator {
     siteTitle: string;
     summary: string;
     url: string;
+    landedUrl?: string;
     requiresLogin: boolean;
     preActions?: PluginPreAction[];
     extract: WebHarvesterPlugin['extract'];
@@ -3552,11 +3868,26 @@ export class HarvestOrchestrator {
       '零Token分享',
     ];
 
-    const currentUrl = this.browserEngine.getCurrentUrl();
-    const patternSet = new Set<string>([deriveUrlPattern(params.url)]);
-    if (currentUrl && /^https?:\/\//i.test(currentUrl)) {
-      patternSet.add(deriveUrlPattern(currentUrl));
+    const cleanTargetUrl = isValidHttpUrl(params.url)
+      ? params.url.trim()
+      : isValidHttpUrl(params.landedUrl)
+        ? params.landedUrl!.trim()
+        : normalizeTargetUrl(params.url);
+
+    const rawPatterns: string[] = [];
+    if (isValidHttpUrl(cleanTargetUrl)) {
+      rawPatterns.push(deriveUrlPattern(cleanTargetUrl));
     }
+    // NEVER merge a cross-domain browser URL (e.g. previous tab like quotes.toscrape.com) into urlPatterns!
+    if (
+      params.landedUrl &&
+      isValidHttpUrl(params.landedUrl) &&
+      isValidHttpUrl(cleanTargetUrl) &&
+      isSameSiteUrl(cleanTargetUrl, params.landedUrl)
+    ) {
+      rawPatterns.push(deriveUrlPattern(params.landedUrl));
+    }
+    const cleanPatterns = sanitizeUrlPatterns(rawPatterns, cleanTargetUrl, true);
 
     const candidate: WebHarvesterPlugin = {
       schemaVersion: '1.0',
@@ -3566,10 +3897,10 @@ export class HarvestOrchestrator {
       version: '1.0.0',
       author: params.authorName,
       description:
-        params.summary || `针对 ${deriveUrlPattern(params.url)} 的零 Token 自动化采集插件`,
+        params.summary || `针对 ${deriveUrlPattern(cleanTargetUrl)} 的零 Token 自动化采集插件`,
       tags,
-      defaultUrl: params.url,
-      urlPatterns: Array.from(patternSet),
+      defaultUrl: isValidHttpUrl(cleanTargetUrl) ? cleanTargetUrl : '',
+      urlPatterns: cleanPatterns,
       requiresLogin: params.requiresLogin,
       preActions: mergedPreActions,
       extract: params.extract,

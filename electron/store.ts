@@ -8,7 +8,7 @@ import type {
   ScheduleTask,
   WebHarvesterPlugin,
 } from '@shared/types';
-import { BUILTIN_STARTER_PLUGINS } from '@shared/pluginSchema';
+import { BUILTIN_STARTER_PLUGINS, isValidHttpUrl, sanitizeUrlPatterns } from '@shared/pluginSchema';
 
 function loadDotEnv(): Record<string, string> {
   const result: Record<string, string> = {};
@@ -50,8 +50,9 @@ class LocalStore {
   private envDefaults: Record<string, string> = {};
 
   private ensureDir(): string {
-    if (!this.dataDir) {
-      this.dataDir = path.join(app.getPath('userData'), 'webharvester-data');
+    const resolvedDir = path.join(app.getPath('userData'), 'webharvester-data');
+    if (this.dataDir !== resolvedDir) {
+      this.dataDir = resolvedDir;
       fs.mkdirSync(this.dataDir, { recursive: true });
       this.envDefaults = loadDotEnv();
     }
@@ -70,9 +71,27 @@ class LocalStore {
 
   private writeJson(filename: string, data: unknown): void {
     const filePath = path.join(this.ensureDir(), filename);
-    const tmpPath = `${filePath}.tmp`;
-    fs.writeFileSync(tmpPath, JSON.stringify(data, null, 2), 'utf-8');
-    fs.renameSync(tmpPath, filePath);
+    const content = JSON.stringify(data, null, 2);
+    const tmpPath = `${filePath}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 6)}.tmp`;
+    fs.writeFileSync(tmpPath, content, 'utf-8');
+    try {
+      fs.renameSync(tmpPath, filePath);
+    } catch (renameErr) {
+      // On Windows, AV or rapid concurrent reads can transiently lock filePath (EPERM/EBUSY)
+      try {
+        fs.writeFileSync(filePath, content, 'utf-8');
+      } finally {
+        try {
+          if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+        } catch {
+          // Ignore temp cleanup error
+        }
+      }
+      if (process.platform !== 'win32') {
+        // Non-Windows rename failure already fell back cleanly; only rethrow if direct write failed above
+        void renameErr;
+      }
+    }
   }
 
   getSettings(): AppSettings {
@@ -192,7 +211,7 @@ class LocalStore {
 
   getPlugins(): WebHarvesterPlugin[] {
     const saved = this.readJson<WebHarvesterPlugin[] | null>('plugins.json', null);
-    if (!saved) {
+    if (!Array.isArray(saved)) {
       this.writeJson('plugins.json', BUILTIN_STARTER_PLUGINS);
       return [...BUILTIN_STARTER_PLUGINS];
     }
@@ -202,8 +221,11 @@ class LocalStore {
   savePlugin(plugin: WebHarvesterPlugin): WebHarvesterPlugin[] {
     const plugins = this.getPlugins();
     const now = new Date().toISOString();
+    const cleanDefaultUrl = isValidHttpUrl(plugin.defaultUrl) ? plugin.defaultUrl.trim() : '';
     const updatedPlugin: WebHarvesterPlugin = {
       ...plugin,
+      defaultUrl: cleanDefaultUrl,
+      urlPatterns: sanitizeUrlPatterns(plugin.urlPatterns, cleanDefaultUrl, false),
       updatedAt: now,
       createdAt: plugin.createdAt || now,
     };
@@ -224,7 +246,8 @@ class LocalStore {
   }
 
   getHistory(): HarvestHistoryItem[] {
-    return this.readJson<HarvestHistoryItem[]>('history.json', []);
+    const raw = this.readJson<HarvestHistoryItem[]>('history.json', []);
+    return Array.isArray(raw) ? raw : [];
   }
 
   addHistory(item: HarvestHistoryItem): HarvestHistoryItem[] {

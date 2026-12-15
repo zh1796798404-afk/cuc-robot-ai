@@ -11,6 +11,7 @@ import type { ToastItem } from './types';
 interface ToastStackProps {
   toasts: ToastItem[];
   onDismiss: (id: string) => void;
+  maxWidth?: number;
 }
 
 const LEVEL_MAP = {
@@ -38,11 +39,16 @@ const LEVEL_MAP = {
  * (会话 / 新对话 / 收起), SideSheet × close buttons, left native WebContentsView,
  * and bottom chat composer.
  */
-export const ToastStack: React.FC<ToastStackProps> = ({ toasts, onDismiss }) => {
+export const ToastStack: React.FC<ToastStackProps> = ({ toasts, onDismiss, maxWidth }) => {
   if (toasts.length === 0) return null;
 
+  const effectiveWidth = maxWidth ? Math.min(320, maxWidth) : 320;
+
   return (
-    <div className="fixed top-[96px] right-4 z-[1100] flex flex-col gap-2 w-[320px] max-w-[calc(100vw-32px)] pointer-events-none app-no-drag">
+    <div
+      className="fixed top-[96px] right-4 z-[1100] flex flex-col gap-2 max-w-[calc(100vw-32px)] pointer-events-none app-no-drag"
+      style={{ width: `${effectiveWidth}px` }}
+    >
       {toasts.map((toast) => {
         const { color, Icon } = LEVEL_MAP[toast.level];
         return (

@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { Button, Input, Popconfirm, Progress, Spin, Tag, Tooltip } from '@douyinfe/semi-ui-19';
+import { Button, Input, Modal, Progress, Spin, Tag, Tooltip } from '@douyinfe/semi-ui-19';
 import {
   IconAlertTriangle,
   IconArticle,
@@ -35,8 +35,16 @@ import type {
   ChatImageAttachment,
   ChatSessionSummary,
   HarvestRunState,
+  WebHarvesterPlugin,
 } from '@shared/types';
-import { formatTimeOnly, getActiveTierBadge } from './types';
+import {
+  formatTimeOnly,
+  getActiveTierBadge,
+  isImeComposingKeyEvent,
+  openExternalLinkSafe,
+  resolvePluginHealUrl,
+  stripThinkingBlocks,
+} from './types';
 
 function formatRelativeSessionTime(iso?: string): string {
   if (!iso) return '';
@@ -225,7 +233,7 @@ interface AgentChatPaneProps {
   onChangeWidth?: (nextWidth: number) => void;
   onToggleCollapse?: () => void;
   onCopyText?: (text: string, label?: string) => void;
-  onSendMessage: (text: string, images: ChatImageAttachment[]) => Promise<void>;
+  onSendMessage: (text: string, images: ChatImageAttachment[]) => Promise<boolean | void>;
   onClearChat: () => Promise<void>;
   onSwitchSession?: (sessionId: string) => Promise<void>;
   onRenameSession?: (sessionId: string, title: string) => Promise<void>;
@@ -241,6 +249,8 @@ interface AgentChatPaneProps {
   onViewResult: (runId: string) => void;
   onPackageResultPlugin: (runId: string) => void;
   onHealPlugin: (pluginId: string, url: string) => void;
+  healablePlugin?: WebHarvesterPlugin | null;
+  onConfirmModalOpenChange?: (open: boolean) => void;
 }
 
 const EXAMPLE_PROMPTS = [
@@ -306,6 +316,7 @@ function renderChatInline(text: string, keyPrefix: string): React.ReactNode[] {
             href={linkMatch[2]}
             target="_blank"
             rel="noreferrer"
+            onClick={(e) => openExternalLinkSafe(e, linkMatch[2])}
             className="text-[#0064fa] hover:underline break-all"
           >
             {linkMatch[1]}
@@ -368,7 +379,7 @@ interface ChatMarkdownProps {
 }
 
 const ChatMarkdown: React.FC<ChatMarkdownProps> = ({ text, isError = false }) => {
-  const lines = (text || '').replace(/\r\n/g, '\n').split('\n');
+  const lines = stripThinkingBlocks(text).replace(/\r\n/g, '\n').split('\n');
   const blocks: React.ReactNode[] = [];
   let i = 0;
 
@@ -647,6 +658,8 @@ export const AgentChatPane: React.FC<AgentChatPaneProps> = ({
   onViewResult,
   onPackageResultPlugin,
   onHealPlugin,
+  healablePlugin,
+  onConfirmModalOpenChange,
 }) => {
   const [inputText, setInputText] = useState('');
   const [traceExpandedMap, setTraceExpandedMap] = useState<Record<string, boolean>>({});
@@ -655,10 +668,63 @@ export const AgentChatPane: React.FC<AgentChatPaneProps> = ({
   const [sessionSearch, setSessionSearch] = useState('');
   const [editingSessionId, setEditingSessionId] = useState<string | null>(null);
   const [editingTitle, setEditingTitle] = useState('');
+  const [deletingSession, setDeletingSession] = useState<ChatSessionSummary | null>(null);
+  const [isDeletingSession, setIsDeletingSession] = useState(false);
+  const [dismissedHealRunId, setDismissedHealRunId] = useState<string | null>(null);
+  const [measuredWidth, setMeasuredWidth] = useState<number>(width);
+  const prevSessionIdRef = useRef<string>(activeSessionId);
+  const asideRef = useRef<HTMLElement | null>(null);
   const dragStartRef = useRef<{ startX: number; startWidth: number; pointerId: number } | null>(null);
+  const dragCleanupRef = useRef<(() => void) | null>(null);
+  const isComposingRef = useRef(false);
+  const compositionEndAtRef = useRef(0);
   const feedEndRef = useRef<HTMLDivElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    onConfirmModalOpenChange?.(Boolean(deletingSession));
+    return () => {
+      onConfirmModalOpenChange?.(false);
+    };
+  }, [deletingSession, onConfirmModalOpenChange]);
+
+  useEffect(() => {
+    return () => {
+      dragCleanupRef.current?.();
+      dragCleanupRef.current = null;
+    };
+  }, []);
+
+  // Measure actual rendered chat pane width (tracks both drag-resize and narrow-window 55vw clamp)
+  useEffect(() => {
+    if (collapsed) return;
+    const el = asideRef.current;
+    if (!el) return;
+    const updateWidth = () => {
+      const w = Math.round(el.getBoundingClientRect().width);
+      if (w > 0) setMeasuredWidth(w);
+    };
+    updateWidth();
+    const observer = new ResizeObserver(updateWidth);
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [collapsed, width]);
+
+  const effectiveWidth = measuredWidth > 0 ? measuredWidth : width;
+  const showActionLabels = effectiveWidth >= 345;
+  const showComposerLabels = effectiveWidth >= 340;
+
+  // Dismiss stale plugin self-heal banner when switching to another chat session
+  useEffect(() => {
+    if (prevSessionIdRef.current && prevSessionIdRef.current !== activeSessionId) {
+      if (runState?.runId) {
+        setDismissedHealRunId(runState.runId);
+      }
+      setEditingSessionId(null);
+    }
+    prevSessionIdRef.current = activeSessionId;
+  }, [activeSessionId, runState?.runId]);
 
   const savedSessions = useMemo(
     () => sessions.filter((s) => s.messageCount > 0 || s.id === activeSessionId),
@@ -683,11 +749,12 @@ export const AgentChatPane: React.FC<AgentChatPaneProps> = ({
     );
   }, [savedSessions, sessionSearch]);
 
-  // Close session drawer on Escape
+  // Close session drawer on Escape (ignore when delete confirm modal is open)
   useEffect(() => {
     if (!showSessionsDrawer) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
+        if (deletingSession) return;
         if (editingSessionId) {
           setEditingSessionId(null);
         } else {
@@ -697,7 +764,22 @@ export const AgentChatPane: React.FC<AgentChatPaneProps> = ({
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [showSessionsDrawer, editingSessionId]);
+  }, [showSessionsDrawer, editingSessionId, deletingSession]);
+
+  const handleConfirmDeleteSession = async () => {
+    if (!deletingSession || isDeletingSession || !onDeleteSession) return;
+    const targetId = deletingSession.id;
+    setIsDeletingSession(true);
+    try {
+      await onDeleteSession(targetId);
+      if (editingSessionId === targetId) {
+        setEditingSessionId(null);
+      }
+      setDeletingSession(null);
+    } finally {
+      setIsDeletingSession(false);
+    }
+  };
 
   const handleStartNewSession = async () => {
     setShowSessionsDrawer(false);
@@ -776,9 +858,12 @@ export const AgentChatPane: React.FC<AgentChatPaneProps> = ({
   }, [messages]);
 
   const canHealPlugin = Boolean(
-    runState &&
+    !isBusy &&
+      runState &&
+      runState.runId !== dismissedHealRunId &&
       runState.mode === 'plugin' &&
       runState.pluginId &&
+      (healablePlugin === undefined || Boolean(healablePlugin)) &&
       (runState.status === 'failed' ||
         (runState.status === 'completed' &&
           runState.rows.length === 0 &&
@@ -787,14 +872,23 @@ export const AgentChatPane: React.FC<AgentChatPaneProps> = ({
 
   const handleSubmit = async () => {
     const trimmed = inputText.trim();
-    if ((!trimmed && pendingImages.length === 0) || isSending) return;
+    if ((!trimmed && pendingImages.length === 0) || isBusy) return;
     const toSendImages = [...pendingImages];
+    if (runState?.runId) {
+      setDismissedHealRunId(runState.runId);
+    }
     setInputText('');
-    await onSendMessage(trimmed, toSendImages);
+    const result = await onSendMessage(trimmed, toSendImages);
+    if (result === false) {
+      setInputText((prev) => (prev ? prev : trimmed));
+    }
   };
 
   const handleQuickPrompt = async (prompt: string) => {
     if (isBusy) return;
+    if (runState?.runId) {
+      setDismissedHealRunId(runState.runId);
+    }
     setInputText('');
     await onSendMessage(prompt, []);
   };
@@ -866,7 +960,14 @@ export const AgentChatPane: React.FC<AgentChatPaneProps> = ({
   };
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
-    if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
+    const recentlyEndedComposition = Date.now() - compositionEndAtRef.current < 40;
+    if (
+      e.key === 'Enter' &&
+      !e.shiftKey &&
+      !isImeComposingKeyEvent(e) &&
+      !isComposingRef.current &&
+      !recentlyEndedComposition
+    ) {
       e.preventDefault();
       if (!isBusy) {
         void handleSubmit();
@@ -875,21 +976,21 @@ export const AgentChatPane: React.FC<AgentChatPaneProps> = ({
   };
 
   const renderLiveProgressBlock = (fallbackSummary?: string) => {
-    const detail = runState?.detailProgress;
+    const isRunActive = runState?.status === 'running';
+    const detail = isRunActive ? runState?.detailProgress : undefined;
     const hasDetail = Boolean(detail && detail.total > 0);
-    const lastStep = runState?.steps[runState.steps.length - 1];
-    const headline =
-      (hasDetail
-        ? `正文 ${detail!.current} / ${detail!.total}`
-        : fallbackSummary || lastStep?.title || '正在处理...');
+    const lastStep = isRunActive ? runState?.steps[runState.steps.length - 1] : undefined;
+    const headline = hasDetail
+      ? `正文 ${detail!.current} / ${detail!.total}`
+      : fallbackSummary || lastStep?.title || '正在处理...';
 
     const percent = hasDetail
       ? Math.min(100, Math.round((detail!.current / detail!.total) * 100))
-      : runState && runState.maxPages > 0 && runState.status === 'running'
+      : isRunActive && runState && runState.maxPages > 0
         ? Math.min(100, Math.max(12, Math.round((runState.currentPage / runState.maxPages) * 100)))
         : 0;
 
-    const liveTierBadge = getActiveTierBadge(runState?.activeTier);
+    const liveTierBadge = isRunActive ? getActiveTierBadge(runState?.activeTier) : null;
 
     return (
       <div
@@ -937,9 +1038,12 @@ export const AgentChatPane: React.FC<AgentChatPaneProps> = ({
   const handleResizePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     if (!onChangeWidth || collapsed) return;
     e.preventDefault();
+    dragCleanupRef.current?.();
+
+    const targetEl = e.currentTarget;
     const activePointerId = e.pointerId;
     try {
-      e.currentTarget.setPointerCapture(activePointerId);
+      targetEl.setPointerCapture(activePointerId);
     } catch {
       // ignore synthetic events without active pointer
     }
@@ -954,57 +1058,44 @@ export const AgentChatPane: React.FC<AgentChatPaneProps> = ({
       const drag = dragStartRef.current;
       if (!drag || ev.pointerId !== drag.pointerId) return;
       const deltaX = drag.startX - ev.clientX;
-      const maxAllowed = Math.min(680, Math.max(420, Math.floor(window.innerWidth * 0.52)));
+      const maxAllowed = Math.min(680, Math.max(360, Math.floor(window.innerWidth * 0.52)));
       const nextWidth = Math.max(
         300,
         Math.min(maxAllowed, Math.round(drag.startWidth + deltaX))
       );
       onChangeWidth(nextWidth);
     };
-    const onWinPointerUp = (ev: PointerEvent) => {
-      const drag = dragStartRef.current;
-      if (drag && ev.pointerId !== drag.pointerId) return;
+
+    const cleanupDrag = () => {
       dragStartRef.current = null;
+      dragCleanupRef.current = null;
       setIsDraggingWidth(false);
       document.body.style.cursor = '';
       document.body.style.userSelect = '';
       window.removeEventListener('pointermove', onWinPointerMove);
       window.removeEventListener('pointerup', onWinPointerUp);
       window.removeEventListener('pointercancel', onWinPointerUp);
+      try {
+        if (targetEl.hasPointerCapture(activePointerId)) {
+          targetEl.releasePointerCapture(activePointerId);
+        }
+      } catch {
+        // ignore
+      }
     };
 
+    const onWinPointerUp = (ev: PointerEvent) => {
+      const drag = dragStartRef.current;
+      if (drag && ev.pointerId !== drag.pointerId) return;
+      cleanupDrag();
+    };
+
+    dragCleanupRef.current = cleanupDrag;
     document.body.style.cursor = 'col-resize';
     document.body.style.userSelect = 'none';
     window.addEventListener('pointermove', onWinPointerMove);
     window.addEventListener('pointerup', onWinPointerUp);
     window.addEventListener('pointercancel', onWinPointerUp);
-  };
-
-  const handleResizePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
-    const drag = dragStartRef.current;
-    if (!drag || !onChangeWidth || e.pointerId !== drag.pointerId) return;
-    const deltaX = drag.startX - e.clientX;
-    const maxAllowed = Math.min(680, Math.max(420, Math.floor(window.innerWidth * 0.52)));
-    const nextWidth = Math.max(
-      300,
-      Math.min(maxAllowed, Math.round(drag.startWidth + deltaX))
-    );
-    onChangeWidth(nextWidth);
-  };
-
-  const handleResizePointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
-    const drag = dragStartRef.current;
-    if (drag && e.pointerId === drag.pointerId) {
-      dragStartRef.current = null;
-      setIsDraggingWidth(false);
-      document.body.style.cursor = '';
-      document.body.style.userSelect = '';
-      try {
-        e.currentTarget.releasePointerCapture(e.pointerId);
-      } catch {
-        // ignore
-      }
-    }
   };
 
   if (collapsed) {
@@ -1013,7 +1104,7 @@ export const AgentChatPane: React.FC<AgentChatPaneProps> = ({
         className="w-[40px] shrink-0 bg-[#fafafa] flex flex-col items-center py-2.5 gap-3 select-none app-no-drag"
         style={{ borderLeft: '1px solid var(--semi-color-border, rgba(28, 31, 35, 0.08))' }}
       >
-        <Tooltip content="展开 AI 采集助手" position="left">
+        <Tooltip content="展开 AI 采集助手" position="topRight">
           <Button
             size="small"
             theme="borderless"
@@ -1047,9 +1138,11 @@ export const AgentChatPane: React.FC<AgentChatPaneProps> = ({
 
   return (
     <aside
+      ref={asideRef}
       className="relative shrink-0 bg-white flex flex-col min-h-0"
       style={{
         width: `${width}px`,
+        maxWidth: '55vw',
         borderLeft: '1px solid var(--semi-color-border, rgba(28, 31, 35, 0.08))',
       }}
     >
@@ -1061,9 +1154,6 @@ export const AgentChatPane: React.FC<AgentChatPaneProps> = ({
           aria-label="拖动调节 AI 助手宽度（双击重置）"
           title="左右拖动调节宽度，双击恢复默认"
           onPointerDown={handleResizePointerDown}
-          onPointerMove={handleResizePointerMove}
-          onPointerUp={handleResizePointerUp}
-          onPointerCancel={handleResizePointerUp}
           onDoubleClick={() => onChangeWidth(380)}
           className="group absolute top-0 bottom-0 left-0 w-[6px] z-20 cursor-col-resize app-no-drag flex items-center justify-start"
         >
@@ -1123,7 +1213,7 @@ export const AgentChatPane: React.FC<AgentChatPaneProps> = ({
                 }}
                 aria-label="历史会话"
               >
-                {width >= 345
+                {showActionLabels
                   ? persistedHistorySessions.length > 0
                     ? `会话 (${persistedHistorySessions.length})`
                     : '会话'
@@ -1143,7 +1233,7 @@ export const AgentChatPane: React.FC<AgentChatPaneProps> = ({
               onClick={() => void handleStartNewSession()}
               aria-label="新对话"
             >
-              {width >= 345 ? '新对话' : undefined}
+              {showActionLabels ? '新对话' : undefined}
             </Button>
           </Tooltip>
           {onToggleCollapse && (
@@ -1244,7 +1334,7 @@ export const AgentChatPane: React.FC<AgentChatPaneProps> = ({
                               autoFocus
                               onChange={(e) => setEditingTitle(e.target.value)}
                               onKeyDown={(e) => {
-                                if (e.key === 'Enter') {
+                                if (e.key === 'Enter' && !isImeComposingKeyEvent(e)) {
                                   e.preventDefault();
                                   void handleCommitRename(session.id);
                                 } else if (e.key === 'Escape') {
@@ -1311,18 +1401,23 @@ export const AgentChatPane: React.FC<AgentChatPaneProps> = ({
 
                       {!isEditing && (
                         <div
-                          className="flex items-center gap-0.5 opacity-0 group-hover:opacity-100 focus-within:opacity-100 transition-opacity shrink-0"
+                          className={`flex items-center gap-0.5 transition-opacity shrink-0 ${
+                            isActive
+                              ? 'opacity-100'
+                              : 'opacity-60 group-hover:opacity-100 focus-within:opacity-100'
+                          }`}
                           onClick={(e) => e.stopPropagation()}
                         >
                           {onRenameSession && (
                             <Tooltip content="重命名" position="top">
                               <button
                                 type="button"
-                                onClick={() => {
+                                onClick={(e) => {
+                                  e.stopPropagation();
                                   setEditingSessionId(session.id);
                                   setEditingTitle(session.title);
                                 }}
-                                className="p-1 rounded text-[rgba(28,31,35,0.52)] hover:text-[#1c1f23] hover:bg-[rgba(46,50,56,0.08)] transition-colors cursor-pointer"
+                                className="p-1 rounded text-[rgba(28,31,35,0.52)] hover:text-[#1c1f23] hover:bg-[rgba(46,50,56,0.08)] transition-colors cursor-pointer bg-transparent border-0"
                                 aria-label="重命名会话"
                               >
                                 <IconEdit2Stroked size="extra-small" />
@@ -1330,23 +1425,19 @@ export const AgentChatPane: React.FC<AgentChatPaneProps> = ({
                             </Tooltip>
                           )}
                           {onDeleteSession && (
-                            <Popconfirm
-                              title="删除该历史会话？"
-                              content="仅删除对话记录，已采集的结果数据不受影响。"
-                              okText="删除"
-                              cancelText="取消"
-                              okType="danger"
-                              position="leftTop"
-                              onConfirm={() => void onDeleteSession(session.id)}
-                            >
+                            <Tooltip content="删除会话" position="top">
                               <button
                                 type="button"
-                                className="p-1 rounded text-[rgba(28,31,35,0.52)] hover:text-[#f93920] hover:bg-[rgba(249,57,32,0.08)] transition-colors cursor-pointer"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  setDeletingSession(session);
+                                }}
+                                className="p-1 rounded text-[rgba(28,31,35,0.52)] hover:text-[#f93920] hover:bg-[rgba(249,57,32,0.08)] transition-colors cursor-pointer bg-transparent border-0"
                                 aria-label="删除会话"
                               >
                                 <IconDeleteStroked size="extra-small" />
                               </button>
-                            </Popconfirm>
+                            </Tooltip>
                           )}
                         </div>
                       )}
@@ -1496,11 +1587,13 @@ export const AgentChatPane: React.FC<AgentChatPaneProps> = ({
               traceSteps.some((s) => s.status === 'running');
             const hasDetailProgressBar = Boolean(
               showLiveProgress &&
-                runState?.detailProgress &&
+                runState?.status === 'running' &&
+                runState.detailProgress &&
                 runState.detailProgress.total > 0
             );
 
             const card = msg.resultCard;
+            const displayText = stripThinkingBlocks(msg.text);
 
             return (
               <div key={msg.id} className="animate-subtle-in space-y-1.5">
@@ -1513,7 +1606,11 @@ export const AgentChatPane: React.FC<AgentChatPaneProps> = ({
                       msg.status === 'error' ||
                       traceSteps.some((s) => s.status === 'error')
                     }
-                    activeTier={msg.id === lastAssistantId ? runState?.activeTier : undefined}
+                    activeTier={
+                      msg.id === lastAssistantId && runState?.status === 'running'
+                        ? runState.activeTier
+                        : undefined
+                    }
                     expandedOverride={traceExpandedMap[msg.id]}
                     onToggle={(next) =>
                       setTraceExpandedMap((prev) => ({ ...prev, [msg.id]: next }))
@@ -1521,14 +1618,14 @@ export const AgentChatPane: React.FC<AgentChatPaneProps> = ({
                   />
                 )}
 
-                {msg.text && (
+                {displayText && (
                   <div className="group/msg relative">
-                    <ChatMarkdown text={msg.text} isError={msg.status === 'error'} />
+                    <ChatMarkdown text={displayText} isError={msg.status === 'error'} />
                     {!isMsgActive && onCopyText && (
                       <div className="mt-1 flex justify-end opacity-0 group-hover/msg:opacity-100 transition-opacity">
                         <button
                           type="button"
-                          onClick={() => onCopyText(msg.text, '回复内容')}
+                          onClick={() => onCopyText(displayText, '回复内容')}
                           className="inline-flex items-center gap-1 rounded-[4px] px-1.5 py-0.5 text-[11px] text-[rgba(28,31,35,0.48)] hover:bg-[rgba(46,50,56,0.06)] hover:text-[#1c1f23] transition-colors cursor-pointer"
                           title="复制回复 Markdown"
                         >
@@ -1649,7 +1746,9 @@ export const AgentChatPane: React.FC<AgentChatPaneProps> = ({
             style={{ border: '1px solid rgba(249, 57, 32, 0.22)' }}
           >
             <div className="text-[12px] text-[#c41d15] leading-[1.5]">
-              插件未采到有效数据，页面结构可能已变更。
+              {healablePlugin?.name || runState.pluginName
+                ? `插件「${healablePlugin?.name || runState.pluginName}」未采到有效数据，页面结构可能已变更。`
+                : '插件未采到有效数据，页面结构可能已变更。'}
             </div>
             <Button
               size="small"
@@ -1657,7 +1756,12 @@ export const AgentChatPane: React.FC<AgentChatPaneProps> = ({
               type="primary"
               icon={<IconWrench size="small" />}
               loading={isHealing}
-              onClick={() => onHealPlugin(runState.pluginId!, runState.url)}
+              onClick={() => {
+                const targetUrl = healablePlugin
+                  ? resolvePluginHealUrl(healablePlugin, runState.url)
+                  : runState.url;
+                onHealPlugin(runState.pluginId!, targetUrl);
+              }}
             >
               AI 修复插件并重试
             </Button>
@@ -1759,13 +1863,20 @@ export const AgentChatPane: React.FC<AgentChatPaneProps> = ({
           </div>
         )}
 
-        {/* Multi-line Input Box (supports Cmd+V image paste & Enter send) */}
+        {/* Multi-line Input Box (supports Cmd/Ctrl+V image paste & Enter send with IME guard) */}
         <textarea
           ref={textareaRef}
           rows={2}
           value={inputText}
           onChange={(e) => setInputText(e.target.value)}
           onPaste={(e) => void handlePaste(e)}
+          onCompositionStart={() => {
+            isComposingRef.current = true;
+          }}
+          onCompositionEnd={() => {
+            isComposingRef.current = false;
+            compositionEndAtRef.current = Date.now();
+          }}
           onKeyDown={handleKeyDown}
           placeholder={`输入采集需求，支持 ${
             typeof window !== 'undefined' &&
@@ -1788,9 +1899,9 @@ export const AgentChatPane: React.FC<AgentChatPaneProps> = ({
           onChange={(e) => void handleFileChange(e)}
         />
 
-        {/* Bottom Action Row (Only show active relevant visual tools — zero greyed-out clutter) */}
-        <div className="mt-2 flex items-center justify-between gap-2">
-          <div className="flex items-center gap-0.5">
+        {/* Bottom Action Row (Only show active relevant visual tools — compacts cleanly on narrow pane widths so Send is never clipped) */}
+        <div className="mt-2 flex items-center justify-between gap-1.5 min-w-0">
+          <div className="flex items-center gap-0.5 min-w-0 shrink">
             {hasRealPage && (
               <Tooltip content="框选当前网页区域并绑定 DOM 结构" position="topLeft">
                 <Button
@@ -1798,11 +1909,12 @@ export const AgentChatPane: React.FC<AgentChatPaneProps> = ({
                   theme={regionCaptureActive ? 'light' : 'borderless'}
                   type={regionCaptureActive ? 'primary' : 'tertiary'}
                   icon={<IconCrop size="small" />}
+                  aria-label="框选区域"
                   onClick={
                     regionCaptureActive ? onCancelRegionCapture : onStartRegionCapture
                   }
                 >
-                  框选
+                  {showComposerLabels ? '框选' : undefined}
                 </Button>
               </Tooltip>
             )}
@@ -1814,9 +1926,10 @@ export const AgentChatPane: React.FC<AgentChatPaneProps> = ({
                   type="tertiary"
                   icon={<IconCamera size="small" />}
                   loading={isCapturingViewport}
+                  aria-label="截取当前画面"
                   onClick={onCaptureViewport}
                 >
-                  截屏
+                  {showComposerLabels ? '截屏' : undefined}
                 </Button>
               </Tooltip>
             )}
@@ -1836,9 +1949,10 @@ export const AgentChatPane: React.FC<AgentChatPaneProps> = ({
                 theme="borderless"
                 type="tertiary"
                 icon={<IconImage size="small" />}
+                aria-label="上传图片"
                 onClick={() => fileInputRef.current?.click()}
               >
-                图片
+                {showComposerLabels ? '图片' : undefined}
               </Button>
             </Tooltip>
           </div>
@@ -1849,6 +1963,7 @@ export const AgentChatPane: React.FC<AgentChatPaneProps> = ({
               theme="light"
               type="danger"
               icon={<IconStop size="small" />}
+              style={{ flexShrink: 0 }}
               onClick={onStopHarvest}
             >
               停止
@@ -1859,6 +1974,7 @@ export const AgentChatPane: React.FC<AgentChatPaneProps> = ({
               theme="solid"
               type="primary"
               icon={<IconSend size="small" />}
+              style={{ flexShrink: 0 }}
               disabled={!inputText.trim() && pendingImages.length === 0}
               onClick={() => void handleSubmit()}
             >
@@ -1867,6 +1983,51 @@ export const AgentChatPane: React.FC<AgentChatPaneProps> = ({
           )}
         </div>
       </div>
+
+      {/* Controlled Delete Chat Session Modal (top-level to avoid row click bubbling & wired into native browser anti-occlusion) */}
+      <Modal
+        visible={Boolean(deletingSession)}
+        motion={false}
+        title="删除该历史会话？"
+        width={420}
+        centered
+        maskClosable={!isDeletingSession}
+        closable={!isDeletingSession}
+        onCancel={() => {
+          if (!isDeletingSession) setDeletingSession(null);
+        }}
+        footer={
+          <div className="flex items-center justify-end gap-2">
+            <Button
+              theme="light"
+              type="tertiary"
+              disabled={isDeletingSession}
+              onClick={() => setDeletingSession(null)}
+            >
+              取消
+            </Button>
+            <Button
+              theme="solid"
+              type="danger"
+              loading={isDeletingSession}
+              onClick={() => void handleConfirmDeleteSession()}
+            >
+              删除
+            </Button>
+          </div>
+        }
+      >
+        <div className="space-y-1.5 text-[13px] leading-[1.6]">
+          {deletingSession?.title && (
+            <div className="font-medium text-[#1c1f23] break-words">
+              {deletingSession.title}
+            </div>
+          )}
+          <div className="text-[rgba(28,31,35,0.62)]">
+            仅删除对话记录，已采集的结果数据不受影响。
+          </div>
+        </div>
+      </Modal>
     </aside>
   );
 };

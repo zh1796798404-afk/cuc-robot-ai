@@ -4,7 +4,7 @@ import {
   Card,
   Input,
   InputNumber,
-  Popconfirm,
+  Modal,
   Radio,
   RadioGroup,
   Select,
@@ -56,6 +56,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     latencyMs: number;
   } | null>(null);
   const [isClearingSession, setIsClearingSession] = useState(false);
+  const [confirmClearSessionOpen, setConfirmClearSessionOpen] = useState(false);
 
   useEffect(() => {
     if (settings) {
@@ -113,24 +114,72 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   };
 
   const handleTest = async () => {
+    if (isTesting) return;
     setIsTesting(true);
     setTestResult(null);
     try {
       const res = await onTestAiConnection(form);
       setTestResult(res);
+    } catch (err) {
+      setTestResult({
+        ok: false,
+        message: err instanceof Error ? err.message : '测试连接失败，请检查配置后重试',
+        latencyMs: 0,
+      });
     } finally {
       setIsTesting(false);
     }
   };
 
   const handleClearSession = async () => {
+    if (isClearingSession) return;
     setIsClearingSession(true);
     try {
       await onClearBrowserSession();
+      setConfirmClearSessionOpen(false);
     } finally {
       setIsClearingSession(false);
     }
   };
+
+  const clearSessionModal = (
+    <Modal
+      visible={confirmClearSessionOpen}
+      motion={false}
+      title="确认清理内置浏览器登录态？"
+      width={420}
+      centered
+      maskClosable={!isClearingSession}
+      closable={!isClearingSession}
+      onCancel={() => {
+        if (!isClearingSession) setConfirmClearSessionOpen(false);
+      }}
+      footer={
+        <div className="flex items-center justify-end gap-2">
+          <Button
+            theme="light"
+            type="tertiary"
+            disabled={isClearingSession}
+            onClick={() => setConfirmClearSessionOpen(false)}
+          >
+            取消
+          </Button>
+          <Button
+            theme="solid"
+            type="danger"
+            loading={isClearingSession}
+            onClick={() => void handleClearSession()}
+          >
+            确认清理
+          </Button>
+        </div>
+      }
+    >
+      <div className="text-[13px] leading-[1.6] text-[rgba(28,31,35,0.72)]">
+        清理后已登录的网站 Cookie 与缓存将被清空，下次访问需重新登录。
+      </div>
+    </Modal>
+  );
 
   const cardsContent = (
     <div className="space-y-4">
@@ -413,22 +462,14 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           <div className="text-[12.5px] text-[rgba(28,31,35,0.62)] leading-relaxed max-w-[460px]">
             API Key、已安装插件、采集历史与浏览器 Cookie 均仅存储于本机。切换网站账号时可清理内置浏览器登录态。
           </div>
-          <Popconfirm
-            title="确认清理内置浏览器登录态？"
-            content="清理后已登录的网站需要重新登录。"
-            okText="确认清理"
-            cancelText="取消"
-            okType="danger"
-            onConfirm={handleClearSession}
+          <Button
+            type="danger"
+            theme="light"
+            loading={isClearingSession}
+            onClick={() => setConfirmClearSessionOpen(true)}
           >
-            <Button
-              type="danger"
-              theme="light"
-              loading={isClearingSession}
-            >
-              清理浏览器登录态
-            </Button>
-          </Popconfirm>
+            清理浏览器登录态
+          </Button>
         </div>
       </Card>
 
@@ -470,6 +511,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           </Button>
         </div>
         {cardsContent}
+        {clearSessionModal}
       </div>
     );
   }
@@ -497,6 +539,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       <div className="flex-1 overflow-y-auto px-6 py-5">
         <div className="max-w-[720px] mx-auto">{cardsContent}</div>
       </div>
+      {clearSessionModal}
     </div>
   );
 };

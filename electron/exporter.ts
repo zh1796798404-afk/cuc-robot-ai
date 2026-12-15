@@ -4,19 +4,99 @@ import * as XLSX from 'xlsx';
 import type { ExportDataRequest, WebHarvesterPlugin } from '@shared/types';
 import { validatePluginPackage } from '@shared/pluginSchema';
 
+const WINDOWS_RESERVED_NAME_RE = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])$/i;
+const EXCEL_MAX_CELL_CHARS = 32_700;
+
 function sanitizeFilename(name: string): string {
-  return (name || 'harvest-data')
-    .replace(/[\\/:*?"<>|]/g, '_')
+  let clean = (name || 'harvest-data')
+    .replace(/[\\/:*?"<>|\x00-\x1F]/g, '_')
     .replace(/\s+/g, '_')
+    .replace(/^[._]+|[._]+$/g, '')
     .slice(0, 60);
+  if (!clean || WINDOWS_RESERVED_NAME_RE.test(clean)) {
+    clean = 'harvest-data';
+  }
+  return clean;
 }
 
-function escapeCsvCell(val: string): string {
-  const s = val ?? '';
+function ensureFileExtension(filePath: string, ext: string): string {
+  const cleanExt = ext.startsWith('.') ? ext : `.${ext}`;
+  if (filePath.toLowerCase().endsWith(cleanExt.toLowerCase())) {
+    return filePath;
+  }
+  return `${filePath}${cleanExt}`;
+}
+
+function escapeCsvCell(val: unknown): string {
+  const s = val === undefined || val === null ? '' : String(val);
   if (/[",\r\n]/.test(s)) {
     return `"${s.replace(/"/g, '""')}"`;
   }
   return s;
+}
+
+function resolveExportColumns(req: ExportDataRequest): Array<{ key: string; label: string }> {
+  if (Array.isArray(req.columns) && req.columns.length > 0) {
+    return req.columns.map((c) => ({
+      key: c.key,
+      label: (c.label || c.key || '字段').trim(),
+    }));
+  }
+  if (Array.isArray(req.rows) && req.rows.length > 0) {
+    const keys = Array.from(new Set(req.rows.flatMap((r) => Object.keys(r || {}))));
+    if (keys.length > 0) {
+      return keys.map((k) => ({ key: k, label: k }));
+    }
+  }
+  if (req.article) {
+    return [
+      { key: 'title', label: '标题' },
+      { key: 'author', label: '作者' },
+      { key: 'publishedAt', label: '发布时间' },
+      { key: 'summary', label: '摘要' },
+      { key: 'content', label: '正文内容' },
+      { key: 'url', label: '原文链接' },
+    ];
+  }
+  return [];
+}
+
+function resolveExportRows(req: ExportDataRequest): Record<string, string>[] {
+  if (Array.isArray(req.rows) && req.rows.length > 0) {
+    return req.rows;
+  }
+  if (req.article) {
+    return [
+      {
+        title: req.article.title || req.title || '',
+        author: req.article.author || '',
+        publishedAt: req.article.publishedAt || '',
+        summary: req.article.summary || '',
+        content: req.article.markdown || '',
+        url: req.article.url || '',
+      },
+    ];
+  }
+  return [];
+}
+
+function deduplicateLabels(cols: Array<{ key: string; label: string }>): Array<{ key: string; header: string }> {
+  const counts = new Map<string, number>();
+  return cols.map((col) => {
+    const base = col.label || col.key || '列';
+    const seen = counts.get(base) || 0;
+    counts.set(base, seen + 1);
+    return {
+      key: col.key,
+      header: seen === 0 ? base : `${base} (${seen + 1})`,
+    };
+  });
+}
+
+function truncateExcelCell(raw: unknown): string {
+  const str = raw === undefined || raw === null ? '' : String(raw);
+  if (str.length <= EXCEL_MAX_CELL_CHARS) return str;
+  return `${str.slice(0, EXCEL_MAX_CELL_CHARS - 32)}\n...[内容过长已截断，完整内容请导出 Markdown/JSON]`;
 }
 
 function buildMarkdownFromTable(req: ExportDataRequest): string {
@@ -125,39 +205,51 @@ export async function exportHarvestData(
     return { ok: false, cancelled: true };
   }
 
+  const outPath = ensureFileExtension(picked.filePath, info.ext);
+  const cols = resolveExportColumns(req);
+  const rows = resolveExportRows(req);
+
   try {
     if (req.format === 'xlsx') {
-      const sheetRows = req.rows.map((row) => {
-        const obj: Record<string, string> = {};
-        for (const col of req.columns) {
-          obj[col.label] = row[col.key] ?? '';
-        }
-        return obj;
-      });
+      const uniqueCols = deduplicateLabels(cols);
+      const sheetRows =
+        rows.length > 0
+          ? rows.map((row) => {
+              const obj: Record<string, string> = {};
+              for (const col of uniqueCols) {
+                obj[col.header] = truncateExcelCell(row?.[col.key]);
+              }
+              return obj;
+            })
+          : [
+              Object.fromEntries(uniqueCols.map((col) => [col.header, ''])),
+            ];
       const ws = XLSX.utils.json_to_sheet(sheetRows);
-      ws['!cols'] = req.columns.map((c) => ({
-        wch: Math.min(50, Math.max(12, c.label.length * 2 + 8)),
+      ws['!cols'] = uniqueCols.map((c) => ({
+        wch: Math.min(50, Math.max(12, c.header.length * 2 + 8)),
       }));
       const wb = XLSX.utils.book_new();
       XLSX.utils.book_append_sheet(wb, ws, '采集结果');
-      XLSX.writeFile(wb, picked.filePath);
+      // Write via Buffer + fs.writeFileSync for full UTF-8 path compatibility across Bun/Windows/macOS
+      const xlsxBuf = XLSX.write(wb, { type: 'buffer', bookType: 'xlsx' }) as Buffer;
+      fs.writeFileSync(outPath, xlsxBuf);
     } else if (req.format === 'csv') {
-      const header = req.columns.map((c) => escapeCsvCell(c.label)).join(',');
-      const lines = req.rows.map((row) =>
-        req.columns.map((c) => escapeCsvCell(row[c.key] ?? '')).join(',')
+      const header = cols.map((c) => escapeCsvCell(c.label)).join(',');
+      const lines = rows.map((row) =>
+        cols.map((c) => escapeCsvCell(row?.[c.key])).join(',')
       );
       // UTF-8 BOM for clean Chinese display in Excel on macOS/Windows
-      fs.writeFileSync(picked.filePath, `\uFEFF${[header, ...lines].join('\r\n')}`, 'utf-8');
+      fs.writeFileSync(outPath, `\uFEFF${[header, ...lines].join('\r\n')}`, 'utf-8');
     } else if (req.format === 'markdown') {
-      fs.writeFileSync(picked.filePath, buildMarkdownFromTable(req), 'utf-8');
+      fs.writeFileSync(outPath, buildMarkdownFromTable({ ...req, columns: cols, rows }), 'utf-8');
     } else {
       const payload = req.article
         ? { article: req.article }
-        : { title: req.title, total: req.rows.length, columns: req.columns, rows: req.rows };
-      fs.writeFileSync(picked.filePath, JSON.stringify(payload, null, 2), 'utf-8');
+        : { title: req.title, total: rows.length, columns: cols, rows };
+      fs.writeFileSync(outPath, JSON.stringify(payload, null, 2), 'utf-8');
     }
 
-    return { ok: true, filePath: picked.filePath };
+    return { ok: true, filePath: outPath };
   } catch (err) {
     return { ok: false, error: err instanceof Error ? err.message : String(err) };
   }
@@ -178,6 +270,8 @@ export async function exportPluginPackage(
     return { ok: false, cancelled: true };
   }
 
+  const outPath = ensureFileExtension(picked.filePath, 'json');
+
   try {
     // Strip internal-only runtime fields and guarantee zero personal cookies/keys
     const shareable: WebHarvesterPlugin = {
@@ -190,8 +284,8 @@ export async function exportPluginPackage(
         allowAiSelfHeal: plugin.policy?.allowAiSelfHeal ?? true,
       },
     };
-    fs.writeFileSync(picked.filePath, JSON.stringify(shareable, null, 2), 'utf-8');
-    return { ok: true, filePath: picked.filePath };
+    fs.writeFileSync(outPath, JSON.stringify(shareable, null, 2), 'utf-8');
+    return { ok: true, filePath: outPath };
   } catch (err) {
     return { ok: false, error: err instanceof Error ? err.message : String(err) };
   }

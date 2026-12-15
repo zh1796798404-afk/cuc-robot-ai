@@ -335,6 +335,7 @@ export class SchedulerService {
           }
         },
         onProgress: (workers) => {
+          if (!this.tasks.some((t) => t.id === task.id)) return;
           this.liveWorkers.set(task.id, workers);
           if (this.win && !this.win.isDestroyed()) {
             this.win.webContents.send(IPC_CHANNELS.SCHEDULES_UPDATE_EVENT, this.getSnapshot());
@@ -342,27 +343,37 @@ export class SchedulerService {
         },
       });
 
+      // Task may have been deleted while running; avoid resurrecting liveWorkers or firing notifications!
+      if (!this.tasks.some((t) => t.id === task.id)) {
+        this.liveWorkers.delete(task.id);
+        return;
+      }
+
       this.liveWorkers.set(task.id, result.workers);
       task.runCount = (task.runCount || 0) + 1;
       task.lastRunIds = result.workers
         .map((w) => w.runId)
         .filter((id): id is string => Boolean(id));
-      task.lastStatus =
-        result.failedCount === 0
+      const wasAborted = ctrl.signal.aborted;
+      task.lastStatus = wasAborted
+        ? 'partial'
+        : result.failedCount === 0
           ? 'completed'
           : result.succeededCount > 0
             ? 'partial'
             : 'failed';
       const sec = (result.elapsedMs / 1000).toFixed(1);
-      task.lastSummary = `${result.succeededCount}/${result.totalTargets} 站点成功 · 共 ${result.totalRows} 条 · 耗时 ${sec}s${
-        result.totalTokens === 0 ? ' · 0 Token' : ` · ${result.totalTokens.toLocaleString()} Tokens`
-      }`;
+      task.lastSummary = wasAborted
+        ? `已停止并行采集（已完成 ${result.succeededCount}/${result.totalTargets} 站点 · 共 ${result.totalRows} 条）`
+        : `${result.succeededCount}/${result.totalTargets} 站点成功 · 共 ${result.totalRows} 条 · 耗时 ${sec}s${
+            result.totalTokens === 0 ? ' · 0 Token' : ` · ${result.totalTokens.toLocaleString()} Tokens`
+          }`;
       if (task.enabled && task.frequency !== 'manual') {
         task.nextRunAt = computeNextRunAt(task.frequency, task, new Date());
       }
       this.persistAndEmit();
 
-      if (task.notifyOnComplete && Notification.isSupported()) {
+      if (!wasAborted && task.notifyOnComplete && Notification.isSupported()) {
         try {
           const notif = new Notification({
             title: `定时并行任务「${task.name}」完成`,
@@ -381,8 +392,16 @@ export class SchedulerService {
         }
       }
     } catch (err) {
-      task.lastStatus = 'failed';
-      task.lastSummary = err instanceof Error ? err.message : String(err);
+      if (!this.tasks.some((t) => t.id === task.id)) {
+        this.liveWorkers.delete(task.id);
+        return;
+      }
+      task.lastStatus = ctrl.signal.aborted ? 'partial' : 'failed';
+      task.lastSummary = ctrl.signal.aborted
+        ? '已手动停止并行采集'
+        : err instanceof Error
+          ? err.message
+          : String(err);
       this.persistAndEmit();
     } finally {
       this.activeAbortControllers.delete(task.id);

@@ -18,6 +18,7 @@ import {
   formatRowFilterLabel,
   getPluginExecutionBadge,
   isInteractivePreAction,
+  normalizeUrlInput,
 } from './types';
 
 type ExecutionModeChoice = 'recommended' | 'http_fast' | 'browser_real';
@@ -106,14 +107,23 @@ export const PackagePluginModal: React.FC<PackagePluginModalProps> = ({
 
   const buildPluginPayload = (): WebHarvesterPlugin => {
     const now = new Date().toISOString();
-    const patterns = patternsText
-      .split(/\r?\n/)
-      .map((s) => s.trim())
-      .filter(Boolean);
-    const tags = tagsText
-      .split(/[,，\s]+/)
-      .map((s) => s.trim())
-      .filter(Boolean);
+    const normalizedDefaultUrl = defaultUrl.trim() ? normalizeUrlInput(defaultUrl) : '';
+    const patterns = Array.from(
+      new Set(
+        patternsText
+          .split(/\r?\n/)
+          .map((s) => s.trim())
+          .filter(Boolean)
+      )
+    );
+    const tags = Array.from(
+      new Set(
+        tagsText
+          .split(/[,，\s]+/)
+          .map((s) => s.trim())
+          .filter(Boolean)
+      )
+    );
 
     return {
       ...draft,
@@ -125,9 +135,9 @@ export const PackagePluginModal: React.FC<PackagePluginModalProps> = ({
       author: author.trim() || '匿名作者',
       description: description.trim(),
       tags,
-      defaultUrl: defaultUrl.trim(),
+      defaultUrl: normalizedDefaultUrl,
       urlPatterns:
-        patterns.length > 0 ? patterns : [deriveUrlPattern(defaultUrl.trim())],
+        patterns.length > 0 ? patterns : [deriveUrlPattern(normalizedDefaultUrl)],
       requiresLogin,
       pagination: {
         ...draft.pagination,
@@ -151,16 +161,20 @@ export const PackagePluginModal: React.FC<PackagePluginModalProps> = ({
   };
 
   const handleInstall = async () => {
+    if (isSaving) return;
     setIsSaving(true);
     try {
       await onInstallPlugin(buildPluginPayload());
       onClose();
+    } catch {
+      // Error toast is already surfaced by App.tsx; keep modal open so user doesn't lose edits
     } finally {
       setIsSaving(false);
     }
   };
 
   const handleExport = async () => {
+    if (isExporting) return;
     setIsExporting(true);
     try {
       await onExportPluginFile(buildPluginPayload());

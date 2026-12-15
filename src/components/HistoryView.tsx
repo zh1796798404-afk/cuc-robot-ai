@@ -16,7 +16,7 @@ interface HistoryViewProps {
   onOpenHistoryItem: (item: HarvestHistoryItem) => void;
   onPackageHistoryPlugin: (plugin: WebHarvesterPlugin) => void;
   onRerunHistoryItem: (item: HarvestHistoryItem) => void;
-  onDeleteHistoryItem: (runId: string) => void;
+  onDeleteHistoryItem: (runId: string) => Promise<void> | void;
   onGoToHarvestHome: () => void;
 }
 
@@ -30,6 +30,8 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
   onGoToHarvestHome,
 }) => {
   const [search, setSearch] = useState('');
+  const [deletingItem, setDeletingItem] = useState<HarvestHistoryItem | null>(null);
+  const [isDeleting, setIsDeleting] = useState(false);
 
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -43,17 +45,55 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
     );
   }, [history, search]);
 
-  const confirmDelete = (item: HarvestHistoryItem) => {
-    Modal.confirm({
-      title: '删除该条采集记录？',
-      content: item.title || item.url,
-      okText: '删除',
-      cancelText: '取消',
-      okButtonProps: { type: 'danger' },
-      centered: true,
-      onOk: () => onDeleteHistoryItem(item.runId),
-    });
+  const handleConfirmDelete = async () => {
+    if (!deletingItem || isDeleting) return;
+    setIsDeleting(true);
+    try {
+      await onDeleteHistoryItem(deletingItem.runId);
+      setDeletingItem(null);
+    } finally {
+      setIsDeleting(false);
+    }
   };
+
+  const deleteConfirmModal = (
+    <Modal
+      visible={Boolean(deletingItem)}
+      motion={false}
+      title="删除该条采集记录？"
+      width={420}
+      centered
+      maskClosable={!isDeleting}
+      closable={!isDeleting}
+      onCancel={() => {
+        if (!isDeleting) setDeletingItem(null);
+      }}
+      footer={
+        <div className="flex items-center justify-end gap-2">
+          <Button
+            theme="light"
+            type="tertiary"
+            disabled={isDeleting}
+            onClick={() => setDeletingItem(null)}
+          >
+            取消
+          </Button>
+          <Button
+            theme="solid"
+            type="danger"
+            loading={isDeleting}
+            onClick={() => void handleConfirmDelete()}
+          >
+            删除
+          </Button>
+        </div>
+      }
+    >
+      <div className="text-[13px] leading-[1.6] text-[rgba(28,31,35,0.72)] break-all">
+        {deletingItem?.title || deletingItem?.url || '删除后不可恢复。'}
+      </div>
+    </Modal>
+  );
 
   const columns: ColumnProps<HarvestHistoryItem>[] = [
     {
@@ -158,6 +198,9 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
           <Dropdown
             trigger="click"
             position="bottomRight"
+            clickToHide
+            stopPropagation
+            motion={false}
             render={
               <Dropdown.Menu>
                 <Dropdown.Item
@@ -170,7 +213,7 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
                 <Dropdown.Item
                   type="danger"
                   icon={<IconDelete />}
-                  onClick={() => confirmDelete(record)}
+                  onClick={() => setDeletingItem(record)}
                 >
                   删除记录
                 </Dropdown.Item>
@@ -250,6 +293,7 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
             />
           )}
         </div>
+        {deleteConfirmModal}
       </div>
     );
   }
@@ -318,6 +362,7 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
           )}
         </div>
       </div>
+      {deleteConfirmModal}
     </div>
   );
 };

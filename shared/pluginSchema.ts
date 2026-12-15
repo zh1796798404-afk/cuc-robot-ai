@@ -8,6 +8,174 @@ import type {
   PluginRowFilter,
 } from './types';
 
+const MULTI_PART_SUFFIX_RE =
+  /^(?:com|net|org|gov|edu|ac|co|mil|ne|or|go)\.(?:cn|uk|jp|hk|tw|sg|au|kr|nz|my|th|id|vn|in|br|za|il)$/i;
+
+export function isValidHttpUrl(rawUrl?: string): boolean {
+  const trimmed = (rawUrl || '').trim();
+  if (!trimmed || !/^https?:\/\//i.test(trimmed)) return false;
+  try {
+    const parsed = new URL(trimmed);
+    return (parsed.protocol === 'http:' || parsed.protocol === 'https:') && Boolean(parsed.hostname);
+  } catch {
+    return false;
+  }
+}
+
+export function extractRegistrableDomain(rawUrl?: string): string {
+  const trimmed = (rawUrl || '').trim();
+  if (!trimmed) return '';
+  try {
+    const normalized = /^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
+    const host = new URL(normalized).hostname.toLowerCase().replace(/^www\./, '');
+    if (!host || host === 'localhost' || /^\d+\.\d+\.\d+\.\d+$/.test(host) || host.includes(':')) {
+      return host;
+    }
+    const parts = host.split('.').filter(Boolean);
+    if (parts.length <= 2) return host;
+    const lastTwo = parts.slice(-2).join('.');
+    if (MULTI_PART_SUFFIX_RE.test(lastTwo)) {
+      return parts.slice(-3).join('.');
+    }
+    return lastTwo;
+  } catch {
+    return '';
+  }
+}
+
+export function isSameSiteUrl(urlA?: string, urlB?: string): boolean {
+  if (!isValidHttpUrl(urlA) || !isValidHttpUrl(urlB)) return false;
+  try {
+    const hostA = new URL(urlA!.trim()).hostname.toLowerCase().replace(/^www\./, '');
+    const hostB = new URL(urlB!.trim()).hostname.toLowerCase().replace(/^www\./, '');
+    if (hostA && hostA === hostB) return true;
+  } catch {
+    return false;
+  }
+  const domA = extractRegistrableDomain(urlA);
+  const domB = extractRegistrableDomain(urlB);
+  return Boolean(domA && domB && domA === domB);
+}
+
+/**
+ * Derive a concrete URL from a glob-like urlPattern (e.g. "https://www.zaobao.com.sg/realtime*" -> "https://www.zaobao.com.sg/realtime").
+ */
+export function deriveUrlFromPattern(pattern?: string): string {
+  const trimmed = (pattern || '').trim();
+  if (!trimmed || !/^https?:\/\//i.test(trimmed)) return '';
+  const withoutWildcards = trimmed.replace(/\*+/g, '').replace(/[?&]+$/, '');
+  if (!isValidHttpUrl(withoutWildcards)) return '';
+  return withoutWildcards;
+}
+
+/**
+ * Sanitizes, deduplicates, and optionally domain-locks a plugin's urlPatterns list.
+ */
+export function sanitizeUrlPatterns(
+  patterns: unknown,
+  defaultUrl?: string,
+  strictSameSite = false
+): string[] {
+  const cleanDefault = isValidHttpUrl(defaultUrl) ? defaultUrl!.trim() : '';
+  const rawList = Array.isArray(patterns) ? patterns : [];
+  const seen = new Set<string>();
+  const cleaned: string[] = [];
+
+  for (const item of rawList) {
+    if (typeof item !== 'string') continue;
+    const pat = item.trim();
+    if (!pat) continue;
+    if (/^(?:about|javascript|data|file|chrome|edge|webkit):/i.test(pat)) continue;
+    if (pat === '*') continue;
+    if (!/^https?:\/\//i.test(pat)) continue;
+
+    // Validate host portion of pattern
+    const probeUrl = pat.replace(/\*+/g, '');
+    if (!isValidHttpUrl(probeUrl)) continue;
+    if (strictSameSite && cleanDefault && !isSameSiteUrl(probeUrl, cleanDefault)) {
+      continue;
+    }
+
+    const key = pat.toLowerCase();
+    if (!seen.has(key)) {
+      seen.add(key);
+      cleaned.push(pat);
+    }
+  }
+
+  if (cleanDefault) {
+    const defaultMatched = cleaned.some((pat) => matchUrlPattern(cleanDefault, pat));
+    if (!defaultMatched) {
+      const derived = deriveUrlPattern(cleanDefault);
+      if (derived !== '*' && !seen.has(derived.toLowerCase())) {
+        seen.add(derived.toLowerCase());
+        cleaned.push(derived);
+      }
+    }
+  }
+
+  if (cleaned.length === 0) {
+    return [deriveUrlPattern(cleanDefault)];
+  }
+  return cleaned;
+}
+
+/**
+ * Resolves the authoritative target URL for running or healing a plugin.
+ * Accepts `candidateUrl` ONLY when it belongs to the plugin's own site domain (or matches a non-wildcard pattern
+ * if `defaultUrl` is missing). Never lets an unrelated browser tab URL hijack a plugin!
+ */
+export function resolvePluginTargetUrl(
+  plugin: Pick<WebHarvesterPlugin, 'defaultUrl' | 'urlPatterns' | 'execution'>,
+  candidateUrl?: string
+): string {
+  const cleanDefault = isValidHttpUrl(plugin.defaultUrl) ? plugin.defaultUrl.trim() : '';
+  const rawCandidate = (candidateUrl || '').trim();
+  const normalizedCandidate =
+    rawCandidate && !/^(?:about|javascript|data|file):/i.test(rawCandidate)
+      ? /^https?:\/\//i.test(rawCandidate)
+        ? rawCandidate
+        : `https://${rawCandidate}`
+      : '';
+  const validCandidate = isValidHttpUrl(normalizedCandidate) ? normalizedCandidate : '';
+
+  const concretePatterns = (Array.isArray(plugin.urlPatterns) ? plugin.urlPatterns : []).filter(
+    (p): p is string => typeof p === 'string' && p.trim().length > 0 && p.trim() !== '*'
+  );
+
+  if (validCandidate) {
+    if (cleanDefault) {
+      if (isSameSiteUrl(validCandidate, cleanDefault)) {
+        return validCandidate;
+      }
+    } else if (concretePatterns.some((pat) => matchUrlPattern(validCandidate, pat))) {
+      return validCandidate;
+    }
+  }
+
+  if (cleanDefault) {
+    return cleanDefault;
+  }
+
+  const execUrl = isValidHttpUrl(plugin.execution?.resolvedListUrl)
+    ? plugin.execution!.resolvedListUrl!.trim()
+    : '';
+  if (
+    execUrl &&
+    (concretePatterns.length === 0 ||
+      concretePatterns.some((pat) => matchUrlPattern(execUrl, pat)))
+  ) {
+    return execUrl;
+  }
+
+  for (const pat of concretePatterns) {
+    const derived = deriveUrlFromPattern(pat);
+    if (derived) return derived;
+  }
+
+  return '';
+}
+
 /**
  * Matches a target URL against a plugin's glob-like urlPatterns (e.g. "https://example.com/list*").
  */
@@ -272,6 +440,12 @@ export function validatePluginPackage(
     };
   }
 
+  const cleanDefaultUrl =
+    typeof obj.defaultUrl === 'string' && isValidHttpUrl(obj.defaultUrl.trim())
+      ? obj.defaultUrl.trim()
+      : '';
+  const normalizedUrlPatterns = sanitizeUrlPatterns(obj.urlPatterns, cleanDefaultUrl, false);
+
   const normalized: WebHarvesterPlugin = {
     schemaVersion: '1.0',
     kind: 'webharvester-plugin',
@@ -284,11 +458,8 @@ export function validatePluginPackage(
     author: typeof obj.author === 'string' && obj.author.trim() ? obj.author.trim() : '匿名作者',
     description: typeof obj.description === 'string' ? obj.description.trim() : '',
     tags: Array.isArray(obj.tags) ? obj.tags.filter((t): t is string => typeof t === 'string') : [],
-    defaultUrl: typeof obj.defaultUrl === 'string' ? obj.defaultUrl.trim() : '',
-    urlPatterns:
-      Array.isArray(obj.urlPatterns) && obj.urlPatterns.length > 0
-        ? obj.urlPatterns.filter((p): p is string => typeof p === 'string' && p.trim().length > 0)
-        : [deriveUrlPattern(typeof obj.defaultUrl === 'string' ? obj.defaultUrl : '')],
+    defaultUrl: cleanDefaultUrl,
+    urlPatterns: normalizedUrlPatterns,
     requiresLogin: Boolean(obj.requiresLogin),
     preActions: Array.isArray(obj.preActions) ? (obj.preActions as WebHarvesterPlugin['preActions']) : [],
     extract: {

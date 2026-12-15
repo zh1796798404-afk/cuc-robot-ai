@@ -210,12 +210,13 @@ export function applyRowFilters(
   return rows.filter((row) => {
     for (const filter of rowFilters) {
       if (!filter || !filter.operator) continue;
+      const op = String(filter.operator).trim().toLowerCase();
       const target = getFilterTargetText(row, filter.field);
       const targetLower = target.toLowerCase();
 
-      if (filter.operator === 'not_empty') {
+      if (op === 'not_empty') {
         if (!target.trim()) return false;
-      } else if (filter.operator === 'includes') {
+      } else if (op === 'includes' || op === 'contains') {
         const rawVal = (filter.value || '').trim();
         if (!rawVal) continue;
         const fullLower = rawVal.toLowerCase();
@@ -224,14 +225,18 @@ export function applyRowFilters(
         if (tokens.length > 0 && !tokens.some((tok) => targetLower.includes(tok))) {
           return false;
         }
-      } else if (filter.operator === 'not_includes') {
+      } else if (op === 'not_includes' || op === 'not_contains') {
         const rawVal = (filter.value || '').trim();
         if (!rawVal) continue;
         const tokens = splitKeywords(rawVal);
         if (tokens.some((tok) => targetLower.includes(tok))) {
           return false;
         }
-      } else if (filter.operator === 'regex') {
+      } else if (op === 'equals') {
+        const rawVal = (filter.value || '').trim();
+        if (!rawVal) continue;
+        if (target.trim().toLowerCase() !== rawVal.toLowerCase()) return false;
+      } else if (op === 'regex') {
         const pattern = (filter.value || '').trim();
         if (!pattern) continue;
         try {
@@ -241,7 +246,7 @@ export function applyRowFilters(
         } catch {
           // Ignore invalid regex defensively
         }
-      } else if (filter.operator === 'is_today') {
+      } else if (op === 'is_today') {
         // When filtering a specific time field, also cross-check URL dates in the same row
         // so yesterday's item with bare "23:40" + ".../story20261213-..." is accurately rejected!
         if (filter.field && filter.field !== '*') {

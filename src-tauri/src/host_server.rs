@@ -1,6 +1,6 @@
 use crate::native_webview::{self, CaptureRect};
 use axum::{
-    extract::State,
+    extract::{DefaultBodyLimit, State},
     http::{HeaderMap, StatusCode},
     routing::post,
     Json, Router,
@@ -8,16 +8,30 @@ use axum::{
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use tauri::{AppHandle, LogicalPosition, LogicalSize, Manager, UserAttentionType, Webview, WebviewUrl};
+use tauri::utils::config::BackgroundThrottlingPolicy;
+use tauri::webview::PageLoadEvent;
+use tauri::{
+    AppHandle, LogicalPosition, LogicalSize, Manager, Rect, UserAttentionType, Webview, WebviewUrl,
+    WindowEvent,
+};
 use tauri_plugin_dialog::DialogExt;
 use tauri_plugin_notification::NotificationExt;
+
+#[cfg(target_os = "macos")]
+static MACOS_ATTENTION_REQ_ID: std::sync::atomic::AtomicIsize =
+    std::sync::atomic::AtomicIsize::new(0);
 
 #[derive(Clone)]
 pub struct HostState {
     pub app: AppHandle,
     pub auth_token: String,
     pub webviews: Arc<Mutex<HashMap<String, Webview>>>,
+    pub loading_flags: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
+    pub last_bounds: Arc<Mutex<HashMap<String, Rect>>>,
+    pub ensure_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl HostState {
@@ -47,6 +61,146 @@ impl HostState {
                 )
             })
     }
+
+    fn get_loading_flag(&self, id: &str) -> Option<Arc<AtomicBool>> {
+        self.loading_flags
+            .lock()
+            .ok()
+            .and_then(|m| m.get(id).cloned())
+    }
+
+    fn remove_webview_state(&self, id: &str) {
+        if let Ok(mut map) = self.webviews.lock() {
+            map.remove(id);
+        }
+        if let Ok(mut flags) = self.loading_flags.lock() {
+            flags.remove(id);
+        }
+        if let Ok(mut bounds) = self.last_bounds.lock() {
+            bounds.remove(id);
+        }
+    }
+
+    /// Re-apply cached logical bounds to `main_stage` when the display DPI/scale factor changes.
+    pub fn reapply_main_stage_bounds(&self) {
+        let rect = self
+            .last_bounds
+            .lock()
+            .ok()
+            .and_then(|m| m.get("main_stage").copied());
+        let wv = self
+            .webviews
+            .lock()
+            .ok()
+            .and_then(|m| m.get("main_stage").cloned());
+        if let (Some(wv), Some(rect)) = (wv, rect) {
+            let _ = wv.set_bounds(rect);
+        }
+    }
+}
+
+/// Spawn a short-lived helper command and reap it in a detached background thread so Unix/macOS
+/// never accumulates `<defunct>` zombie child processes.
+fn spawn_and_reap(mut cmd: Command) {
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    if let Ok(mut child) = cmd.spawn() {
+        std::thread::spawn(move || {
+            let _ = child.wait();
+        });
+    }
+}
+
+/// Open an external HTTP(S) URL or local file path safely using OS native launchers.
+pub fn open_external_target(raw_target: &str) {
+    let trimmed = raw_target.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+
+    let is_http = trimmed.starts_with("http://") || trimmed.starts_with("https://");
+    let target = if is_http {
+        native_webview::normalize_navigation_url(trimmed).unwrap_or_else(|_| trimmed.to_string())
+    } else {
+        trimmed.to_string()
+    };
+
+    #[cfg(target_os = "macos")]
+    {
+        // Guard against leading '-' being parsed as an option flag by `/usr/bin/open`
+        let safe_arg = if !is_http && target.starts_with('-') {
+            format!("./{target}")
+        } else {
+            target
+        };
+        let mut cmd = Command::new("/usr/bin/open");
+        cmd.arg(&safe_arg);
+        spawn_and_reap(cmd);
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        if is_http {
+            let mut cmd = Command::new("rundll32");
+            cmd.args(["url.dll,FileProtocolHandler", &target])
+                .creation_flags(CREATE_NO_WINDOW);
+            spawn_and_reap(cmd);
+        } else {
+            let mut cmd = Command::new("explorer");
+            cmd.arg(&target).creation_flags(CREATE_NO_WINDOW);
+            spawn_and_reap(cmd);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        let mut cmd = Command::new("xdg-open");
+        cmd.arg(&target);
+        spawn_and_reap(cmd);
+    }
+}
+
+/// Trigger or cancel native user attention (macOS Dock bounce / Windows Taskbar flash).
+/// On macOS, `tao 0.38` ignores `request_user_attention(None)`, so we invoke `NSApplication`'s
+/// `requestUserAttention:` and `cancelUserAttentionRequest:` directly on the main thread.
+pub fn set_user_attention(app: &AppHandle, attention_type: Option<UserAttentionType>) {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = app.run_on_main_thread(move || {
+            use objc2_app_kit::{NSApplication, NSRequestUserAttentionType};
+            // Safety: `run_on_main_thread` executes directly on the macOS AppKit main thread.
+            let mtm = unsafe { objc2::MainThreadMarker::new_unchecked() };
+            let ns_app = NSApplication::sharedApplication(mtm);
+            let prev = MACOS_ATTENTION_REQ_ID.swap(0, Ordering::AcqRel);
+            if prev != 0 {
+                ns_app.cancelUserAttentionRequest(prev);
+            }
+            if let Some(ty) = attention_type {
+                let ns_ty = match ty {
+                    UserAttentionType::Critical => NSRequestUserAttentionType::CriticalRequest,
+                    UserAttentionType::Informational => {
+                        NSRequestUserAttentionType::InformationalRequest
+                    }
+                };
+                let req_id = ns_app.requestUserAttention(ns_ty);
+                MACOS_ATTENTION_REQ_ID.store(req_id, Ordering::Release);
+            }
+        });
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        if let Some(win) = app.get_window("main") {
+            let _ = win.request_user_attention(attention_type);
+        }
+    }
+}
+
+pub fn cancel_user_attention(app: &AppHandle) {
+    set_user_attention(app, None);
 }
 
 #[derive(Deserialize)]
@@ -195,6 +349,25 @@ fn desktop_native_user_agent() -> Option<&'static str> {
     }
 }
 
+fn sanitize_logical_rect(x: f64, y: f64, width: f64, height: f64, min_size: f64) -> Rect {
+    let sx = if x.is_finite() { x.max(0.0) } else { 0.0 };
+    let sy = if y.is_finite() { y.max(0.0) } else { 0.0 };
+    let sw = if width.is_finite() {
+        width.max(min_size)
+    } else {
+        960.0
+    };
+    let sh = if height.is_finite() {
+        height.max(min_size)
+    } else {
+        720.0
+    };
+    Rect {
+        position: LogicalPosition::new(sx, sy).into(),
+        size: LogicalSize::new(sw, sh).into(),
+    }
+}
+
 async fn handle_ensure(
     State(st): State<HostState>,
     headers: HeaderMap,
@@ -202,22 +375,42 @@ async fn handle_ensure(
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     st.check_auth(&headers)?;
 
-    if st.webviews.lock().ok().map(|m| m.contains_key(&req.id)).unwrap_or(false) {
+    // Fast path: check live existence without taking the creation lock
+    if st.app.get_webview(&req.id).is_some()
+        && st
+            .webviews
+            .lock()
+            .ok()
+            .map(|m| m.contains_key(&req.id))
+            .unwrap_or(false)
+    {
         return Ok(Json(json!({ "ok": true, "existed": true })));
     }
 
+    // Serialize webview creation so concurrent `/webview/ensure` RPCs never race on the same label
+    let _ensure_guard = st.ensure_lock.lock().await;
+    if let Some(existing) = st.app.get_webview(&req.id) {
+        if let Ok(mut map) = st.webviews.lock() {
+            map.entry(req.id.clone()).or_insert(existing);
+        }
+        return Ok(Json(json!({ "ok": true, "existed": true })));
+    }
+    // Prune any stale entry whose native webview was already destroyed
+    st.remove_webview_state(&req.id);
+
     let id = req.id.clone();
     let app = st.app.clone();
-    let x = req.x.unwrap_or(0.0);
-    let y = req.y.unwrap_or(88.0);
-    let w = req.width.unwrap_or(960.0).max(60.0);
-    let h = req.height.unwrap_or(720.0).max(60.0);
+    let x = req.x.filter(|v| v.is_finite()).unwrap_or(0.0).max(0.0);
+    let y = req.y.filter(|v| v.is_finite()).unwrap_or(88.0).max(0.0);
+    let w = req.width.filter(|v| v.is_finite()).unwrap_or(960.0).max(60.0);
+    let h = req.height.filter(|v| v.is_finite()).unwrap_or(720.0).max(60.0);
     let visible = req.visible.unwrap_or(false);
     let win_title = req
         .title
         .clone()
         .unwrap_or_else(|| format!("cuc robot AI · {id}"));
 
+    let loading_flag = Arc::new(AtomicBool::new(false));
     let initial_url = WebviewUrl::External(
         url::Url::parse("about:blank").expect("valid about:blank url"),
     );
@@ -231,17 +424,28 @@ async fn handle_ensure(
         };
 
         let mut builder = tauri::webview::WebviewBuilder::new(&id, initial_url)
-            .background_color(tauri::window::Color(255, 255, 255, 255));
+            .background_color(tauri::window::Color(255, 255, 255, 255))
+            // Keep hidden stage active during background AI harvests / scheduled runs on macOS 14+
+            .background_throttling(BackgroundThrottlingPolicy::Disabled);
         if let Some(ua) = desktop_native_user_agent() {
             builder = builder.user_agent(ua);
         }
-        // Intercept target="_blank" links so clicks navigate seamlessly inside the embedded stage
+
+        let flag_for_load = loading_flag.clone();
+        builder = builder.on_page_load(move |_wv, payload| match payload.event() {
+            PageLoadEvent::Started => flag_for_load.store(true, Ordering::Release),
+            PageLoadEvent::Finished => flag_for_load.store(false, Ordering::Release),
+        });
+
+        // Intercept target="_blank" / window.open links so clicks navigate seamlessly inside the embedded stage
         let app_for_new = app.clone();
         let id_for_new = id.clone();
+        let flag_for_new = loading_flag.clone();
         builder = builder.on_new_window(move |url, _features| {
-            let s = url.as_str().to_string();
+            let s = url.as_str();
             if s.starts_with("http://") || s.starts_with("https://") {
                 if let Some(wv) = app_for_new.get_webview(&id_for_new) {
+                    flag_for_new.store(true, Ordering::Release);
                     let _ = wv.navigate(url);
                 }
             }
@@ -263,22 +467,36 @@ async fn handle_ensure(
         if !visible {
             let _ = wv.hide();
         }
+        if let Ok(mut bounds_map) = st.last_bounds.lock() {
+            bounds_map.insert(id.clone(), sanitize_logical_rect(x, y, w, h, 60.0));
+        }
         wv
     } else {
         // Isolated native worker window for multi-tab parallel AI / plugin harvesting
         let mut builder = tauri::WebviewWindowBuilder::new(&app, &id, initial_url)
             .title(&win_title)
             .inner_size(w, h)
-            .visible(visible);
+            .visible(visible)
+            // Prevent macOS 14+ from throttling or suspending hidden parallel harvest worker tabs
+            .background_throttling(BackgroundThrottlingPolicy::Disabled);
         if let Some(ua) = desktop_native_user_agent() {
             builder = builder.user_agent(ua);
         }
+
+        let flag_for_load = loading_flag.clone();
+        builder = builder.on_page_load(move |_wvw, payload| match payload.event() {
+            PageLoadEvent::Started => flag_for_load.store(true, Ordering::Release),
+            PageLoadEvent::Finished => flag_for_load.store(false, Ordering::Release),
+        });
+
         let app_for_new = app.clone();
         let id_for_new = id.clone();
+        let flag_for_new = loading_flag.clone();
         builder = builder.on_new_window(move |url, _features| {
-            let s = url.as_str().to_string();
+            let s = url.as_str();
             if s.starts_with("http://") || s.starts_with("https://") {
                 if let Some(wv) = app_for_new.get_webview(&id_for_new) {
+                    flag_for_new.store(true, Ordering::Release);
                     let _ = wv.navigate(url);
                 }
             }
@@ -291,14 +509,49 @@ async fn handle_ensure(
                 Json(json!({ "ok": false, "error": format!("build worker webview failed: {e}") })),
             )
         })?;
+
+        // Closing a worker preview window manually hides it instead of killing an active background harvest
+        // (explicit `/webview/close` calls `wvw.destroy()`, which bypasses `CloseRequested`).
+        let wvw_for_ev = wvw.clone();
+        let st_for_ev = st.clone();
+        let id_for_ev = id.clone();
+        wvw.on_window_event(move |ev| match ev {
+            WindowEvent::CloseRequested { api, .. } => {
+                api.prevent_close();
+                let _ = wvw_for_ev.hide();
+            }
+            WindowEvent::Destroyed => {
+                st_for_ev.remove_webview_state(&id_for_ev);
+            }
+            _ => {}
+        });
+
         wvw.as_ref().clone()
     };
 
+    if let Ok(mut flags) = st.loading_flags.lock() {
+        flags.insert(id.clone(), loading_flag);
+    }
     if let Ok(mut map) = st.webviews.lock() {
         map.insert(id, created_wv);
     }
 
     Ok(Json(json!({ "ok": true, "existed": false })))
+}
+
+fn is_same_document_hash_navigation(current_url: &str, target_url: &str) -> bool {
+    let Ok(cur) = url::Url::parse(current_url) else {
+        return false;
+    };
+    let Ok(tgt) = url::Url::parse(target_url) else {
+        return false;
+    };
+    tgt.fragment().is_some()
+        && cur.scheme() == tgt.scheme()
+        && cur.host_str() == tgt.host_str()
+        && cur.port() == tgt.port()
+        && cur.path() == tgt.path()
+        && cur.query() == tgt.query()
 }
 
 async fn handle_navigate(
@@ -308,12 +561,31 @@ async fn handle_navigate(
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     st.check_auth(&headers)?;
     let wv = st.get_webview(&req.id)?;
-    native_webview::navigate_url(&wv, &req.url).await.map_err(|e| {
+    let normalized = native_webview::normalize_navigation_url(&req.url).map_err(|e| {
         (
-            StatusCode::INTERNAL_SERVER_ERROR,
+            StatusCode::BAD_REQUEST,
             Json(json!({ "ok": false, "error": e })),
         )
     })?;
+
+    let flag = st.get_loading_flag(&req.id);
+    let current_url = wv.url().map(|u| u.to_string()).unwrap_or_default();
+    let mark_loading = !is_same_document_hash_navigation(&current_url, &normalized);
+    if mark_loading {
+        if let Some(ref f) = flag {
+            f.store(true, Ordering::Release);
+        }
+    }
+
+    if let Err(e) = native_webview::navigate_url(&wv, &normalized).await {
+        if let Some(ref f) = flag {
+            f.store(false, Ordering::Release);
+        }
+        return Err((
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "ok": false, "error": e })),
+        ));
+    }
     Ok(Json(json!({ "ok": true })))
 }
 
@@ -368,8 +640,13 @@ async fn handle_bounds(
 ) -> Result<Json<OkResp>, (StatusCode, Json<Value>)> {
     st.check_auth(&headers)?;
     let wv = st.get_webview(&req.id)?;
-    let _ = wv.set_position(LogicalPosition::new(req.x, req.y));
-    let _ = wv.set_size(LogicalSize::new(req.width.max(40.0), req.height.max(40.0)));
+    // Apply position + size atomically via `set_bounds` so macOS bottom-left Y-flip and Windows
+    // physical DPI conversion happen in one single pass without visual jumping or rounding drift.
+    let rect = sanitize_logical_rect(req.x, req.y, req.width, req.height, 40.0);
+    if let Ok(mut bounds_map) = st.last_bounds.lock() {
+        bounds_map.insert(req.id, rect);
+    }
+    let _ = wv.set_bounds(rect);
     Ok(Json(OkResp { ok: true }))
 }
 
@@ -385,6 +662,7 @@ async fn handle_visible(
             let _ = wvw.set_title(&t);
         }
         if req.visible {
+            let _ = wvw.unminimize();
             let _ = wvw.show();
             let _ = wvw.set_focus();
         } else {
@@ -405,7 +683,12 @@ async fn handle_zoom(
 ) -> Result<Json<OkResp>, (StatusCode, Json<Value>)> {
     st.check_auth(&headers)?;
     let wv = st.get_webview(&req.id)?;
-    let clamped = req.factor.clamp(0.5, 2.0);
+    let factor = if req.factor.is_finite() {
+        req.factor
+    } else {
+        1.0
+    };
+    let clamped = factor.clamp(0.5, 2.0);
     let _ = wv.set_zoom(clamped);
     Ok(Json(OkResp { ok: true }))
 }
@@ -428,7 +711,8 @@ async fn handle_state(
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     st.check_auth(&headers)?;
     let wv = st.get_webview(&req.id)?;
-    match native_webview::get_nav_state(&wv).await {
+    let loading_flag = st.get_loading_flag(&req.id);
+    match native_webview::get_nav_state(&wv, loading_flag).await {
         Ok(state) => Ok(Json(json!({ "ok": true, "state": state }))),
         Err(err) => Ok(Json(json!({ "ok": false, "error": err }))),
     }
@@ -451,9 +735,7 @@ async fn handle_close(
     Json(req): Json<IdReq>,
 ) -> Result<Json<OkResp>, (StatusCode, Json<Value>)> {
     st.check_auth(&headers)?;
-    if let Ok(mut map) = st.webviews.lock() {
-        map.remove(&req.id);
-    }
+    st.remove_webview_state(&req.id);
     if let Some(wvw) = st.app.get_webview_window(&req.id) {
         let _ = wvw.destroy();
     } else if let Some(wv) = st.app.get_webview(&req.id) {
@@ -469,21 +751,35 @@ async fn handle_save_dialog(
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     st.check_auth(&headers)?;
     let mut builder = st.app.dialog().file();
-    if let Some(title) = req.title {
+    if let Some(main_win) = st.app.get_window("main") {
+        builder = builder.set_parent(&main_win);
+    }
+    if let Some(title) = req.title.filter(|s| !s.trim().is_empty()) {
         builder = builder.set_title(title);
     }
-    if let Some(name) = req.default_name {
+    if let Some(name) = req.default_name.filter(|s| !s.trim().is_empty()) {
         builder = builder.set_file_name(name);
     }
     if let Some(filters) = req.filters {
         for f in filters {
-            let exts: Vec<&str> = f.extensions.iter().map(|s| s.as_str()).collect();
-            builder = builder.add_filter(f.name, &exts);
+            let exts: Vec<&str> = f
+                .extensions
+                .iter()
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .collect();
+            if !exts.is_empty() {
+                builder = builder.add_filter(f.name, &exts);
+            }
         }
     }
     let (tx, rx) = tokio::sync::oneshot::channel();
     builder.save_file(move |picked| {
-        let _ = tx.send(picked.and_then(|p| p.into_path().ok()).map(|p| p.to_string_lossy().to_string()));
+        let _ = tx.send(
+            picked
+                .and_then(|p| p.into_path().ok())
+                .map(|p| p.to_string_lossy().to_string()),
+        );
     });
     let file_path = rx.await.ok().flatten();
     Ok(Json(json!({
@@ -499,18 +795,32 @@ async fn handle_open_dialog(
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     st.check_auth(&headers)?;
     let mut builder = st.app.dialog().file();
-    if let Some(title) = req.title {
+    if let Some(main_win) = st.app.get_window("main") {
+        builder = builder.set_parent(&main_win);
+    }
+    if let Some(title) = req.title.filter(|s| !s.trim().is_empty()) {
         builder = builder.set_title(title);
     }
     if let Some(filters) = req.filters {
         for f in filters {
-            let exts: Vec<&str> = f.extensions.iter().map(|s| s.as_str()).collect();
-            builder = builder.add_filter(f.name, &exts);
+            let exts: Vec<&str> = f
+                .extensions
+                .iter()
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .collect();
+            if !exts.is_empty() {
+                builder = builder.add_filter(f.name, &exts);
+            }
         }
     }
     let (tx, rx) = tokio::sync::oneshot::channel();
     builder.pick_file(move |picked| {
-        let _ = tx.send(picked.and_then(|p| p.into_path().ok()).map(|p| p.to_string_lossy().to_string()));
+        let _ = tx.send(
+            picked
+                .and_then(|p| p.into_path().ok())
+                .map(|p| p.to_string_lossy().to_string()),
+        );
     });
     let file_path = rx.await.ok().flatten();
     Ok(Json(json!({
@@ -522,25 +832,25 @@ async fn handle_open_dialog(
 fn play_attention_sound() {
     #[cfg(target_os = "macos")]
     {
-        let _ = std::process::Command::new("/usr/bin/afplay")
-            .arg("/System/Library/Sounds/Glass.aiff")
-            .spawn();
+        let mut cmd = Command::new("/usr/bin/afplay");
+        cmd.arg("/System/Library/Sounds/Glass.aiff");
+        spawn_and_reap(cmd);
     }
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        let _ = std::process::Command::new("powershell")
-            .args([
-                "-NoProfile",
-                "-NonInteractive",
-                "-WindowStyle",
-                "Hidden",
-                "-Command",
-                "[System.Media.SystemSounds]::Exclamation.Play()",
-            ])
-            .creation_flags(CREATE_NO_WINDOW)
-            .spawn();
+        let mut cmd = Command::new("powershell");
+        cmd.args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-WindowStyle",
+            "Hidden",
+            "-Command",
+            "[System.Media.SystemSounds]::Exclamation.Play()",
+        ])
+        .creation_flags(CREATE_NO_WINDOW);
+        spawn_and_reap(cmd);
     }
 }
 
@@ -562,17 +872,21 @@ async fn handle_notify(
         {
             builder = builder.sound("Default");
         }
+        #[cfg(target_os = "macos")]
+        {
+            builder = builder.sound("default");
+        }
     }
     let plugin_res = builder.show();
 
     #[cfg(target_os = "macos")]
     {
-        // Reliable macOS system banner fallback (safe argv passing, zero shell interpolation)
+        // Reliable macOS system banner fallback if plugin build fails (safe argv passing, zero shell interpolation)
         if plugin_res.is_err() {
             let script = "on run argv\ndisplay notification (item 2 of argv) with title (item 1 of argv)\nend run";
-            let _ = std::process::Command::new("/usr/bin/osascript")
-                .args(["-e", script, "--", &req.title, &req.body])
-                .spawn();
+            let mut cmd = Command::new("/usr/bin/osascript");
+            cmd.args(["-e", script, "--", &req.title, &req.body]);
+            spawn_and_reap(cmd);
         }
     }
     #[cfg(not(target_os = "macos"))]
@@ -595,12 +909,10 @@ async fn handle_attention(
         _ => Some(UserAttentionType::Critical),
     };
 
-    // Trigger native OS attention:
-    // - macOS: NSApplication.requestUserAttention(NSCriticalRequest) -> continuous Dock icon bounce!
-    // - Windows: Win32 FlashWindowEx(FLASHW_ALL | FLASHW_TIMERNOFG) -> continuous Taskbar icon flash!
-    if let Some(win) = st.app.get_window("main") {
-        let _ = win.request_user_attention(attention_type);
-    }
+    // Trigger or cancel native OS attention:
+    // - macOS: NSApplication.requestUserAttention / cancelUserAttentionRequest
+    // - Windows: Win32 FlashWindowEx(FLASHW_ALL | FLASHW_TIMERNOFG / FLASHW_STOP)
+    set_user_attention(&st.app, attention_type);
 
     if req.sound && attention_type.is_some() {
         play_attention_sound();
@@ -615,27 +927,7 @@ async fn handle_open_external(
     Json(req): Json<PathReq>,
 ) -> Result<Json<OkResp>, (StatusCode, Json<Value>)> {
     st.check_auth(&headers)?;
-    let target = req.target;
-    #[cfg(target_os = "macos")]
-    let _ = std::process::Command::new("open").arg(&target).spawn();
-    #[cfg(target_os = "windows")]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        if target.starts_with("http://") || target.starts_with("https://") {
-            let _ = std::process::Command::new("rundll32")
-                .args(["url.dll,FileProtocolHandler", &target])
-                .creation_flags(CREATE_NO_WINDOW)
-                .spawn();
-        } else {
-            let _ = std::process::Command::new("explorer")
-                .arg(&target)
-                .creation_flags(CREATE_NO_WINDOW)
-                .spawn();
-        }
-    }
-    #[cfg(target_os = "linux")]
-    let _ = std::process::Command::new("xdg-open").arg(&target).spawn();
+    open_external_target(&req.target);
     Ok(Json(OkResp { ok: true }))
 }
 
@@ -681,6 +973,8 @@ pub async fn start_host_server(state: HostState) -> Result<u16, String> {
         .route("/os/open-external", post(handle_open_external))
         .route("/os/open-path", post(handle_open_external))
         .route("/os/focus-main", post(handle_focus_main))
+        // Allow large injected JS payloads over loopback without hitting Axum's 2 MiB default limit
+        .layer(DefaultBodyLimit::max(32 * 1024 * 1024))
         .with_state(state);
 
     tokio::spawn(async move {

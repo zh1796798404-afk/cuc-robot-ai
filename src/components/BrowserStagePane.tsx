@@ -14,7 +14,7 @@ import type {
   WebHarvesterPlugin,
 } from '@shared/types';
 import { findMatchingPlugins } from '@shared/pluginSchema';
-import { normalizeUrlInput } from './types';
+import { isImeComposingKeyEvent, normalizeUrlInput } from './types';
 
 interface BrowserStagePaneProps {
   browserState: BrowserState;
@@ -218,7 +218,11 @@ export const BrowserStagePane: React.FC<BrowserStagePaneProps> = ({
               onFocus={() => setAddressFocused(true)}
               onBlur={() => setAddressFocused(false)}
               onChange={(val) => setAddressInput(val)}
-              onEnterPress={triggerAddressNavigate}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' && isImeComposingKeyEvent(e)) {
+                  e.preventDefault();
+                }
+              }}
               placeholder="输入任意网址并回车访问"
               style={{ width: '100%' }}
             />
@@ -349,7 +353,11 @@ export const BrowserStagePane: React.FC<BrowserStagePaneProps> = ({
                 prefix={<IconGlobeStroke style={{ color: 'rgba(28, 31, 35, 0.4)' }} />}
                 value={launchUrl}
                 onChange={(val) => setLaunchUrl(val)}
-                onEnterPress={triggerLaunchNavigate}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' && isImeComposingKeyEvent(e)) {
+                    e.preventDefault();
+                  }
+                }}
                 placeholder="输入任意网址，例如 https://www.thepaper.cn/"
                 style={{ flex: 1, backgroundColor: '#ffffff' }}
               />

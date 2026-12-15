@@ -11,7 +11,8 @@ use std::net::TcpListener;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
-use tauri::{LogicalPosition, LogicalSize, Manager, RunEvent, WebviewUrl, WindowEvent};
+use tauri::utils::config::BackgroundThrottlingPolicy;
+use tauri::{LogicalPosition, LogicalSize, Manager, Rect, RunEvent, WebviewUrl, WindowEvent};
 
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -23,6 +24,23 @@ struct EngineBootstrap {
 }
 
 struct ManagedSidecar(Mutex<Option<Child>>);
+
+impl ManagedSidecar {
+    fn terminate(&self) {
+        if let Ok(mut guard) = self.0.lock() {
+            if let Some(mut child) = guard.take() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+    }
+}
+
+impl Drop for ManagedSidecar {
+    fn drop(&mut self) {
+        self.terminate();
+    }
+}
 
 fn pick_free_port() -> u16 {
     TcpListener::bind("127.0.0.1:0")
@@ -38,7 +56,34 @@ fn generate_token() -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// Ensure loopback RPC between `cuc-engine` and Rust host server never gets routed through
+/// an inherited `HTTP_PROXY` / `ALL_PROXY` environment variable.
+fn merge_loopback_no_proxy(existing: Option<&str>) -> String {
+    let mut entries: Vec<String> = existing
+        .unwrap_or("")
+        .split(',')
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    for host in ["127.0.0.1", "localhost", "::1"] {
+        if !entries.iter().any(|e| e.eq_ignore_ascii_case(host)) {
+            entries.push(host.to_string());
+        }
+    }
+    entries.join(",")
+}
+
 fn resolve_user_data_dir(app: &tauri::AppHandle) -> PathBuf {
+    // Allow explicit override via CUC_USER_DATA_DIR (e.g. isolated onboarding QA / enterprise profiles)
+    if let Ok(custom) = std::env::var("CUC_USER_DATA_DIR") {
+        let trimmed = custom.trim();
+        if !trimmed.is_empty() {
+            let p = PathBuf::from(trimmed);
+            let _ = std::fs::create_dir_all(&p);
+            return p;
+        }
+    }
+
     // Preserve exact legacy user data folder ("cuc robot AI版") so existing API Key, plugins, history & schedules carry over seamlessly!
     #[cfg(target_os = "macos")]
     {
@@ -64,6 +109,40 @@ fn resolve_user_data_dir(app: &tauri::AppHandle) -> PathBuf {
         .unwrap_or_else(|_| PathBuf::from(".cuc-robot-data"))
 }
 
+fn configure_sidecar_command(
+    cmd: &mut Command,
+    host_port: u16,
+    engine_port: u16,
+    auth_token: &str,
+    user_data_dir: &PathBuf,
+    resource_dir: &str,
+    no_proxy: &str,
+) {
+    cmd.env("CUC_HOST_PORT", host_port.to_string())
+        .env("CUC_ENGINE_PORT", engine_port.to_string())
+        .env("CUC_AUTH_TOKEN", auth_token)
+        .env("CUC_USER_DATA_DIR", user_data_dir)
+        .env("CUC_RESOURCE_DIR", resource_dir)
+        .env("CUC_PARENT_PID", std::process::id().to_string())
+        .env("NO_PROXY", no_proxy)
+        .env("no_proxy", no_proxy)
+        .stdin(Stdio::null());
+
+    // In release builds, discard child stdout/stderr so captured pipes can never block or deadlock
+    // (cuc-engine already persists structured diagnostics to `<user_data_dir>/engine.log`).
+    #[cfg(not(debug_assertions))]
+    {
+        cmd.stdout(Stdio::null()).stderr(Stdio::null());
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+}
+
 fn spawn_engine_sidecar(
     app: &tauri::AppHandle,
     host_port: u16,
@@ -77,6 +156,11 @@ fn spawn_engine_sidecar(
         .ok()
         .map(|p| p.to_string_lossy().to_string())
         .unwrap_or_default();
+
+    let existing_no_proxy = std::env::var("NO_PROXY")
+        .ok()
+        .or_else(|| std::env::var("no_proxy").ok());
+    let no_proxy = merge_loopback_no_proxy(existing_no_proxy.as_deref());
 
     // 1. Check bundled compiled sidecar next to app executable (production bundle)
     let mut binary_candidates: Vec<PathBuf> = Vec::new();
@@ -95,6 +179,8 @@ fn spawn_engine_sidecar(
         "aarch64-apple-darwin"
     } else if cfg!(target_os = "macos") {
         "x86_64-apple-darwin"
+    } else if cfg!(target_os = "windows") && cfg!(target_arch = "aarch64") {
+        "aarch64-pc-windows-msvc.exe"
     } else if cfg!(target_os = "windows") {
         "x86_64-pc-windows-msvc.exe"
     } else {
@@ -109,23 +195,23 @@ fn spawn_engine_sidecar(
 
     for bin in binary_candidates {
         if bin.exists() {
-            // Skip tiny placeholder shell scripts (< 1KB)
+            // Skip tiny placeholder shell scripts (< 4KB)
             if std::fs::metadata(&bin).map(|m| m.len() > 4096).unwrap_or(false) {
                 let mut cmd = Command::new(&bin);
-                cmd.env("CUC_HOST_PORT", host_port.to_string())
-                    .env("CUC_ENGINE_PORT", engine_port.to_string())
-                    .env("CUC_AUTH_TOKEN", auth_token)
-                    .env("CUC_USER_DATA_DIR", user_data_dir)
-                    .env("CUC_RESOURCE_DIR", &resource_dir)
-                    .env("CUC_PARENT_PID", std::process::id().to_string())
-                    .stdin(Stdio::null());
-                #[cfg(target_os = "windows")]
-                {
-                    use std::os::windows::process::CommandExt;
-                    cmd.creation_flags(0x0800_0000);
-                }
-                if let Ok(child) = cmd.spawn() {
-                    return Some(child);
+                configure_sidecar_command(
+                    &mut cmd,
+                    host_port,
+                    engine_port,
+                    auth_token,
+                    user_data_dir,
+                    &resource_dir,
+                    &no_proxy,
+                );
+                match cmd.spawn() {
+                    Ok(child) => return Some(child),
+                    Err(e) => {
+                        eprintln!("[cuc-host] failed to spawn sidecar {}: {e}", bin.display());
+                    }
                 }
             }
         }
@@ -148,27 +234,91 @@ fn spawn_engine_sidecar(
             .map(|h| PathBuf::from(h).join(".bun").join("bin").join("bun"))
             .filter(|p| p.exists())
             .unwrap_or_else(|| PathBuf::from("bun"));
-        let mut cmd = Command::new(bun_cmd);
-        cmd.arg("run")
-            .arg(&script)
-            .env("CUC_HOST_PORT", host_port.to_string())
-            .env("CUC_ENGINE_PORT", engine_port.to_string())
-            .env("CUC_AUTH_TOKEN", auth_token)
-            .env("CUC_USER_DATA_DIR", user_data_dir)
-            .env("CUC_RESOURCE_DIR", &resource_dir)
-            .env("CUC_PARENT_PID", std::process::id().to_string())
-            .stdin(Stdio::null());
-        #[cfg(target_os = "windows")]
-        {
-            use std::os::windows::process::CommandExt;
-            cmd.creation_flags(0x0800_0000);
-        }
-        if let Ok(child) = cmd.spawn() {
-            return Some(child);
+        let mut cmd = Command::new(&bun_cmd);
+        cmd.arg("run").arg(&script);
+        configure_sidecar_command(
+            &mut cmd,
+            host_port,
+            engine_port,
+            auth_token,
+            user_data_dir,
+            &resource_dir,
+            &no_proxy,
+        );
+        match cmd.spawn() {
+            Ok(child) => return Some(child),
+            Err(e) => {
+                eprintln!(
+                    "[cuc-host] failed to spawn bun fallback ({}): {e}",
+                    bun_cmd.display()
+                );
+            }
         }
     }
 
+    eprintln!("[cuc-host] warning: unable to start cuc-engine sidecar");
     None
+}
+
+#[cfg(target_os = "macos")]
+fn build_macos_menu(app: &tauri::AppHandle) -> tauri::Result<tauri::menu::Menu<tauri::Wry>> {
+    use tauri::menu::{Menu, PredefinedMenuItem, Submenu};
+
+    // Explicit native macOS App & Edit menu guarantees Cmd+C/V/X/A/Z/Shift+Cmd+Z/Cmd+Q/Cmd+W/Cmd+M/Cmd+H
+    // dispatch reliably to both `ui` and `main_stage` WKWebViews in Release `.app` bundles.
+    // Intentionally omit Cmd+R / Cmd+= / Cmd+- / Cmd+0 so React's browser reload/zoom shortcuts pass through.
+    let app_submenu = Submenu::with_items(
+        app,
+        "cuc robot AI版",
+        true,
+        &[
+            &PredefinedMenuItem::about(app, Some("关于 cuc robot AI版"), None)?,
+            &PredefinedMenuItem::separator(app)?,
+            &PredefinedMenuItem::services(app, Some("服务"))?,
+            &PredefinedMenuItem::separator(app)?,
+            &PredefinedMenuItem::hide(app, Some("隐藏 cuc robot AI版"))?,
+            &PredefinedMenuItem::hide_others(app, Some("隐藏其他"))?,
+            &PredefinedMenuItem::show_all(app, Some("显示全部"))?,
+            &PredefinedMenuItem::separator(app)?,
+            &PredefinedMenuItem::quit(app, Some("退出 cuc robot AI版"))?,
+        ],
+    )?;
+
+    let edit_submenu = Submenu::with_items(
+        app,
+        "编辑",
+        true,
+        &[
+            &PredefinedMenuItem::undo(app, Some("撤销"))?,
+            &PredefinedMenuItem::redo(app, Some("重做"))?,
+            &PredefinedMenuItem::separator(app)?,
+            &PredefinedMenuItem::cut(app, Some("剪切"))?,
+            &PredefinedMenuItem::copy(app, Some("拷贝"))?,
+            &PredefinedMenuItem::paste(app, Some("粘贴"))?,
+            &PredefinedMenuItem::select_all(app, Some("全选"))?,
+        ],
+    )?;
+
+    let view_submenu = Submenu::with_items(
+        app,
+        "显示",
+        true,
+        &[&PredefinedMenuItem::fullscreen(app, Some("进入全屏幕"))?],
+    )?;
+
+    let window_submenu = Submenu::with_items(
+        app,
+        "窗口",
+        true,
+        &[
+            &PredefinedMenuItem::minimize(app, Some("最小化"))?,
+            &PredefinedMenuItem::maximize(app, Some("缩放"))?,
+            &PredefinedMenuItem::separator(app)?,
+            &PredefinedMenuItem::close_window(app, Some("关闭窗口"))?,
+        ],
+    )?;
+
+    Menu::with_items(app, &[&app_submenu, &edit_submenu, &view_submenu, &window_submenu])
 }
 
 #[tauri::command]
@@ -213,14 +363,27 @@ fn main() {
             let handle = app.handle().clone();
             let user_data_dir = resolve_user_data_dir(&handle);
 
+            // Install explicit native macOS App/Edit/View/Window menu (Windows stays clean without Win32 menu bar)
+            #[cfg(target_os = "macos")]
+            {
+                if let Ok(menu) = build_macos_menu(&handle) {
+                    let _ = app.set_menu(menu);
+                }
+            }
+
             // 1. Start native Webview/OS host RPC server
             let host_state = HostState {
                 app: handle.clone(),
                 auth_token: auth_token.clone(),
                 webviews: Arc::new(Mutex::new(HashMap::new())),
+                loading_flags: Arc::new(Mutex::new(HashMap::new())),
+                last_bounds: Arc::new(Mutex::new(HashMap::new())),
+                ensure_lock: Arc::new(tokio::sync::Mutex::new(())),
             };
-            let host_port = tauri::async_runtime::block_on(host_server::start_host_server(host_state))
-                .expect("failed to start native host server");
+            let host_state_for_events = host_state.clone();
+            let host_port =
+                tauri::async_runtime::block_on(host_server::start_host_server(host_state))
+                    .expect("failed to start native host server");
 
             // 2. Spawn bundled TS core engine sidecar
             if let Some(child) =
@@ -246,8 +409,20 @@ fn main() {
 
             let main_win = win_builder.build()?;
 
-            let ui_builder = tauri::webview::WebviewBuilder::new("ui", WebviewUrl::App("index.html".into()))
-                .auto_resize();
+            let ui_builder = tauri::webview::WebviewBuilder::new(
+                "ui",
+                WebviewUrl::App("index.html".into()),
+            )
+            .auto_resize()
+            .background_throttling(BackgroundThrottlingPolicy::Disabled)
+            .on_new_window(|url, _features| {
+                let s = url.as_str();
+                if s.starts_with("http://") || s.starts_with("https://") {
+                    host_server::open_external_target(s);
+                }
+                tauri::webview::NewWindowResponse::Deny
+            });
+
             let ui_wv = main_win.add_child(
                 ui_builder,
                 LogicalPosition::new(0.0, 0.0),
@@ -256,20 +431,58 @@ fn main() {
             let _ = main_win.show();
             let _ = main_win.set_focus();
 
-            // Keep UI child webview locked to 100% of main window logical bounds on resize
-            let ui_for_resize = ui_wv.clone();
-            let win_for_resize = main_win.clone();
-            main_win.on_window_event(move |ev| {
-                if let WindowEvent::Resized(phys_size) = ev {
-                    let scale = win_for_resize.scale_factor().unwrap_or(1.0);
-                    let lw = (phys_size.width as f64) / scale;
-                    let lh = (phys_size.height as f64) / scale;
-                    let _ = ui_for_resize.set_position(LogicalPosition::new(0.0, 0.0));
-                    let _ = ui_for_resize.set_size(LogicalSize::new(lw.max(100.0), lh.max(100.0)));
-                } else if let WindowEvent::Focused(true) = ev {
-                    // Stop Dock bounce / Taskbar flashing cleanly as soon as the user switches back to our window
-                    let _ = win_for_resize.request_user_attention(None);
+            // Keep UI child webview locked to 100% of main window logical bounds on resize & DPI change,
+            // cancel attention bounce/flash on focus, and tear down hidden worker windows + sidecar on close.
+            let ui_for_events = ui_wv.clone();
+            let win_for_events = main_win.clone();
+            let app_for_events = handle.clone();
+            main_win.on_window_event(move |ev| match ev {
+                WindowEvent::Resized(phys_size) => {
+                    // Guard against Windows minimize emitting 0x0, which would corrupt auto_resize ratios (div by 0 -> inf/NaN)
+                    if phys_size.width == 0 || phys_size.height == 0 {
+                        return;
+                    }
+                    let scale = win_for_events.scale_factor().unwrap_or(1.0).max(0.5);
+                    let lw = ((phys_size.width as f64) / scale).max(100.0);
+                    let lh = ((phys_size.height as f64) / scale).max(100.0);
+                    let _ = ui_for_events.set_bounds(Rect {
+                        position: LogicalPosition::new(0.0, 0.0).into(),
+                        size: LogicalSize::new(lw, lh).into(),
+                    });
                 }
+                WindowEvent::ScaleFactorChanged {
+                    scale_factor,
+                    new_inner_size,
+                    ..
+                } => {
+                    if new_inner_size.width > 0 && new_inner_size.height > 0 && *scale_factor > 0.0
+                    {
+                        let lw = ((new_inner_size.width as f64) / *scale_factor).max(100.0);
+                        let lh = ((new_inner_size.height as f64) / *scale_factor).max(100.0);
+                        let _ = ui_for_events.set_bounds(Rect {
+                            position: LogicalPosition::new(0.0, 0.0).into(),
+                            size: LogicalSize::new(lw, lh).into(),
+                        });
+                    }
+                    // Re-apply last logical bounds to main_stage so Windows WebView2 recomputes physical pixels for new DPI
+                    host_state_for_events.reapply_main_stage_bounds();
+                }
+                WindowEvent::Focused(true) => {
+                    // Stop Dock bounce (macOS) / Taskbar flash (Windows) cleanly as soon as user switches back
+                    host_server::cancel_user_attention(&app_for_events);
+                }
+                WindowEvent::Destroyed => {
+                    // Tear down any lingering hidden parallel-harvest worker windows so closing `main`
+                    // never leaves an invisible ghost app + orphan `cuc-engine` running!
+                    for (label, wvw) in app_for_events.webview_windows() {
+                        if label != "main" {
+                            let _ = wvw.destroy();
+                        }
+                    }
+                    app_for_events.state::<ManagedSidecar>().terminate();
+                    app_for_events.exit(0);
+                }
+                _ => {}
             });
 
             Ok(())
@@ -277,13 +490,40 @@ fn main() {
         .build(tauri::generate_context!())
         .expect("error while building cuc robot AI");
 
-    app.run(|app_handle, event| {
-        if matches!(event, RunEvent::Exit | RunEvent::ExitRequested { .. }) {
-            if let Ok(mut guard) = app_handle.state::<ManagedSidecar>().0.lock() {
-                if let Some(mut child) = guard.take() {
-                    let _ = child.kill();
-                }
+    app.run(|app_handle, event| match event {
+        RunEvent::Exit | RunEvent::ExitRequested { .. } => {
+            app_handle.state::<ManagedSidecar>().terminate();
+        }
+        #[cfg(target_os = "macos")]
+        RunEvent::Reopen {
+            has_visible_windows: false,
+            ..
+        } => {
+            if let Some(win) = app_handle.get_window("main") {
+                let _ = win.unminimize();
+                let _ = win.show();
+                let _ = win.set_focus();
             }
         }
+        _ => {}
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::merge_loopback_no_proxy;
+
+    #[test]
+    fn merges_loopback_hosts_into_empty_no_proxy() {
+        assert_eq!(merge_loopback_no_proxy(None), "127.0.0.1,localhost,::1");
+        assert_eq!(merge_loopback_no_proxy(Some("")), "127.0.0.1,localhost,::1");
+    }
+
+    #[test]
+    fn preserves_existing_no_proxy_without_duplicates() {
+        assert_eq!(
+            merge_loopback_no_proxy(Some("*.internal, LOCALHOST , 10.0.0.0/8")),
+            "*.internal,LOCALHOST,10.0.0.0/8,127.0.0.1,::1"
+        );
+    }
 }

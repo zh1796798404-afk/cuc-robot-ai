@@ -1,4 +1,3 @@
-import { execFileSync } from 'node:child_process';
 import type {
   AgentChatMessage,
   AppSettings,
@@ -11,90 +10,11 @@ import type {
   TokenUsage,
   WebHarvesterPlugin,
 } from '@shared/types';
-
-// Automatic Windows Registry System Proxy detection (so Bun/Node fetch honors Clash/V2Ray/corporate proxy on Windows!)
-let cachedWinProxy: { checkedAt: number; proxyUrl: string | undefined; bypassList: string[] } = {
-  checkedAt: 0,
-  proxyUrl: undefined,
-  bypassList: [],
-};
-
-function resolveWindowsSystemProxy(targetUrl: string): string | undefined {
-  if (process.platform !== 'win32') return undefined;
-  if (process.env.HTTPS_PROXY || process.env.HTTP_PROXY || process.env.https_proxy || process.env.http_proxy) {
-    return undefined;
-  }
-  let hostname = '';
-  try {
-    hostname = new URL(targetUrl).hostname.toLowerCase();
-  } catch {
-    return undefined;
-  }
-  if (!hostname || hostname === '127.0.0.1' || hostname === 'localhost' || hostname === '::1') {
-    return undefined;
-  }
-
-  const now = Date.now();
-  if (now - cachedWinProxy.checkedAt > 15_000) {
-    cachedWinProxy = { checkedAt: now, proxyUrl: undefined, bypassList: [] };
-    try {
-      const out = execFileSync(
-        'reg',
-        ['query', 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings'],
-        { encoding: 'utf-8', timeout: 1500, windowsHide: true }
-      );
-      const enabledMatch = out.match(/ProxyEnable\s+REG_DWORD\s+0x([0-9a-f]+)/i);
-      const enabled = enabledMatch ? parseInt(enabledMatch[1], 16) === 1 : false;
-      if (enabled) {
-        const serverMatch = out.match(/ProxyServer\s+REG_SZ\s+(.+)/i);
-        const overrideMatch = out.match(/ProxyOverride\s+REG_SZ\s+(.+)/i);
-        const rawServer = serverMatch?.[1]?.trim() || '';
-        const rawOverride = overrideMatch?.[1]?.trim() || '';
-        if (rawOverride) {
-          cachedWinProxy.bypassList = rawOverride
-            .split(/[;,\s]+/)
-            .map((s) => s.trim().toLowerCase())
-            .filter(Boolean);
-        }
-        if (rawServer) {
-          let chosen = rawServer;
-          if (rawServer.includes('=')) {
-            const pairs = rawServer.split(';').map((s) => s.trim());
-            const httpsEntry = pairs.find((p) => /^https=/i.test(p));
-            const httpEntry = pairs.find((p) => /^http=/i.test(p));
-            chosen = (httpsEntry || httpEntry || pairs[0] || '').replace(/^[a-z0-9]+=/i, '');
-          }
-          if (chosen) {
-            cachedWinProxy.proxyUrl = /^https?:\/\//i.test(chosen) ? chosen : `http://${chosen}`;
-          }
-        }
-      }
-    } catch {
-      // Registry unavailable or no proxy configured
-    }
-  }
-
-  if (!cachedWinProxy.proxyUrl) return undefined;
-  for (const pat of cachedWinProxy.bypassList) {
-    if (pat === '<local>' && !hostname.includes('.')) return undefined;
-    const cleanPat = pat.replace(/^\*\.?/, '');
-    if (cleanPat && (hostname === cleanPat || hostname.endsWith(`.${cleanPat}`))) {
-      return undefined;
-    }
-  }
-  return cachedWinProxy.proxyUrl;
-}
-
-function fetchWithPlatformProxy(endpoint: string, init: RequestInit): Promise<Response> {
-  const winProxy = resolveWindowsSystemProxy(endpoint);
-  if (winProxy) {
-    return fetch(endpoint, { ...init, proxy: winProxy } as RequestInit);
-  }
-  return fetch(endpoint, init);
-}
+import { fetchWithSystemProxy } from './systemProxy';
 
 export function formatFriendlyAiError(err: unknown, endpoint: string): string {
   const raw = err instanceof Error ? err.message : String(err);
+  if (raw === 'USER_ABORTED') return raw;
   const status = (err as { status?: number })?.status;
   let host = endpoint;
   try {
@@ -102,13 +22,23 @@ export function formatFriendlyAiError(err: unknown, endpoint: string): string {
   } catch {
     // keep raw endpoint
   }
+  if (/UnsupportedProxyProtocol|ProxyConnectionError|407|proxy authentication/i.test(raw)) {
+    return `系统代理连接失败（${host}），请检查代理软件是否正在运行，或确认已开启 HTTP 代理端口。`;
+  }
+  if (/CERT_|UNABLE_TO_VERIFY|SELF_SIGNED|SSL|TLS|certificate/i.test(raw)) {
+    return `与模型服务器的加密连接校验失败（${host}），请检查系统时间或代理证书配置。`;
+  }
   if (/ENOTFOUND|EAI_AGAIN|Unable to resolve|getaddrinfo/i.test(raw)) {
     return `无法连接模型接口（域名解析失败：${host}），请检查电脑是否已联网，或检查系统代理 / VPN 设置。`;
   }
-  if (/ECONNREFUSED|ETIMEDOUT|ECONNRESET|Unable to connect|fetch failed|socket/i.test(raw)) {
+  if (
+    /ECONNREFUSED|ConnectionRefused|ETIMEDOUT|ECONNRESET|ConnectionClosed|FailedToOpenSocket|EHOSTUNREACH|ENETUNREACH|EPIPE|Unable to connect|fetch failed|socket/i.test(
+      raw
+    )
+  ) {
     return `无法连接到模型服务器（${host}），请检查网络连接、防火墙或系统代理配置。`;
   }
-  if (/aborted|AbortError/i.test(raw)) {
+  if (/TimeoutError|timed out|timeout|aborted|AbortError/i.test(raw)) {
     return `连接模型服务器超时（${host}），请检查网络或稍后重试。`;
   }
   if (status === 401) {
@@ -117,10 +47,49 @@ export function formatFriendlyAiError(err: unknown, endpoint: string): string {
   if (status === 402) {
     return `账户余额不足 (402)，请前往服务商开放平台充值后再试。`;
   }
+  if (status === 403) {
+    return `模型接口拒绝访问 (403)，请检查 API Key 权限或当前网络 / 代理地区限制。`;
+  }
+  if (status === 404) {
+    return `模型接口地址或模型名称不存在 (404)，请检查设置中的 Base URL 与模型名。`;
+  }
   if (status === 429) {
     return `接口请求频率受限 (429)，请稍等几秒后重试。`;
   }
+  if (typeof status === 'number' && status >= 500) {
+    return `模型服务端暂时异常 (${status})，请稍后重试。`;
+  }
   return raw;
+}
+
+function wrapFriendlyAiError(err: unknown, endpoint: string): Error {
+  const raw = err instanceof Error ? err.message : String(err);
+  if (raw === 'USER_ABORTED') {
+    return err instanceof Error ? err : new Error('USER_ABORTED');
+  }
+  const friendly = formatFriendlyAiError(err, endpoint);
+  const wrapped = new Error(friendly) as Error & { status?: number };
+  const status = (err as { status?: number })?.status;
+  if (typeof status === 'number') {
+    wrapped.status = status;
+  }
+  return wrapped;
+}
+
+function parseApiJsonResponse<T>(text: string, endpoint: string): T {
+  try {
+    return JSON.parse(text) as T;
+  } catch {
+    let host = endpoint;
+    try {
+      host = new URL(endpoint).host || endpoint;
+    } catch {
+      // keep raw
+    }
+    throw new Error(
+      `模型接口（${host}）返回了非 JSON 响应，请检查设置中的 Base URL 是否正确，或检查是否被代理/登录页拦截。`
+    );
+  }
 }
 
 export function toImageDataUrl(raw: string): string {
@@ -545,7 +514,7 @@ async function callChatCompletion(
     const timer = setTimeout(() => controller.abort(), 90_000);
 
     try {
-      const resp = await fetchWithPlatformProxy(endpoint, {
+      const resp = await fetchWithSystemProxy(endpoint, {
         method: 'POST',
         headers,
         body: JSON.stringify(body),
@@ -562,7 +531,7 @@ async function callChatCompletion(
       }
 
       if (useAnthropic) {
-        const parsed = JSON.parse(text) as AnthropicRawResponse;
+        const parsed = parseApiJsonResponse<AnthropicRawResponse>(text, endpoint);
         const step = parseAnthropicResponseToHarness(parsed);
         const content = step.assistantMessage.content || '';
         if (!content.trim()) {
@@ -571,14 +540,14 @@ async function callChatCompletion(
         return { content, usage: step.usage };
       }
 
-      const parsed = JSON.parse(text) as {
+      const parsed = parseApiJsonResponse<{
         choices?: Array<{ message?: { content?: string; reasoning_content?: string } }>;
         usage?: {
           prompt_tokens?: number;
           completion_tokens?: number;
           total_tokens?: number;
         };
-      };
+      }>(text, endpoint);
 
       const content = parsed.choices?.[0]?.message?.content || '';
       const usage: TokenUsage = {
@@ -612,15 +581,15 @@ async function callChatCompletion(
         status === 502 ||
         status === 503 ||
         status === 504 ||
-        /fetch failed|ECONNRESET|ETIMEDOUT|socket hang up|502|503|504/i.test(msg);
+        /fetch failed|ECONNRESET|ConnectionClosed|ETIMEDOUT|socket hang up|502|503|504/i.test(msg);
       if (attempt < retryDelays.length && transient) {
         await new Promise((r) => setTimeout(r, retryDelays[attempt]));
         continue;
       }
-      throw err;
+      throw wrapFriendlyAiError(err, endpoint);
     }
   }
-  throw lastErr;
+  throw wrapFriendlyAiError(lastErr, endpoint);
 }
 
 export async function testAiConnection(
@@ -854,10 +823,17 @@ export async function healPluginWithAi(params: {
   plugin: WebHarvesterPlugin;
   snapshot: PageInspectionSnapshot;
   screenshotBase64?: string;
+  previousFailureHint?: string;
 }): Promise<{ extract: PluginExtractRule; pagination: PluginPaginationRule; note: string; usage: TokenUsage }> {
-  const { settings, plugin, snapshot, screenshotBase64 } = params;
-  const systemPrompt = `你是网页采集插件自愈专家。用户导入的本地插件规则在当前页面上未能提取到数据（可能是网页改版了）。
-请结合旧规则与最新页面的 DOM 摘要和截图，修复其中的 CSS 选择器，严格输出纯 JSON：
+  const { settings, plugin, snapshot, screenshotBase64, previousFailureHint } = params;
+  const systemPrompt = `你是网页采集插件自愈专家。用户导入或保存的本地插件规则在目标页面上未能提取到数据（可能是网页改版了）。
+请结合旧规则与目标页面最新的 DOM 摘要和截图，修复其中的 CSS 选择器，严格遵守：
+1. 只输出纯 JSON 对象，不要包含额外说明文字。
+2. 所有 CSS 选择器必须来自当前页面真实 DOM（candidateLists / paginationCandidates / articleCandidate），绝不要编造不存在的类名或保留旧的失效选择器。
+3. 列表型插件必须提供有效的 itemSelector 及非空 fields（尽量保留原有字段语义与链接字段）。
+4. 文章型插件必须提供有效的 contentSelector。
+
+JSON 输出格式：
 {
   "note": "简短说明修复了什么",
   "extract": { ...与原 extract 结构一致的新规则... },
@@ -870,33 +846,52 @@ export async function healPluginWithAi(params: {
       oldExtract: plugin.extract,
       oldPagination: plugin.pagination,
       currentUrl: snapshot.url,
-      candidateLists: snapshot.candidateLists.slice(0, 6),
+      pageTitle: snapshot.title,
+      ...(previousFailureHint ? { previousFailureHint } : {}),
+      candidateLists: snapshot.candidateLists.slice(0, 8),
       paginationCandidates: snapshot.paginationCandidates.slice(0, 8),
       articleCandidate: snapshot.articleCandidate,
+      bodyTextSample: snapshot.bodyTextSample.slice(0, 3000),
     },
     null,
     2
   );
 
-  const userContent =
-    settings.useVision && screenshotBase64
-      ? [
-          { type: 'text', text: textPart },
-          {
-            type: 'image_url',
-            image_url: { url: `data:image/jpeg;base64,${screenshotBase64}` },
-          },
-        ]
-      : textPart;
+  const hasVisionInput = Boolean(settings.useVision && screenshotBase64);
+  const userContent = hasVisionInput
+    ? [
+        { type: 'text', text: textPart },
+        {
+          type: 'image_url',
+          image_url: { url: toImageDataUrl(screenshotBase64!) },
+        },
+      ]
+    : textPart;
 
-  const completion = await callChatCompletion(
-    settings,
-    [
-      { role: 'system', content: systemPrompt },
-      { role: 'user', content: userContent },
-    ],
-    { maxTokens: 3072, temperature: 0.1 }
-  );
+  let completion: ChatCompletionResult;
+  try {
+    completion = await callChatCompletion(
+      settings,
+      [
+        { role: 'system', content: systemPrompt },
+        { role: 'user', content: userContent },
+      ],
+      { maxTokens: 3072, temperature: 0.1 }
+    );
+  } catch (err) {
+    if (hasVisionInput) {
+      completion = await callChatCompletion(
+        settings,
+        [
+          { role: 'system', content: systemPrompt },
+          { role: 'user', content: textPart },
+        ],
+        { maxTokens: 3072, temperature: 0.1 }
+      );
+    } else {
+      throw err;
+    }
+  }
 
   const parsed = extractJsonObject(completion.content) as {
     note?: string;
@@ -1163,7 +1158,7 @@ JSON 输出 Schema：
           { type: 'text', text: textPart },
           {
             type: 'image_url',
-            image_url: { url: `data:image/jpeg;base64,${screenshotBase64}` },
+            image_url: { url: toImageDataUrl(screenshotBase64) },
           },
         ]
       : textPart;
@@ -1566,7 +1561,7 @@ export async function callHarnessStep(params: {
     signal?.addEventListener('abort', onExternalAbort, { once: true });
 
     try {
-      const resp = await fetchWithPlatformProxy(endpoint, {
+      const resp = await fetchWithSystemProxy(endpoint, {
         method: 'POST',
         headers,
         body: JSON.stringify(body),
@@ -1583,11 +1578,11 @@ export async function callHarnessStep(params: {
       }
 
       if (useAnthropic) {
-        const parsed = JSON.parse(text) as AnthropicRawResponse;
+        const parsed = parseApiJsonResponse<AnthropicRawResponse>(text, endpoint);
         return parseAnthropicResponseToHarness(parsed);
       }
 
-      const parsed = JSON.parse(text) as {
+      const parsed = parseApiJsonResponse<{
         choices?: Array<{
           finish_reason?: string;
           message?: {
@@ -1602,7 +1597,7 @@ export async function callHarnessStep(params: {
           completion_tokens?: number;
           total_tokens?: number;
         };
-      };
+      }>(text, endpoint);
 
       const choice = parsed.choices?.[0];
       const rawMsg = choice?.message;
@@ -1650,7 +1645,7 @@ export async function callHarnessStep(params: {
     if (msg === 'USER_ABORTED') return false;
     const status = (err as { status?: number })?.status;
     if (status === 429 || status === 502 || status === 503 || status === 504) return true;
-    return /fetch failed|ECONNRESET|ETIMEDOUT|socket hang up|aborted|502|503|504/i.test(msg);
+    return /fetch failed|ECONNRESET|ConnectionClosed|ETIMEDOUT|socket hang up|aborted|502|503|504/i.test(msg);
   };
 
   const invokeWithRetry = async (payloadMsgs: HarnessMessage[]): Promise<HarnessStepResult> => {
@@ -1676,8 +1671,12 @@ export async function callHarnessStep(params: {
   } catch (err) {
     const status = (err as { status?: number })?.status;
     if (messagesContainImages(messages) && (status === 400 || status === 422)) {
-      return await invokeWithRetry(stripImagesFromHarnessMessages(messages));
+      try {
+        return await invokeWithRetry(stripImagesFromHarnessMessages(messages));
+      } catch (retryErr) {
+        throw wrapFriendlyAiError(retryErr, endpoint);
+      }
     }
-    throw err;
+    throw wrapFriendlyAiError(err, endpoint);
   }
 }

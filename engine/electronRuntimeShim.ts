@@ -1,6 +1,7 @@
 import { EventEmitter } from 'node:events';
 import os from 'node:os';
 import path from 'node:path';
+import { fetchWithSystemProxy } from '../electron/systemProxy';
 
 /**
  * Platform-independent Electron runtime shim backed by Tauri v2 Native Webview Host
@@ -9,13 +10,16 @@ import path from 'node:path';
 
 const HOST_PORT = Number(process.env.CUC_HOST_PORT || 0);
 const AUTH_TOKEN = process.env.CUC_AUTH_TOKEN || '';
-const USER_DATA_DIR =
-  process.env.CUC_USER_DATA_DIR ||
-  (process.platform === 'darwin'
-    ? path.join(os.homedir(), 'Library', 'Application Support', 'cuc robot AI版')
-    : process.platform === 'win32'
-      ? path.join(process.env.APPDATA || os.homedir(), 'cuc robot AI版')
-      : path.join(os.homedir(), '.config', 'cuc-robot-ai'));
+function resolveUserDataDir(): string {
+  return (
+    process.env.CUC_USER_DATA_DIR ||
+    (process.platform === 'darwin'
+      ? path.join(os.homedir(), 'Library', 'Application Support', 'cuc robot AI版')
+      : process.platform === 'win32'
+        ? path.join(process.env.APPDATA || os.homedir(), 'cuc robot AI版')
+        : path.join(os.homedir(), '.config', 'cuc-robot-ai'))
+  );
+}
 const RESOURCE_DIR = process.env.CUC_RESOURCE_DIR || process.cwd();
 
 type EventBroadcaster = (channel: string, payload: unknown) => void;
@@ -190,7 +194,7 @@ class ShimSession {
         if (cookieStr) headers.set('Cookie', cookieStr);
       }
     }
-    return fetch(input, { ...init, headers });
+    return fetchWithSystemProxy(input, { ...init, headers });
   }
 }
 
@@ -282,6 +286,11 @@ class NativeWebContents extends EventEmitter {
         visible: this.lastVisible,
       })
         .then(() => {
+          if (this.destroyed) {
+            // Closed while /webview/ensure was still in flight -> tear down native webview immediately
+            void hostCall('/webview/close', { id: this.webviewId }).catch(() => {});
+            return;
+          }
           this.ensured = true;
           this.startStatePoller();
         })
@@ -417,52 +426,54 @@ class NativeWebContents extends EventEmitter {
     await this.ensureCreated();
     this.cachedLoading = true;
     this.emit('did-start-loading');
-    await hostCall('/webview/navigate', { id: this.webviewId, url: targetUrl });
+    try {
+      await hostCall('/webview/navigate', { id: this.webviewId, url: targetUrl });
 
-    // Wait cleanly for native webview navigation to settle (up to 16s, with fast DOM-ready exit after 2.2s
-    // so heavy ad/video trackers on news sites don't stall navigation after content is already loaded)
-    const started = Date.now();
-    let sawLoadOrUrl = false;
-    let lastDomCheck = 0;
-    const prevUrlBeforeNav = this.cachedUrl;
-    while (!this.destroyed && Date.now() - started < 16_000) {
-      await new Promise((r) => setTimeout(r, 180));
-      try {
-        await this.syncStateFromHost();
-        const elapsed = Date.now() - started;
-        if (!this.cachedLoading) {
-          if (this.cachedUrl && this.cachedUrl !== 'about:blank') {
-            if (sawLoadOrUrl || this.cachedUrl !== prevUrlBeforeNav || elapsed >= 600) {
+      // Wait cleanly for native webview navigation to settle (up to 16s, with fast DOM-ready exit after 2.2s
+      // so heavy ad/video trackers on news sites don't stall navigation after content is already loaded)
+      const started = Date.now();
+      let sawLoadOrUrl = false;
+      let lastDomCheck = 0;
+      const prevUrlBeforeNav = this.cachedUrl;
+      while (!this.destroyed && Date.now() - started < 16_000) {
+        await new Promise((r) => setTimeout(r, 180));
+        try {
+          await this.syncStateFromHost();
+          const elapsed = Date.now() - started;
+          if (!this.cachedLoading) {
+            if (this.cachedUrl && this.cachedUrl !== 'about:blank') {
+              if (sawLoadOrUrl || this.cachedUrl !== prevUrlBeforeNav || elapsed >= 600) {
+                break;
+              }
+            }
+            continue;
+          }
+          sawLoadOrUrl = true;
+          if (elapsed >= 2200 && elapsed - lastDomCheck >= 900) {
+            lastDomCheck = elapsed;
+            const ready = await hostCall<{ ok: boolean; value?: { rs: string; len: number } }>(
+              '/webview/eval',
+              {
+                id: this.webviewId,
+                script: `({ rs: document.readyState, len: (document.body?.innerText || '').trim().length })`,
+                timeoutMs: 1800,
+              }
+            ).catch(() => null);
+            const rs = ready?.value?.rs || '';
+            const len = Number(ready?.value?.len || 0);
+            if (rs === 'complete' || (elapsed >= 3500 && rs === 'interactive' && len >= 200)) {
               break;
             }
           }
-          continue;
+        } catch {
+          break;
         }
-        sawLoadOrUrl = true;
-        if (elapsed >= 2200 && elapsed - lastDomCheck >= 900) {
-          lastDomCheck = elapsed;
-          const ready = await hostCall<{ ok: boolean; value?: { rs: string; len: number } }>(
-            '/webview/eval',
-            {
-              id: this.webviewId,
-              script: `({ rs: document.readyState, len: (document.body?.innerText || '').trim().length })`,
-              timeoutMs: 1800,
-            }
-          ).catch(() => null);
-          const rs = ready?.value?.rs || '';
-          const len = Number(ready?.value?.len || 0);
-          if (rs === 'complete' || (elapsed >= 3500 && rs === 'interactive' && len >= 200)) {
-            break;
-          }
-        }
-      } catch {
-        break;
       }
+    } finally {
+      this.cachedLoading = false;
+      this.emit('did-stop-loading');
+      this.emit('did-finish-load');
     }
-
-    this.cachedLoading = false;
-    this.emit('did-stop-loading');
-    this.emit('did-finish-load');
   }
 
   async executeJavaScript<T = unknown>(code: string, _userGesture?: boolean): Promise<T> {
@@ -719,7 +730,7 @@ export class BrowserWindow extends EventEmitter {
 // =============================================================================
 export const app = {
   getPath: (name: string): string => {
-    if (name === 'userData') return USER_DATA_DIR;
+    if (name === 'userData') return resolveUserDataDir();
     return os.tmpdir();
   },
   getAppPath: (): string => RESOURCE_DIR,
