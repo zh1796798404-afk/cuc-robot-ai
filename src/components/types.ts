@@ -164,35 +164,35 @@ export function getPluginExecutionBadge(
 
   if (listTier === 'http_fast') {
     if (hasDetail && detailTier === 'http_fast') {
-      return { label: '全链路 L1 极速', color: 'cyan' };
+      return { label: '极速直采', color: 'cyan' };
     }
     if (hasDetail && detailTier === 'browser_real') {
-      return { label: 'L1 列表 + L3 正文', color: 'blue' };
+      return { label: '极速列表 · 浏览器正文', color: 'blue' };
     }
-    return { label: 'L1 极速直采', color: 'cyan' };
+    return { label: '极速直采', color: 'cyan' };
   }
 
   if (listTier === 'browser_real') {
     if (hasDetail && detailTier === 'http_fast') {
-      return { label: 'L3 浏览 + L1 正文', color: 'blue' };
+      return { label: '浏览器 · 极速正文', color: 'blue' };
     }
-    return { label: 'L3 真实浏览器', color: 'grey' };
+    return { label: '真实浏览器', color: 'grey' };
   }
 
   if (hasDetail && detailTier === 'http_fast') {
-    return { label: '自动分层 · L1 正文', color: 'blue' };
+    return { label: '智能极速正文', color: 'blue' };
   }
-  return { label: '自适应分层', color: 'grey' };
+  return { label: '智能自适应', color: 'grey' };
 }
 
 export function getActiveTierBadge(
   tier?: 'http_fast' | 'browser_real'
 ): ExecutionTierBadge | null {
   if (tier === 'http_fast') {
-    return { label: 'L1 极速', color: 'cyan' };
+    return { label: '极速模式', color: 'cyan' };
   }
   if (tier === 'browser_real') {
-    return { label: 'L3 浏览器', color: 'grey' };
+    return { label: '浏览器模式', color: 'grey' };
   }
   return null;
 }

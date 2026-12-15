@@ -124,6 +124,16 @@ export function extractDateFromUrl(url?: string): NormalizedDateResult | null {
       return { formatted: `${y}-${pad2(m)}-${pad2(d)}`, precision: 3 };
     }
   }
+  // /YYYY/MMDD/ (common in Chinese university/gov CMS & blogs, e.g. /2023/0726/...)
+  const yearMdMatch = s.match(/(?:^|[^0-9])(20[0-3]\d)[/_-](1[0-2]|0[1-9])(3[01]|[12]\d|0[1-9])(?:[^0-9]|$)/);
+  if (yearMdMatch) {
+    const y = Number(yearMdMatch[1]);
+    const m = Number(yearMdMatch[2]);
+    const d = Number(yearMdMatch[3]);
+    if (isValidYmd(y, m, d)) {
+      return { formatted: `${y}-${pad2(m)}-${pad2(d)}`, precision: 3 };
+    }
+  }
   // /YYYYMMDD/ or storyYYYYMMDD
   const compactMatch = s.match(/(?:^|[^0-9])(20[0-3]\d)(1[0-2]|0[1-9])(3[01]|[12]\d|0[1-9])(?:[^0-9]|$)/);
   if (compactMatch) {
@@ -141,7 +151,8 @@ export function extractDateFromUrl(url?: string): NormalizedDateResult | null {
  * Parse and normalize any raw date/time string into unified local YYYY-MM-DD[ HH:mm[:ss]] format.
  */
 export function normalizeDateTime(raw?: string, nowInput?: Date): NormalizedDateResult {
-  const original = String(raw || '').replace(/\s+/g, ' ').trim();
+  const rawStr = String(raw || '');
+  const original = rawStr.replace(/\s+/g, ' ').trim();
   if (!original) return { formatted: '', precision: 0 };
 
   const now = nowInput || new Date();
@@ -295,43 +306,43 @@ export function normalizeDateTime(raw?: string, nowInput?: Date): NormalizedDate
     return { formatted: formatLocal(now, 5), precision: 5 };
   }
 
-  const relSec = s.match(/(\d+)\s*(?:秒钟?前|sec(?:ond)?s?\s*ago|\bs\s*ago)/i);
+  const relSec = s.match(/(?:^|\b)(\d+)\s*(?:秒钟?前|sec(?:ond)?s?\s*ago|s\s*ago\b)/i);
   if (relSec) {
     const dt = new Date(now.getTime() - Number(relSec[1]) * 1000);
     return { formatted: formatLocal(dt, 5), precision: 5 };
   }
 
-  const relMin = s.match(/(\d+)\s*(?:分钟前|分前|min(?:ute)?s?\s*ago|\bm\s*ago)/i);
+  const relMin = s.match(/(?:^|\b)(\d+)\s*(?:分钟前|分前|min(?:ute)?s?\s*ago|m\s*ago\b)/i);
   if (relMin) {
     const dt = new Date(now.getTime() - Number(relMin[1]) * 60_000);
     return { formatted: formatLocal(dt, 4), precision: 4 };
   }
 
-  const relHour = s.match(/(\d+)\s*(?:个?小时前|小時前|hr?s?\s*ago|hours?\s*ago)/i);
+  const relHour = s.match(/(?:^|\b)(\d+)\s*(?:个?小时前|小時前|hr?s?\s*ago\b|hours?\s*ago\b|h\s*ago\b)/i);
   if (relHour) {
     const dt = new Date(now.getTime() - Number(relHour[1]) * 3_600_000);
     return { formatted: formatLocal(dt, 4), precision: 4 };
   }
 
-  const relDay = s.match(/(\d+)\s*(?:天前|日前|days?\s*ago)/i);
+  const relDay = s.match(/(?:^|\b)(\d+)\s*(?:天前|日前|days?\s*ago\b|d\s*ago\b)/i);
   if (relDay) {
     const dt = new Date(now.getFullYear(), now.getMonth(), now.getDate() - Number(relDay[1]));
     return { formatted: formatLocal(dt, 3), precision: 3 };
   }
 
-  const relWeek = s.match(/(\d+)\s*(?:个?周前|週前|星期前|weeks?\s*ago)/i);
+  const relWeek = s.match(/(?:^|\b)(\d+)\s*(?:个?周前|週前|星期前|weeks?\s*ago\b|w\s*ago\b)/i);
   if (relWeek) {
     const dt = new Date(now.getFullYear(), now.getMonth(), now.getDate() - Number(relWeek[1]) * 7);
     return { formatted: formatLocal(dt, 3), precision: 3 };
   }
 
-  const relMonth = s.match(/(\d+)\s*(?:[个個]?月前|months?\s*ago)/i);
+  const relMonth = s.match(/(?:^|\b)(\d+)\s*(?:[个個]?月前|months?\s*ago\b|mos?\s*ago\b)/i);
   if (relMonth) {
     const dt = new Date(now.getFullYear(), now.getMonth() - Number(relMonth[1]), 1);
     return { formatted: formatLocal(dt, 2), precision: 2 };
   }
 
-  const relYear = s.match(/(\d+)\s*(?:年前|years?\s*ago)/i);
+  const relYear = s.match(/(?:^|\b)(\d+)\s*(?:年前|years?\s*ago\b|yr?s?\s*ago\b)/i);
   if (relYear) {
     const y = now.getFullYear() - Number(relYear[1]);
     if (y >= 1990 && y <= 2100) return { formatted: String(y), precision: 1 };
@@ -385,8 +396,10 @@ export function normalizeDateTime(raw?: string, nowInput?: Date): NormalizedDate
     return { formatted: yMatch[1], precision: 1 };
   }
 
-  // 10. Clock-only time (e.g. "18:30" or "09:15:20" on today's newsfeed)
-  const clockOnly = s.match(/^(\d{1,2}):(\d{2})(?::(\d{2}))?$/);
+  // 10. Clock-only time (e.g. "18:30", "09:15:20", or multiline "12:01\n新闻标题" on today's newsfeed)
+  const firstLine = rawStr.split(/\r?\n/)[0]?.trim() || s;
+  const clockSource = /^\d{1,2}:\d{2}(?::\d{2})?$/.test(firstLine) ? firstLine : s;
+  const clockOnly = clockSource.match(/^(\d{1,2}):(\d{2})(?::(\d{2}))?$/);
   if (clockOnly) {
     const hh = Number(clockOnly[1]);
     const mm = Number(clockOnly[2]);

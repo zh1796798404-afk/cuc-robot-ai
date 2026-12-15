@@ -17,6 +17,7 @@ import {
   IconUndo,
   IconListView,
   IconArticle,
+  IconEdit2Stroked,
 } from '@douyinfe/semi-icons';
 import type { ColumnDef } from '@shared/types';
 import { isDateColumnDef } from '@shared/dateNormalizer';
@@ -282,6 +283,7 @@ export const ResultDataPane: React.FC<ResultDataPaneProps> = ({
 }) => {
   const [viewMode, setViewMode] = useState<'table' | 'markdown'>('table');
   const [searchQuery, setSearchQuery] = useState('');
+  const [refineOpen, setRefineOpen] = useState(false);
   const [refineInput, setRefineInput] = useState('');
   const [isRefining, setIsRefining] = useState(false);
 
@@ -534,15 +536,26 @@ export const ResultDataPane: React.FC<ResultDataPaneProps> = ({
         {compactHeader ? (
           <div className="min-w-0 flex items-center gap-2">
             {viewMode === 'table' && activeRows.length > 0 ? (
-              <Input
-                size="small"
-                prefix={<IconSearch />}
-                showClear
-                value={searchQuery}
-                onChange={(val) => setSearchQuery(val)}
-                placeholder="筛选表格内容"
-                style={{ width: 200 }}
-              />
+              <>
+                <Input
+                  size="small"
+                  prefix={<IconSearch />}
+                  showClear
+                  value={searchQuery}
+                  onChange={(val) => setSearchQuery(val)}
+                  placeholder="筛选表格内容"
+                  style={{ width: 196 }}
+                />
+                <Button
+                  size="small"
+                  theme={refineOpen || isRefined ? 'light' : 'borderless'}
+                  type={refineOpen || isRefined ? 'primary' : 'tertiary'}
+                  icon={<IconEdit2Stroked size="small" />}
+                  onClick={() => setRefineOpen((prev) => !prev)}
+                >
+                  AI 清洗
+                </Button>
+              </>
             ) : (
               <span className="text-[12px] text-[rgba(28,31,35,0.55)]">
                 {snapshot.article ? '文章正文预览' : '列表 Markdown 预览'}
@@ -607,10 +620,10 @@ export const ResultDataPane: React.FC<ResultDataPaneProps> = ({
       {/* Content Body */}
       {viewMode === 'table' ? (
         <div className="flex-1 min-h-0 flex flex-col overflow-hidden">
-          {/* Compact AI Data Refinement Bar */}
-          {activeRows.length > 0 && (
+          {/* On-demand AI Data Refinement Bar (collapsed by default for a calmer, cleaner table) */}
+          {activeRows.length > 0 && (refineOpen || isRefined) && (
             <div
-              className="shrink-0 px-5 py-2.5 bg-white flex flex-wrap items-center gap-2"
+              className="shrink-0 px-4 py-2 bg-[#fcfcfd] flex flex-wrap items-center gap-2 animate-subtle-in"
               style={{ borderBottom: '1px solid var(--semi-color-border, rgba(28,31,35,0.08))' }}
             >
               <form onSubmit={handleRefineSubmit} className="flex-1 min-w-[260px] flex items-center gap-2">

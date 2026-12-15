@@ -194,15 +194,6 @@ export const PluginCenterView: React.FC<PluginCenterViewProps> = ({
                               加入定时
                             </Button>
                           )}
-                          <Button
-                            size="small"
-                            theme="borderless"
-                            type="tertiary"
-                            icon={<IconCopy size="small" />}
-                            onClick={() => onCopyPluginJson(plugin)}
-                          >
-                            复制分享口令
-                          </Button>
                         </div>
 
                         <Dropdown
@@ -211,6 +202,19 @@ export const PluginCenterView: React.FC<PluginCenterViewProps> = ({
                           render={
                             <Dropdown.Menu>
                               <Dropdown.Item
+                                icon={<IconCopy />}
+                                onClick={() => onCopyPluginJson(plugin)}
+                              >
+                                复制分享口令
+                              </Dropdown.Item>
+                              <Dropdown.Item
+                                icon={<IconExport />}
+                                onClick={() => onExportPluginFile(plugin)}
+                              >
+                                导出 .whplugin.json 文件
+                              </Dropdown.Item>
+                              <Dropdown.Divider />
+                              <Dropdown.Item
                                 icon={<IconLink />}
                                 onClick={() => {
                                   setCustomUrlCardId(plugin.id);
@@ -218,12 +222,6 @@ export const PluginCenterView: React.FC<PluginCenterViewProps> = ({
                                 }}
                               >
                                 指定网址运行
-                              </Dropdown.Item>
-                              <Dropdown.Item
-                                icon={<IconExport />}
-                                onClick={() => onExportPluginFile(plugin)}
-                              >
-                                导出 .whplugin.json 文件
                               </Dropdown.Item>
                               <Dropdown.Item
                                 icon={<IconCode />}
@@ -327,14 +325,6 @@ export const PluginCenterView: React.FC<PluginCenterViewProps> = ({
                           title={workflowHighlights.join(' · ')}
                         >
                           自动化：{workflowHighlights.join(' · ')}
-                        </div>
-                      )}
-                      {plugin.execution?.benchmarkNote && (
-                        <div
-                          className="truncate text-[11.5px] text-[rgba(28,31,35,0.48)]"
-                          title={plugin.execution.benchmarkNote}
-                        >
-                          {plugin.execution.benchmarkNote}
                         </div>
                       )}
                     </div>

@@ -10,8 +10,6 @@ import {
   IconGlobeStroke,
   IconLink,
   IconLock,
-  IconMinus,
-  IconPlus,
   IconRefresh,
 } from '@douyinfe/semi-icons';
 import type {
@@ -53,6 +51,8 @@ interface BrowserStagePaneProps {
 
 const QUICK_SITES = [
   { label: '联合早报', url: 'https://www.zaobao.com/realtime' },
+  { label: '澎湃新闻', url: 'https://www.thepaper.cn/' },
+  { label: 'BBC News', url: 'https://www.bbc.com/news' },
   { label: '小红书', url: 'https://www.xiaohongshu.com/explore' },
   { label: '微博热搜', url: 'https://s.weibo.com/top/summary' },
 ] as const;
@@ -188,11 +188,6 @@ export const BrowserStagePane: React.FC<BrowserStagePaneProps> = ({
   const isHttps = hasRealPage && /^https:\/\//i.test(effectiveUrl);
   const zoomPercent = Math.round((browserState.zoomFactor || 1) * 100);
   const canOperatePage = isChromeMode ? isChromeConnected && hasRealPage : hasRealPage;
-
-  const adjustZoomStep = (deltaPercent: number) => {
-    const next = Math.min(200, Math.max(50, zoomPercent + deltaPercent));
-    onSetZoom(next / 100);
-  };
 
   // Chrome Extension Mode - Disconnected: Clean 3-Step Onboarding Card
   if (isChromeMode && !isChromeConnected) {
@@ -346,9 +341,12 @@ export const BrowserStagePane: React.FC<BrowserStagePaneProps> = ({
     );
   }
 
+  const showBrowserToolbar = isChromeMode || hasRealPage;
+
   return (
     <div className="flex-1 min-w-0 min-h-0 flex flex-col bg-white overflow-hidden">
-      {/* Minimal 42px Browser Address Bar (tooltips open upward to avoid native view occlusion) */}
+      {/* Minimal 42px Browser Address Bar (hidden on blank embedded home to avoid duplicate URL inputs) */}
+      {showBrowserToolbar && (
       <div
         className="h-[42px] shrink-0 bg-white px-2.5 flex items-center gap-1"
         style={{ borderBottom: '1px solid var(--semi-color-border, rgba(28, 31, 35, 0.08))' }}
@@ -421,55 +419,27 @@ export const BrowserStagePane: React.FC<BrowserStagePaneProps> = ({
           />
         </form>
 
-        {/* Stepless Browser Zoom Control (Embedded Browser only; clean Safari-style bar) */}
+        {/* Compact Stepless Browser Zoom Control (Embedded Browser only) */}
         {!isChromeMode && (
           <div
-            className={`shrink-0 inline-flex items-center gap-1 rounded-[5px] bg-[#f4f5f5] px-1 h-[26px] ${
-              canOperatePage ? '' : 'opacity-45 pointer-events-none'
-            }`}
+            className="shrink-0 inline-flex items-center gap-1.5 rounded-[5px] bg-[#f4f5f5] px-2 h-[26px]"
             style={{ border: '1px solid rgba(28, 31, 35, 0.06)' }}
           >
-            <Tooltip content="缩小 10% (Cmd -)" position="top">
-              <button
-                type="button"
-                onClick={() => adjustZoomStep(-10)}
-                disabled={!canOperatePage || zoomPercent <= 50}
-                aria-label="缩小网页"
-                className="h-5 w-5 inline-flex items-center justify-center rounded-[3px] text-[rgba(28,31,35,0.68)] hover:bg-[rgba(28,31,35,0.08)] disabled:opacity-35 cursor-pointer bg-transparent border-0 p-0"
-              >
-                <IconMinus size="extra-small" />
-              </button>
-            </Tooltip>
-
             <input
               type="range"
               min={50}
               max={200}
               step={1}
               value={zoomPercent}
-              disabled={!canOperatePage}
               onChange={(e) => onSetZoom(Number(e.target.value) / 100)}
               aria-label="网页缩放比例"
-              className="w-[54px] h-[3px] accent-[#0064fa] cursor-pointer"
+              title="无极缩放网页（支持 Cmd +/-）"
+              className="w-[58px] h-[3px] accent-[#0064fa] cursor-pointer"
             />
-
-            <Tooltip content="放大 10% (Cmd +)" position="top">
-              <button
-                type="button"
-                onClick={() => adjustZoomStep(10)}
-                disabled={!canOperatePage || zoomPercent >= 200}
-                aria-label="放大网页"
-                className="h-5 w-5 inline-flex items-center justify-center rounded-[3px] text-[rgba(28,31,35,0.68)] hover:bg-[rgba(28,31,35,0.08)] disabled:opacity-35 cursor-pointer bg-transparent border-0 p-0"
-              >
-                <IconPlus size="extra-small" />
-              </button>
-            </Tooltip>
-
-            <Tooltip content="点击重置为 100% (Cmd 0)" position="top">
+            <Tooltip content="点击重置 100%（Cmd 0 / Cmd ±）" position="top">
               <button
                 type="button"
                 onClick={() => onSetZoom(1.0)}
-                disabled={!canOperatePage}
                 className={`min-w-[36px] h-5 px-1 rounded-[3px] text-[11px] font-mono-code tabular-nums cursor-pointer bg-transparent border-0 ${
                   zoomPercent === 100
                     ? 'text-[rgba(28,31,35,0.62)] hover:bg-[rgba(28,31,35,0.06)]'
@@ -495,6 +465,7 @@ export const BrowserStagePane: React.FC<BrowserStagePaneProps> = ({
           </Button>
         )}
       </div>
+      )}
 
       {/* Region Capture Active Instruction Bar */}
       {canOperatePage && regionCaptureActive && (
@@ -718,13 +689,13 @@ export const BrowserStagePane: React.FC<BrowserStagePaneProps> = ({
         </div>
       ) : !hasRealPage ? (
         <div className="flex-1 min-h-0 flex flex-col items-center justify-center px-8 bg-[#fafafa]">
-          <div className="w-full max-w-[500px] space-y-5">
-            <div className="text-center space-y-1.5">
-              <div className="text-[17px] font-semibold tracking-[-0.01em] text-[#1c1f23]">
-                打开目标网页，或在右侧直接告诉 AI 采集需求
+          <div className="w-full max-w-[540px] space-y-6 animate-subtle-in">
+            <div className="text-center space-y-2">
+              <div className="text-[19px] font-semibold tracking-[-0.015em] text-[#1c1f23]">
+                粘贴网址，或在右侧直接告诉 AI 采什么
               </div>
-              <div className="text-[13px] text-[rgba(28,31,35,0.55)]">
-                内置真实浏览器保留登录态，支持网页框选与零 Token 插件复用
+              <div className="text-[13px] text-[rgba(28,31,35,0.54)]">
+                支持中英文任意网页、自动登录协助与 0-Token 插件一键复用
               </div>
             </div>
 
@@ -741,7 +712,7 @@ export const BrowserStagePane: React.FC<BrowserStagePaneProps> = ({
                 value={launchUrl}
                 onChange={(val) => setLaunchUrl(val)}
                 onEnterPress={triggerLaunchNavigate}
-                placeholder="输入网址，例如 https://www.zaobao.com/realtime"
+                placeholder="输入任意网址，例如 https://www.zaobao.com/realtime"
                 style={{ flex: 1, backgroundColor: '#ffffff' }}
               />
               <Button
@@ -751,23 +722,57 @@ export const BrowserStagePane: React.FC<BrowserStagePaneProps> = ({
                 type="primary"
                 disabled={!launchUrl.trim()}
               >
-                打开
+                打开网页
               </Button>
             </form>
 
-            <div className="flex items-center justify-center gap-2 text-[12.5px] text-[rgba(28,31,35,0.55)]">
-              <span>快速进入</span>
-              <span className="text-[rgba(28,31,35,0.2)]">|</span>
+            <div className="flex flex-wrap items-center justify-center gap-1.5 text-[12.5px] text-[rgba(28,31,35,0.52)]">
+              <span className="mr-1">快捷体验</span>
               {QUICK_SITES.map((site) => (
                 <button
                   key={site.url}
                   type="button"
                   onClick={() => onNavigate(site.url)}
-                  className="rounded-[5px] px-2.5 py-1 text-[12.5px] text-[#1c1f23] hover:bg-[#ebf3ff] hover:text-[#0064fa] transition-colors cursor-pointer"
+                  className="rounded-full px-3 py-1 text-[12px] text-[#1c1f23] bg-white hover:bg-[#ebf3ff] hover:text-[#0064fa] transition-colors cursor-pointer"
+                  style={{ border: '1px solid rgba(28, 31, 35, 0.08)' }}
                 >
                   {site.label}
                 </button>
               ))}
+            </div>
+
+            {/* Minimal 3-step novice guide strip */}
+            <div
+              className="pt-4 grid grid-cols-3 gap-3 text-center"
+              style={{ borderTop: '1px solid rgba(28, 31, 35, 0.07)' }}
+            >
+              <div className="space-y-1">
+                <div className="inline-flex h-5 w-5 items-center justify-center rounded-full bg-[#ebf3ff] text-[11px] font-semibold text-[#0064fa]">
+                  1
+                </div>
+                <div className="text-[12px] font-medium text-[#1c1f23]">打开或发指令</div>
+                <div className="text-[11px] text-[rgba(28,31,35,0.48)]">
+                  贴网址，或直接跟 AI 说需求
+                </div>
+              </div>
+              <div className="space-y-1">
+                <div className="inline-flex h-5 w-5 items-center justify-center rounded-full bg-[#ebf3ff] text-[11px] font-semibold text-[#0064fa]">
+                  2
+                </div>
+                <div className="text-[12px] font-medium text-[#1c1f23]">自动抓表与正文</div>
+                <div className="text-[11px] text-[rgba(28,31,35,0.48)]">
+                  遇扫码暂停等你，时间自动统一
+                </div>
+              </div>
+              <div className="space-y-1">
+                <div className="inline-flex h-5 w-5 items-center justify-center rounded-full bg-[#effaf0] text-[11px] font-semibold text-[#2b8a3e]">
+                  3
+                </div>
+                <div className="text-[12px] font-medium text-[#1c1f23]">沉淀 0-Token 插件</div>
+                <div className="text-[11px] text-[rgba(28,31,35,0.48)]">
+                  分享给别人或加入定时并行跑
+                </div>
+              </div>
             </div>
           </div>
         </div>

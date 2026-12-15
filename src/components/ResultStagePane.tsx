@@ -266,9 +266,20 @@ export const ResultStagePane: React.FC<ResultStagePaneProps> = ({
     snapshot && (snapshot.mode === 'plugin' || snapshot.tokenUsage.totalTokens === 0)
   );
   const activeTierBadge = getActiveTierBadge(snapshot?.activeTier);
-  const canEnrichDetail = Boolean(
-    snapshot && activeRows.length > 0 && activeColumns.length > 0
-  );
+  const needsDetailEnrich = useMemo(() => {
+    if (!snapshot || activeRows.length === 0 || activeColumns.length === 0) return false;
+    const { linkColumnKeys } = detectLinkColumn(activeColumns, activeRows);
+    if (linkColumnKeys.size === 0) return false;
+    const contentCol = activeColumns.find((c) => {
+      const k = c.key.toLowerCase();
+      if (/^(title|headline|name|subject)$/i.test(k) || /标题/.test(c.label)) return false;
+      return k === 'content' || k === 'detailcontent' || k === 'detail_content' || c.label.includes('正文');
+    });
+    if (!contentCol) return true;
+    // Show "补抓正文" only when at least one row with a link still lacks detail content
+    return activeRows.some((r) => String(r[contentCol.key] ?? '').trim().length === 0);
+  }, [snapshot, activeRows, activeColumns]);
+  const canEnrichDetail = needsDetailEnrich;
   const isSnapshotRunning = Boolean(snapshot && snapshot.runId === runningRunId);
 
   const handleOpenEnrichModal = () => {
@@ -582,23 +593,23 @@ export const ResultStagePane: React.FC<ResultStagePaneProps> = ({
                   </Tag>
                 )}
                 {isZeroToken ? (
-                  <Tag size="small" color="green" type="light" style={{ flexShrink: 0 }}>
-                    0 Token
-                  </Tag>
-                ) : (
-                  <Tag size="small" color="blue" type="light" style={{ flexShrink: 0 }}>
-                    AI · {snapshot.tokenUsage.totalTokens.toLocaleString()}
-                  </Tag>
-                )}
-                {activeTierBadge && (
-                  <Tag
-                    size="small"
-                    color={activeTierBadge.color}
-                    type="light"
-                    style={{ flexShrink: 0 }}
+                  <Tooltip
+                    content={activeTierBadge ? `执行方式：${activeTierBadge.label}` : '本地声明式规则零 Token 运行'}
+                    position="bottom"
                   >
-                    {activeTierBadge.label}
-                  </Tag>
+                    <Tag size="small" color="green" type="light" style={{ flexShrink: 0 }}>
+                      0 Token
+                    </Tag>
+                  </Tooltip>
+                ) : (
+                  <Tooltip
+                    content={activeTierBadge ? `执行方式：${activeTierBadge.label}` : '由 AI 辅助采集'}
+                    position="bottom"
+                  >
+                    <Tag size="small" color="blue" type="light" style={{ flexShrink: 0 }}>
+                      AI · {snapshot.tokenUsage.totalTokens.toLocaleString()}
+                    </Tag>
+                  </Tooltip>
                 )}
               </>
             )}
@@ -614,7 +625,7 @@ export const ResultStagePane: React.FC<ResultStagePaneProps> = ({
                 disabled={isLiveActive}
                 onClick={handleOpenEnrichModal}
               >
-                抓取详情正文
+                补抓正文
               </Button>
             )}
 

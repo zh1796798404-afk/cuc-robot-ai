@@ -1,6 +1,6 @@
-import React from 'react';
-import { Button, Radio, RadioGroup, Tooltip } from '@douyinfe/semi-ui-19';
-import { IconSetting } from '@douyinfe/semi-icons';
+import React, { useEffect, useState } from 'react';
+import { Button, Dropdown, Radio, RadioGroup, Tooltip } from '@douyinfe/semi-ui-19';
+import { IconChevronDown, IconSetting, IconTick } from '@douyinfe/semi-icons';
 import type { BrowserEngineMode, HarvestStatus } from '@shared/types';
 import type { MainView } from './types';
 
@@ -37,6 +37,12 @@ export const TopBar: React.FC<TopBarProps> = ({
   onOpenSettings,
   disableDrag = false,
 }) => {
+  const [engineMenuOpen, setEngineMenuOpen] = useState(false);
+
+  useEffect(() => {
+    setEngineMenuOpen(false);
+  }, [activeView]);
+
   return (
     <header
       className={`h-[46px] shrink-0 bg-white pl-[80px] pr-3.5 flex items-center justify-between gap-3 select-none ${
@@ -98,31 +104,99 @@ export const TopBar: React.FC<TopBarProps> = ({
         </RadioGroup>
       </div>
 
-      {/* Right: Dual Browser Engine Switcher + Restrained History & Settings Icons */}
+      {/* Right: Single Serene Browser Engine Status Menu + Settings Icon */}
       <div className="flex items-center gap-2 app-no-drag shrink-0">
-        <RadioGroup
-          type="button"
-          buttonSize="small"
-          value={engineMode}
-          onChange={(e) => onChangeEngineMode(e.target.value as BrowserEngineMode)}
+        <Dropdown
+          trigger="custom"
+          visible={engineMenuOpen}
+          onClickOutSide={() => setEngineMenuOpen(false)}
+          position="bottomRight"
+          render={
+            <Dropdown.Menu style={{ minWidth: 236 }}>
+              <Dropdown.Item
+                onClick={() => {
+                  setEngineMenuOpen(false);
+                  onChangeEngineMode('embedded');
+                }}
+              >
+                <div className="flex items-start justify-between gap-3 py-0.5 w-full">
+                  <div className="min-w-0">
+                    <div className="text-[12.5px] font-medium text-[#1c1f23]">
+                      内置浏览器（推荐）
+                    </div>
+                    <div className="text-[11px] text-[rgba(28,31,35,0.5)]">
+                      开箱即用，遇强风控自动切本机浏览器
+                    </div>
+                  </div>
+                  {engineMode === 'embedded' && (
+                    <IconTick size="small" style={{ color: '#0064fa', marginTop: 2, flexShrink: 0 }} />
+                  )}
+                </div>
+              </Dropdown.Item>
+              <Dropdown.Item
+                onClick={() => {
+                  setEngineMenuOpen(false);
+                  onChangeEngineMode('chrome_extension');
+                }}
+              >
+                <div className="flex items-start justify-between gap-3 py-0.5 w-full">
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-1.5 text-[12.5px] font-medium text-[#1c1f23]">
+                      <span>本机 Chrome / Edge</span>
+                      <span
+                        className="h-1.5 w-1.5 rounded-full shrink-0"
+                        style={{
+                          backgroundColor: chromeConnected
+                            ? '#3bb346'
+                            : 'rgba(28, 31, 35, 0.26)',
+                        }}
+                      />
+                    </div>
+                    <div className="text-[11px] text-[rgba(28,31,35,0.5)]">
+                      {chromeConnected
+                        ? '已连接扩展，直接复用本机登录态'
+                        : '点击查看连接引导（支持 Chrome 与 Edge）'}
+                    </div>
+                  </div>
+                  {engineMode === 'chrome_extension' && (
+                    <IconTick size="small" style={{ color: '#0064fa', marginTop: 2, flexShrink: 0 }} />
+                  )}
+                </div>
+              </Dropdown.Item>
+            </Dropdown.Menu>
+          }
         >
-          <Radio value="embedded">
-            <span>内置浏览器</span>
-          </Radio>
-          <Radio value="chrome_extension">
-            <span className="inline-flex items-center gap-1.5">
-              <span>本机 Chrome</span>
+          <Button
+            size="small"
+            theme="light"
+            type="tertiary"
+            onClick={() => setEngineMenuOpen((prev) => !prev)}
+            style={{
+              height: 28,
+              padding: '0 10px',
+              backgroundColor: 'rgba(28, 31, 35, 0.04)',
+              color: '#1c1f23',
+            }}
+          >
+            <span className="inline-flex items-center gap-1.5 text-[12px] font-medium">
               <span
-                className="h-1.5 w-1.5 rounded-full"
+                className="h-1.5 w-1.5 rounded-full shrink-0"
                 style={{
-                  backgroundColor: chromeConnected
-                    ? '#3bb346'
-                    : 'rgba(28, 31, 35, 0.26)',
+                  backgroundColor:
+                    engineMode === 'chrome_extension'
+                      ? chromeConnected
+                        ? '#3bb346'
+                        : '#fc8800'
+                      : chromeConnected
+                        ? '#3bb346'
+                        : '#0064fa',
                 }}
               />
+              <span>{engineMode === 'chrome_extension' ? '本机浏览器' : '内置浏览器'}</span>
+              <IconChevronDown size="extra-small" style={{ color: 'rgba(28, 31, 35, 0.45)' }} />
             </span>
-          </Radio>
-        </RadioGroup>
+          </Button>
+        </Dropdown>
 
         <div className="h-4 w-[1px] bg-[rgba(28,31,35,0.1)]" />
 

@@ -1681,16 +1681,32 @@
       }
     }
 
-    let hasCaptchaSignal = Boolean(
-      document.querySelector(
+    const captchaEls = Array.from(
+      document.querySelectorAll(
         'iframe[src*="recaptcha"], iframe[src*="hcaptcha"], iframe[src*="turnstile"], iframe[src*="captcha"], .g-recaptcha, .h-captcha, .cf-turnstile, #cf-challenge-running'
       )
     );
+    let hasCaptchaSignal = captchaEls.some((el) => {
+      if (el.id === 'cf-challenge-running') return true;
+      if (!isVisible(el)) return false;
+      const r = el.getBoundingClientRect();
+      const isSubstantialWidget = r.width >= 60 && r.height >= 36;
+      const inBlockingOverlay = overlayNodes.some((ov) => ov.contains(el));
+      return isSubstantialWidget && (visibleTextLength < 1500 || inBlockingOverlay);
+    });
+    const captchaTextScope =
+      visibleTextLength < 1500
+        ? (document.title + ' ' + bodyText.slice(0, 1500)).toLowerCase()
+        : (document.title + ' ' + overlayText).toLowerCase();
     for (const kw of captchaKeywords) {
-      if ((document.title + ' ' + bodyText.slice(0, 1500)).toLowerCase().includes(kw.toLowerCase())) {
+      if (captchaTextScope.includes(kw.toLowerCase())) {
         hasCaptchaSignal = true;
         suspiciousKeywords.push(kw);
       }
+    }
+    if (visibleTextLength < 400 && /(?:请稍候|please\s+wait|attention\s+required|access\s+denied)/i.test(document.title || '')) {
+      hasCaptchaSignal = true;
+      suspiciousKeywords.push((document.title || '').trim());
     }
 
     const metaDesc =
@@ -2457,6 +2473,56 @@
 
     applyHighlights(items, '已高亮提取 ' + items.length + ' 项');
 
+    function splitTopLevelSelectors(sel) {
+      const parts = [];
+      let cur = '';
+      let paren = 0;
+      let bracket = 0;
+      let quote = null;
+      for (let i = 0; i < sel.length; i++) {
+        const ch = sel[i];
+        if (quote) {
+          cur += ch;
+          if (ch === quote && sel[i - 1] !== '\\') quote = null;
+          continue;
+        }
+        if (ch === '"' || ch === "'") { quote = ch; cur += ch; }
+        else if (ch === '(') { paren++; cur += ch; }
+        else if (ch === ')') { paren = Math.max(0, paren - 1); cur += ch; }
+        else if (ch === '[') { bracket++; cur += ch; }
+        else if (ch === ']') { bracket = Math.max(0, bracket - 1); cur += ch; }
+        else if (ch === ',' && paren === 0 && bracket === 0) {
+          if (cur.trim()) parts.push(cur.trim());
+          cur = '';
+        } else {
+          cur += ch;
+        }
+      }
+      if (cur.trim()) parts.push(cur.trim());
+      return parts.length > 0 ? parts : [sel];
+    }
+
+    function queryBestFieldElement(scope, sel, attr) {
+      if (!scope || !sel) return null;
+      const mode = typeof attr === 'string' && attr.trim() ? attr.trim() : 'text';
+      const parts = splitTopLevelSelectors(sel);
+      let firstMatched = null;
+      for (const part of parts) {
+        const matches = safeQueryAll(part, scope);
+        if (matches.length === 0) continue;
+        if (!firstMatched) firstMatched = matches[0];
+        const limit = Math.min(matches.length, 12);
+        for (let i = 0; i < limit; i++) {
+          const cand = matches[i];
+          const val = readAttr(cand, mode).trim();
+          if (!val) continue;
+          if (mode === 'href' && (/^javascript:/i.test(val) || val === '#')) continue;
+          return cand;
+        }
+      }
+      return firstMatched;
+    }
+
     const rows = [];
     for (const item of items) {
       const row = {};
@@ -2476,10 +2542,10 @@
             } else if (sub.toLowerCase() === sibTag || sub === ':self') {
               sub = '';
             }
-            target = !sub ? sib : safeQuery(sub, sib);
+            target = !sub ? sib : queryBestFieldElement(sib, sub, field.attr);
           }
         } else {
-          target = safeQuery(sel, item);
+          target = queryBestFieldElement(item, sel, field.attr);
         }
         const rawVal = readAttr(target, field.attr);
         const cleanVal = applyTransform(rawVal, field.transform);

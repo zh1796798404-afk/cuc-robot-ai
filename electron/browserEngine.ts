@@ -578,8 +578,14 @@ export class BrowserEngine {
         return { ok: true };
       }
       if (process.platform === 'win32') {
-        await execFileAsync('cmd', ['/c', 'start', '', 'chrome']);
-        return { ok: true };
+        try {
+          await execFileAsync('cmd', ['/c', 'start', '', 'chrome']);
+          return { ok: true };
+        } catch {
+          // Windows 10/11 universally ships Microsoft Edge (Chromium MV3 compatible with our bridge extension)
+          await execFileAsync('cmd', ['/c', 'start', '', 'msedge']);
+          return { ok: true };
+        }
       }
       await execFileAsync('google-chrome', []);
       return { ok: true };
@@ -1850,34 +1856,72 @@ export class BrowserEngine {
         }
         if (realNodes.length < minGroupCount || realNodes.length > 250) continue;
 
-        const sampleNodes = realNodes.slice(0, 5);
-        const avgTextLen =
-          sampleNodes.reduce((acc, n) => acc + ((n.innerText || '').trim().length), 0) / sampleNodes.length;
-        if (avgTextLen < 12) continue;
+        // Sample evenly across matched nodes instead of only slice(0,5) so sparse table spacers/headers don't skew scoring
+        const sampleCount = Math.min(realNodes.length, 10);
+        const step = Math.max(1, Math.floor(realNodes.length / sampleCount));
+        const sampleNodes = [];
+        for (let idx = 0; idx < realNodes.length && sampleNodes.length < sampleCount; idx += step) {
+          sampleNodes.push(realNodes[idx]);
+        }
 
+        // Skip navigation/header/footer groups (e.g. top nav bars, language switchers, footer links)
+        const chromeNavHits = sampleNodes.filter((n) =>
+          Boolean(n.closest('header, nav, footer, [role="navigation"], [role="banner"], [role="contentinfo"]'))
+        ).length;
+        if (!isInModalOrComment && chromeNavHits >= Math.ceil(sampleNodes.length * 0.6)) {
+          continue;
+        }
+
+        const textLens = sampleNodes.map((n) => ((n.innerText || '').replace(/\\s+/g, ' ').trim().length));
+        const nonEmptyCount = textLens.filter((l) => l >= 12).length;
+        const nonEmptyRatio = nonEmptyCount / Math.max(1, sampleNodes.length);
+        const avgTextLen = textLens.reduce((a, b) => a + b, 0) / Math.max(1, sampleNodes.length);
+        if (avgTextLen < 12 || nonEmptyRatio < 0.45) continue;
+
+        const avgLinksPerItem =
+          sampleNodes.reduce((acc, n) => acc + n.querySelectorAll('a[href]').length, 0) /
+          Math.max(1, sampleNodes.length);
         const hasLinks = sampleNodes.some((n) => n.querySelector('a[href]'));
+        const hasHeading = sampleNodes.some((n) => n.querySelector('h1,h2,h3,h4'));
         const hasRichInner = sampleNodes.some((n) => n.querySelector('h1,h2,h3,h4,p,span,img,td'));
         const avgArea =
           sampleNodes.reduce((acc, n) => {
             const r = n.getBoundingClientRect();
             return acc + Math.min(r.width * r.height, 400000);
-          }, 0) / sampleNodes.length;
+          }, 0) / Math.max(1, sampleNodes.length);
 
-        const score =
-          Math.min(realNodes.length, 40) * 3 +
-          Math.min(avgTextLen, 240) * 0.4 +
+        // Penalize mega-layout section wrappers (e.g. whole columns/blocks containing 10+ links or >900 chars each)
+        const isMegaWrapper = avgTextLen > 900 || avgLinksPerItem > 8;
+        // Penalize pure short-label nav/menu strips (e.g. language switcher "Русский | English")
+        const isShortLinkStrip = !hasHeading && avgTextLen < 24 && avgLinksPerItem >= 1;
+        // Penalize carousels/banners/raw generic table rows relative to real semantic feed items
+        const isCarousel = /(?:swiper|carousel|marquee|slider|banner|ticker)/i.test(selector);
+        const isRawTableTr = /(?:^|\\s|>)tr$/i.test(selector) && !/\\./.test(selector.split('>').pop() || '');
+        const isSemanticItem = /(?:item|card|post|article|news|story|athing|entry|result|topic|feed|list|grid)/i.test(selector);
+
+        let score =
+          Math.min(realNodes.length, 40) * 3 * nonEmptyRatio +
+          Math.min(avgTextLen, 260) * 0.42 +
           (hasLinks ? 18 : 0) +
-          (hasRichInner ? 15 : 0) +
+          (hasHeading ? 26 : 0) +
+          (hasRichInner ? 12 : 0) +
+          (isSemanticItem ? 18 : 0) +
           (isInModalOrComment ? 45 : 0) +
-          Math.min(avgArea / 4000, 40);
+          Math.min(avgArea / 4500, 32);
 
-        const firstTwo = realNodes.slice(0, 2);
+        if (isMegaWrapper) score -= 75;
+        if (isShortLinkStrip) score -= 45;
+        if (isCarousel) score -= 30;
+        if (isRawTableTr && nonEmptyRatio < 0.85) score -= 65;
+
+        const firstTwo = realNodes.filter((n) => ((n.innerText || '').trim().length >= 8)).slice(0, 2);
+        const previewNodes = firstTwo.length > 0 ? firstTwo : realNodes.slice(0, 2);
         candidateLists.push({
           score,
           itemSelector: selector,
           count: realNodes.length,
-          sampleHtml: firstTwo.map((n) => simplifyHtml(n, 780)).join('\\n'),
-          sampleText: firstTwo
+          sampleHtml: previewNodes.map((n) => simplifyHtml(n, 780)).join('\\n'),
+          sampleText: previewNodes
             .map((n) => (n.innerText || '').replace(/\\s+/g, ' ').trim().slice(0, 240))
             .join(' | '),
         });
@@ -2014,14 +2058,32 @@ export class BrowserEngine {
         }
       }
 
-      let hasCaptchaSignal = Boolean(
-        document.querySelector('iframe[src*="recaptcha"], iframe[src*="hcaptcha"], iframe[src*="turnstile"], iframe[src*="captcha"], .g-recaptcha, .h-captcha, .cf-turnstile, #cf-challenge-running')
+      const captchaEls = Array.from(
+        document.querySelectorAll('iframe[src*="recaptcha"], iframe[src*="hcaptcha"], iframe[src*="turnstile"], iframe[src*="captcha"], .g-recaptcha, .h-captcha, .cf-turnstile, #cf-challenge-running')
       );
+      let hasCaptchaSignal = captchaEls.some((el) => {
+        if (el.id === 'cf-challenge-running') return true;
+        if (!isVisible(el)) return false;
+        const r = el.getBoundingClientRect();
+        const isSubstantialWidget = r.width >= 60 && r.height >= 36;
+        const inBlockingOverlay = overlayNodes.some((ov) => ov.contains(el));
+        // Ignore invisible background reCAPTCHA v3 badges / newsletter footer widgets on healthy content-rich pages
+        return isSubstantialWidget && (visibleTextLength < 1500 || inBlockingOverlay);
+      });
+      const captchaTextScope =
+        visibleTextLength < 1500
+          ? (document.title + ' ' + bodyText.slice(0, 1500)).toLowerCase()
+          : (document.title + ' ' + overlayText).toLowerCase();
       for (const kw of captchaKeywords) {
-        if ((document.title + ' ' + bodyText.slice(0, 1500)).toLowerCase().includes(kw.toLowerCase())) {
+        if (captchaTextScope.includes(kw.toLowerCase())) {
           hasCaptchaSignal = true;
           suspiciousKeywords.push(kw);
         }
+      }
+      // Catch low-content WAF / Cloudflare localized interstitials (e.g. "请稍候…", "Please wait...")
+      if (visibleTextLength < 400 && /(?:请稍候|please\\s+wait|attention\\s+required|access\\s+denied)/i.test(document.title || '')) {
+        hasCaptchaSignal = true;
+        suspiciousKeywords.push((document.title || '').trim());
       }
 
       const metaDesc = document.querySelector('meta[name="description"]')?.getAttribute('content') || '';
@@ -2372,6 +2434,57 @@ export class BrowserEngine {
 
       applyHighlights(items, '已高亮提取 ' + items.length + ' 项');
 
+      function splitTopLevelSelectors(sel) {
+        const parts = [];
+        let cur = '';
+        let paren = 0;
+        let bracket = 0;
+        let quote = null;
+        for (let i = 0; i < sel.length; i++) {
+          const ch = sel[i];
+          if (quote) {
+            cur += ch;
+            if (ch === quote && sel[i - 1] !== '\\\\') quote = null;
+            continue;
+          }
+          if (ch === '"' || ch === "'") { quote = ch; cur += ch; }
+          else if (ch === '(') { paren++; cur += ch; }
+          else if (ch === ')') { paren = Math.max(0, paren - 1); cur += ch; }
+          else if (ch === '[') { bracket++; cur += ch; }
+          else if (ch === ']') { bracket = Math.max(0, bracket - 1); cur += ch; }
+          else if (ch === ',' && paren === 0 && bracket === 0) {
+            if (cur.trim()) parts.push(cur.trim());
+            cur = '';
+          } else {
+            cur += ch;
+          }
+        }
+        if (cur.trim()) parts.push(cur.trim());
+        return parts.length > 0 ? parts : [sel];
+      }
+
+      function queryBestFieldElement(scope, sel, attr) {
+        if (!scope || !sel) return null;
+        const mode = typeof attr === 'string' && attr.trim() ? attr.trim() : 'text';
+        const parts = splitTopLevelSelectors(sel);
+        let firstMatched = null;
+        for (const part of parts) {
+          let matches = [];
+          try { matches = Array.from(scope.querySelectorAll(part)); } catch { continue; }
+          if (matches.length === 0) continue;
+          if (!firstMatched) firstMatched = matches[0];
+          const limit = Math.min(matches.length, 12);
+          for (let i = 0; i < limit; i++) {
+            const cand = matches[i];
+            const val = readAttr(cand, mode).trim();
+            if (!val) continue;
+            if (mode === 'href' && (/^javascript:/i.test(val) || val === '#')) continue;
+            return cand;
+          }
+        }
+        return firstMatched;
+      }
+
       const rows = [];
       for (const item of items) {
         const row = {};
@@ -2394,15 +2507,11 @@ export class BrowserEngine {
               if (!sub) {
                 target = sib;
               } else {
-                try { target = sib.querySelector(sub); } catch { target = null; }
+                target = queryBestFieldElement(sib, sub, field.attr);
               }
             }
           } else {
-            try {
-              target = item.querySelector(sel);
-            } catch {
-              target = null;
-            }
+            target = queryBestFieldElement(item, sel, field.attr);
           }
           const rawVal = readAttr(target, field.attr);
           const cleanVal = applyTransform(rawVal, field.transform);
@@ -3058,7 +3167,14 @@ export class BrowserEngine {
           'main article',
           'article',
         ];
-        const broadMainSelectors = ['main', '[role="main"]'];
+        const broadMainSelectors = [
+          'main',
+          '[role="main"]',
+          '#content',
+          '.content',
+          '[class*="articlecontent" i]',
+          '[id*="article" i]',
+        ];
 
         let bestEl = chosenEl;
         let bestRes = chosenResult;
@@ -3148,6 +3264,37 @@ export class BrowserEngine {
           }
         }
 
+        // Generic non-link text-density div/section fallback for classic CMS / entity / non-<p> detail pages
+        if (bestRes.plainLength < 120) {
+          const blocks = Array.from(detailSearchRoot.querySelectorAll('div, section')).slice(0, 600);
+          let bestDivScore = 0;
+          let bestDivEl = null;
+          for (const el of blocks) {
+            if (!isVisible(el) || el.closest('nav, header, footer, aside')) continue;
+            const rawText = (el.innerText || '').replace(/\\s+/g, ' ').trim();
+            if (rawText.length < 100 || rawText.length > 30000) continue;
+            const linkLen = Array.from(el.querySelectorAll('a'))
+              .map((a) => (a.innerText || '').trim().length)
+              .reduce((a, b) => a + b, 0);
+            const linkRatio = linkLen / Math.max(1, rawText.length);
+            if (linkRatio > 0.48) continue;
+            const childDivCount = el.querySelectorAll('div, section').length;
+            const compactness = 1 / (1 + childDivCount * 0.06);
+            const sc = rawText.length * (1 - linkRatio) * compactness;
+            if (sc > bestDivScore) {
+              bestDivScore = sc;
+              bestDivEl = el;
+            }
+          }
+          if (bestDivEl) {
+            const res = extractCleanMarkdown(bestDivEl, rule?.removeSelectors);
+            if (res.plainLength > bestRes.plainLength) {
+              bestEl = bestDivEl;
+              bestRes = res;
+            }
+          }
+        }
+
         if (bestEl && bestRes.plainLength >= chosenResult.plainLength) {
           chosenEl = bestEl;
           chosenResult = bestRes;
@@ -3206,9 +3353,14 @@ export class BrowserEngine {
       }
       let headerClockDate = '';
       try {
-        const headSample = ((document.querySelector('article, main') || document.body)?.innerText || '').replace(/\\s+/g, ' ').slice(0, 900);
+        const headSample = ((document.querySelector('article, main, #content') || document.body)?.innerText || '').replace(/\\s+/g, ' ').slice(0, 1200);
         const tsM = headSample.match(/(?:19|20)\\d{2}\\s*[-/.年]\\s*(?:1[0-2]|0?[1-9])\\s*[-/.月]\\s*(?:3[01]|[12]\\d|0?[1-9])\\s*日?\\s+\\d{1,2}:\\d{2}(?::\\d{2})?/);
-        if (tsM) headerClockDate = tsM[0];
+        if (tsM) {
+          headerClockDate = tsM[0];
+        } else {
+          const labeledM = headSample.match(/(?:发布时间|发表时间|发稿时间|发布日期|Published(?:\\s+On)?|Posted(?:\\s+On)?)\\s*[:：]\\s*((?:19|20)\\d{2}\\s*[-/.年]\\s*(?:1[0-2]|0?[1-9])\\s*[-/.月]\\s*(?:3[01]|[12]\\d|0?[1-9])\\s*日?)/i);
+          if (labeledM) headerClockDate = labeledM[1];
+        }
       } catch {}
       const explicitElText = rule?.dateSelector ? (dateEl?.getAttribute('datetime') || dateEl?.innerText || dateEl?.textContent || '') : '';
       const rawDateCandidates = [

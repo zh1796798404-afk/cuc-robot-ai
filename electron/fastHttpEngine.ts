@@ -252,13 +252,33 @@ export async function fetchHtmlWithSession(
     let resp: Response | null = null;
     for (let hop = 0; hop <= 6; hop++) {
       if (electronSession) {
-        resp = await electronSession.fetch(currentUrl, {
-          method: 'GET',
-          redirect: 'manual',
-          credentials: 'include',
-          signal: controller.signal,
-          headers: baseHeaders,
-        });
+        try {
+          resp = await electronSession.fetch(currentUrl, {
+            method: 'GET',
+            redirect: 'manual',
+            credentials: 'include',
+            signal: controller.signal,
+            headers: baseHeaders,
+          });
+        } catch (fetchErr) {
+          const fetchMsg = fetchErr instanceof Error ? fetchErr.message : String(fetchErr);
+          if (/redirect/i.test(fetchMsg) && hop < 6) {
+            // Electron's Chromium session.fetch throws "Redirect was cancelled" on 3xx when redirect:'manual';
+            // retry this hop with Node fetch + session cookies to cleanly read the Location header!
+            const cookieHeader = await getSessionCookieHeader(currentUrl);
+            resp = await fetch(currentUrl, {
+              method: 'GET',
+              redirect: 'manual',
+              signal: controller.signal,
+              headers: {
+                ...baseHeaders,
+                ...(cookieHeader ? { Cookie: cookieHeader } : {}),
+              },
+            });
+          } else {
+            throw fetchErr;
+          }
+        }
       } else {
         const cookieHeader = await getSessionCookieHeader(currentUrl);
         resp = await fetch(currentUrl, {
@@ -396,6 +416,74 @@ export function extractListFromHtml(
   const seenKeys = new Set<string>();
   const rawRows: Record<string, string>[] = [];
 
+  const splitTopLevelSelectors = (sel: string): string[] => {
+    const parts: string[] = [];
+    let cur = '';
+    let paren = 0;
+    let bracket = 0;
+    let quote: string | null = null;
+    for (let i = 0; i < sel.length; i++) {
+      const ch = sel[i];
+      if (quote) {
+        cur += ch;
+        if (ch === quote && sel[i - 1] !== '\\') quote = null;
+        continue;
+      }
+      if (ch === '"' || ch === "'") {
+        quote = ch;
+        cur += ch;
+      } else if (ch === '(') {
+        paren++;
+        cur += ch;
+      } else if (ch === ')') {
+        paren = Math.max(0, paren - 1);
+        cur += ch;
+      } else if (ch === '[') {
+        bracket++;
+        cur += ch;
+      } else if (ch === ']') {
+        bracket = Math.max(0, bracket - 1);
+        cur += ch;
+      } else if (ch === ',' && paren === 0 && bracket === 0) {
+        if (cur.trim()) parts.push(cur.trim());
+        cur = '';
+      } else {
+        cur += ch;
+      }
+    }
+    if (cur.trim()) parts.push(cur.trim());
+    return parts.length > 0 ? parts : [sel];
+  };
+
+  const queryBestCheerioTarget = (
+    $scope: cheerio.Cheerio<AnyNode>,
+    sel: string,
+    attr: string | undefined
+  ): cheerio.Cheerio<AnyNode> => {
+    const mode = typeof attr === 'string' && attr.trim() ? attr.trim() : 'text';
+    const parts = splitTopLevelSelectors(sel);
+    let firstMatched: cheerio.Cheerio<AnyNode> | null = null;
+    for (const part of parts) {
+      let $matches: cheerio.Cheerio<AnyNode>;
+      try {
+        $matches = $scope.find(part);
+      } catch {
+        continue;
+      }
+      if ($matches.length === 0) continue;
+      if (!firstMatched) firstMatched = $matches.first();
+      const limit = Math.min($matches.length, 12);
+      for (let i = 0; i < limit; i++) {
+        const $cand = $matches.eq(i);
+        const val = readCheerioAttr($cand, mode).trim();
+        if (!val) continue;
+        if (mode === 'href' && (/^javascript:/i.test(val) || val === '#')) continue;
+        return $cand;
+      }
+    }
+    return firstMatched || $scope.find('__invalid_selector__');
+  };
+
   items.each((_idx, el) => {
     const $item = $(el);
     const row: Record<string, string> = {};
@@ -419,21 +507,13 @@ export function extractListFromHtml(
           if (!sub) {
             $target = $sib;
           } else {
-            try {
-              $target = $sib.find(sub).first();
-            } catch {
-              $target = $item.find('__invalid_selector__');
-            }
+            $target = queryBestCheerioTarget($sib, sub, field.attr);
           }
         } else {
           $target = $item.find('__invalid_selector__');
         }
       } else {
-        try {
-          $target = $item.find(sel).first();
-        } catch {
-          $target = $item.find('__invalid_selector__');
-        }
+        $target = queryBestCheerioTarget($item, sel, field.attr);
       }
       const rawVal = readCheerioAttr($target, field.attr);
       const cleanVal = applyTransform(rawVal, field.transform, baseUrl);
@@ -700,7 +780,14 @@ export function extractDetailFromHtml(
       'main article',
       'article',
     ];
-    const broadMainSelectors = ['main', '[role="main"]'];
+    const broadMainSelectors = [
+      'main',
+      '[role="main"]',
+      '#content',
+      '.content',
+      '[class*="articlecontent"]',
+      '[id*="article"]',
+    ];
 
     let bestRes = chosenResult;
     let bestScore = chosenResult.plainLength;
@@ -851,14 +938,21 @@ export function extractDetailFromHtml(
     }
   }
 
-  // Also scan article header text (first 900 chars of body) for explicit full Chinese/ISO timestamps
+  // Also scan article header text (first 1200 chars of body) for explicit full Chinese/ISO timestamps or labeled dates
   let headerClockDate = '';
-  const bodyHead = ($('article, main, body').first().text() || '').replace(/\s+/g, ' ').slice(0, 900);
+  const bodyHead = ($('article, main, #content, body').first().text() || '').replace(/\s+/g, ' ').slice(0, 1200);
   const fullTsMatch = bodyHead.match(
     /(?:19|20)\d{2}\s*[-/.年]\s*(?:1[0-2]|0?[1-9])\s*[-/.月]\s*(?:3[01]|[12]\d|0?[1-9])\s*日?\s+\d{1,2}:\d{2}(?::\d{2})?/
   );
   if (fullTsMatch) {
     headerClockDate = fullTsMatch[0];
+  } else {
+    const labeledDateMatch = bodyHead.match(
+      /(?:发布时间|发表时间|发稿时间|发布日期|Published(?:\s+On)?|Posted(?:\s+On)?)\s*[:：]\s*((?:19|20)\d{2}\s*[-/.年]\s*(?:1[0-2]|0?[1-9])\s*[-/.月]\s*(?:3[01]|[12]\d|0?[1-9])\s*日?)/i
+    );
+    if (labeledDateMatch) {
+      headerClockDate = labeledDateMatch[1];
+    }
   }
 
   // Pick highest-precision normalized timestamp across explicit rule, JSON-LD, <meta>, <time datetime>, element text, header clock & URL!

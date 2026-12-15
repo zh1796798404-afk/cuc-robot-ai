@@ -244,9 +244,9 @@ interface AgentChatPaneProps {
 }
 
 const EXAMPLE_PROMPTS = [
-  '打开联合早报，采前 5 篇即时新闻和正文',
-  '打开微博热搜榜，采集全部热搜话题',
-  '先打开小红书，等我扫码后再采',
+  '打开联合早报，采前 5 篇即时新闻（含发布时间和正文）',
+  '打开 BBC News，采前 5 条头条新闻（含时间与正文）',
+  '先打开小红书，等我扫码后再采前 5 篇相关帖子',
 ] as const;
 
 function readFileAsDataUrl(file: File): Promise<string> {
@@ -1380,10 +1380,10 @@ export const AgentChatPane: React.FC<AgentChatPaneProps> = ({
           <div className="pt-4 space-y-5">
             <div className="space-y-1">
               <div className="text-[14.5px] font-semibold text-[#1c1f23]">
-                一句话描述采集任务
+                想采集什么？直接告诉我
               </div>
-              <div className="text-[12.5px] text-[rgba(28,31,35,0.58)] leading-[1.6]">
-                支持自动打开网页、框选区域、抓详情正文，完成后一键沉淀为 0 Token 插件。
+              <div className="text-[12.5px] text-[rgba(28,31,35,0.56)] leading-[1.6]">
+                支持中英文任意网页、框选指定区域、抓正文与评论，完成后一键沉淀为 0-Token 插件。
               </div>
             </div>
 
@@ -1781,24 +1781,25 @@ export const AgentChatPane: React.FC<AgentChatPaneProps> = ({
           onChange={(e) => void handleFileChange(e)}
         />
 
-        {/* Bottom Action Row (Single unified home for visual attachments — zero toolbar duplication) */}
+        {/* Bottom Action Row (Only show active relevant visual tools — zero greyed-out clutter) */}
         <div className="mt-2 flex items-center justify-between gap-2">
           <div className="flex items-center gap-0.5">
-            <Tooltip content="框选当前网页区域并绑定 DOM 结构" position="topLeft">
-              <Button
-                size="small"
-                theme={regionCaptureActive ? 'light' : 'borderless'}
-                type={regionCaptureActive ? 'primary' : 'tertiary'}
-                icon={<IconCrop size="small" />}
-                disabled={!hasRealPage}
-                onClick={
-                  regionCaptureActive ? onCancelRegionCapture : onStartRegionCapture
-                }
-              >
-                框选
-              </Button>
-            </Tooltip>
-            {onCaptureViewport && (
+            {hasRealPage && (
+              <Tooltip content="框选当前网页区域并绑定 DOM 结构" position="topLeft">
+                <Button
+                  size="small"
+                  theme={regionCaptureActive ? 'light' : 'borderless'}
+                  type={regionCaptureActive ? 'primary' : 'tertiary'}
+                  icon={<IconCrop size="small" />}
+                  onClick={
+                    regionCaptureActive ? onCancelRegionCapture : onStartRegionCapture
+                  }
+                >
+                  框选
+                </Button>
+              </Tooltip>
+            )}
+            {hasRealPage && onCaptureViewport && (
               <Tooltip content="截取当前网页整屏画面发给 AI" position="top">
                 <Button
                   size="small"
@@ -1806,14 +1807,13 @@ export const AgentChatPane: React.FC<AgentChatPaneProps> = ({
                   type="tertiary"
                   icon={<IconCamera size="small" />}
                   loading={isCapturingViewport}
-                  disabled={!hasRealPage}
                   onClick={onCaptureViewport}
                 >
                   截屏
                 </Button>
               </Tooltip>
             )}
-            <Tooltip content="上传本地图片参考" position="top">
+            <Tooltip content="上传本地参考图（或直接 Cmd+V 粘贴）" position="top">
               <Button
                 size="small"
                 theme="borderless"
