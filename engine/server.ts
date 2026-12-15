@@ -7,7 +7,6 @@ import { decodePluginShareInput, validatePluginPackage } from '@shared/pluginSch
 import type {
   AppSettings,
   BrowserBounds,
-  BrowserEngineMode,
   ColumnDef,
   EnrichDetailRequest,
   ExportDataRequest,
@@ -17,7 +16,6 @@ import type {
   WebHarvesterPlugin,
 } from '@shared/types';
 import { BrowserWindow, setRendererEventBroadcaster } from './electronRuntimeShim';
-import { ChromeBridgeServer } from '../electron/chromeBridgeServer';
 import { BrowserEngine } from '../electron/browserEngine';
 import { HarvestOrchestrator } from '../electron/harvestOrchestrator';
 import { SchedulerService } from '../electron/schedulerService';
@@ -130,13 +128,11 @@ const mainWindow = new BrowserWindow({
   show: true,
   __isMainAppWindow: true,
 });
-const chromeBridgeServer = new ChromeBridgeServer();
-const browserEngine = new BrowserEngine(chromeBridgeServer);
+const browserEngine = new BrowserEngine();
 const orchestrator = new HarvestOrchestrator(browserEngine);
-const schedulerService = new SchedulerService(chromeBridgeServer);
+const schedulerService = new SchedulerService();
 const chatAgent = new ChatAgent(browserEngine, orchestrator, schedulerService);
 
-chromeBridgeServer.start();
 browserEngine.attach(mainWindow as never);
 orchestrator.attachWindow(mainWindow as never);
 schedulerService.attachWindow(mainWindow as never);
@@ -214,16 +210,6 @@ const handlers: Record<string, ApiHandler> = {
     return { ok: true };
   },
   captureViewportScreenshot: () => browserEngine.captureViewportScreenshot(),
-  getBrowserEngineStatus: () => browserEngine.getEngineStatus(),
-  setBrowserEngineMode: ([mode]) => browserEngine.setEngineMode(mode as BrowserEngineMode),
-  openChromeExtensionDir: () => browserEngine.openChromeExtensionDir(),
-  activateChromeApp: () => browserEngine.activateChromeApp(),
-  resolveEngineSwitchPrompt: ([requestId, approved, rememberDomain]) =>
-    browserEngine.resolveEngineSwitchPrompt(
-      String(requestId || ''),
-      Boolean(approved),
-      Boolean(rememberDomain)
-    ),
 
   // Conversational Agent
   sendChatMessage: ([req]) => chatAgent.sendMessage(req as SendChatMessageRequest),
@@ -352,9 +338,8 @@ const server = http.createServer(async (req, res) => {
     sseClients.add(res);
     logEngine(`SSE client connected (total=${sseClients.size})`);
 
-    // Push immediate state snapshots so freshly connected or reconnected UI is always in sync
+    // Push immediate state snapshot so freshly connected or reconnected UI is always in sync
     writeSseEvent(res, IPC_CHANNELS.BROWSER_STATE_EVENT, browserEngine.getState());
-    writeSseEvent(res, IPC_CHANNELS.BROWSER_ENGINE_STATUS_EVENT, browserEngine.getEngineStatus());
 
     const cleanup = () => {
       if (sseClients.delete(res)) {
@@ -437,7 +422,6 @@ function shutdown() {
   sseClients.clear();
   schedulerService.stop();
   browserEngine.destroy();
-  chromeBridgeServer.stop();
   server.close();
   process.exit(0);
 }

@@ -85,16 +85,14 @@ export async function initTauriBridgeIfNeeded(): Promise<void> {
   // Re-sync live snapshots after SSE reconnect so UI can never stay stuck spinning across sleep/wake
   const resyncSnapshots = async () => {
     try {
-      const [messages, harvest, browser, engine] = await Promise.all([
+      const [messages, harvest, browser] = await Promise.all([
         callRpc('getChatMessages').catch(() => null),
         callRpc('getHarvestState').catch(() => null),
         callRpc('getBrowserState').catch(() => null),
-        callRpc('getBrowserEngineStatus').catch(() => null),
       ]);
       if (messages) dispatchEvent(IPC_CHANNELS.CHAT_MESSAGES_EVENT, messages);
       if (harvest) dispatchEvent(IPC_CHANNELS.HARVEST_UPDATE_EVENT, harvest);
       if (browser) dispatchEvent(IPC_CHANNELS.BROWSER_STATE_EVENT, browser);
-      if (engine) dispatchEvent(IPC_CHANNELS.BROWSER_ENGINE_STATUS_EVENT, engine);
     } catch {
       // Ignore silent resync error
     }
@@ -199,17 +197,7 @@ export async function initTauriBridgeIfNeeded(): Promise<void> {
     startRegionCapture: () => callRpc('startRegionCapture'),
     cancelRegionCapture: () => callRpc('cancelRegionCapture'),
     captureViewportScreenshot: () => callRpc('captureViewportScreenshot'),
-    getBrowserEngineStatus: () => callRpc('getBrowserEngineStatus'),
-    setBrowserEngineMode: (mode) => callRpc('setBrowserEngineMode', mode),
-    openChromeExtensionDir: () => callRpc('openChromeExtensionDir'),
-    activateChromeApp: () => callRpc('activateChromeApp'),
-    resolveEngineSwitchPrompt: (requestId, approved, rememberDomain) =>
-      callRpc('resolveEngineSwitchPrompt', requestId, approved, rememberDomain),
     onBrowserState: (cb) => addListener(IPC_CHANNELS.BROWSER_STATE_EVENT, cb as (p: unknown) => void),
-    onBrowserEngineStatus: (cb) =>
-      addListener(IPC_CHANNELS.BROWSER_ENGINE_STATUS_EVENT, cb as (p: unknown) => void),
-    onBrowserSwitchPrompt: (cb) =>
-      addListener(IPC_CHANNELS.BROWSER_SWITCH_PROMPT_EVENT, cb as (p: unknown) => void),
     onElementPicked: (cb) =>
       addListener(IPC_CHANNELS.BROWSER_ELEMENT_PICKED, cb as (p: unknown) => void),
     onRegionCaptured: (cb) =>

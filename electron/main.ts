@@ -6,7 +6,6 @@ import { decodePluginShareInput, validatePluginPackage } from '@shared/pluginSch
 import type {
   AppSettings,
   BrowserBounds,
-  BrowserEngineMode,
   ColumnDef,
   EnrichDetailRequest,
   ExportDataRequest,
@@ -15,7 +14,6 @@ import type {
   StartHarvestRequest,
   WebHarvesterPlugin,
 } from '@shared/types';
-import { ChromeBridgeServer } from './chromeBridgeServer';
 import { applyStealthAppSwitches } from './browserStealth';
 import { BrowserEngine } from './browserEngine';
 import { HarvestOrchestrator } from './harvestOrchestrator';
@@ -33,10 +31,9 @@ import {
 applyStealthAppSwitches();
 
 let mainWindow: BrowserWindow | null = null;
-const chromeBridgeServer = new ChromeBridgeServer();
-const browserEngine = new BrowserEngine(chromeBridgeServer);
+const browserEngine = new BrowserEngine();
 const orchestrator = new HarvestOrchestrator(browserEngine);
-const schedulerService = new SchedulerService(chromeBridgeServer);
+const schedulerService = new SchedulerService();
 const chatAgent = new ChatAgent(browserEngine, orchestrator, schedulerService);
 let ipcRegistered = false;
 
@@ -204,24 +201,6 @@ function registerIpcHandlers(): void {
   });
   ipcMain.handle(IPC_CHANNELS.BROWSER_CAPTURE_VIEWPORT, async () =>
     browserEngine.captureViewportScreenshot()
-  );
-  ipcMain.handle(IPC_CHANNELS.BROWSER_GET_ENGINE_STATUS, () =>
-    browserEngine.getEngineStatus()
-  );
-  ipcMain.handle(
-    IPC_CHANNELS.BROWSER_SET_ENGINE_MODE,
-    (_event, mode: BrowserEngineMode) => browserEngine.setEngineMode(mode)
-  );
-  ipcMain.handle(IPC_CHANNELS.BROWSER_OPEN_EXTENSION_DIR, () =>
-    browserEngine.openChromeExtensionDir()
-  );
-  ipcMain.handle(IPC_CHANNELS.BROWSER_ACTIVATE_CHROME, () =>
-    browserEngine.activateChromeApp()
-  );
-  ipcMain.handle(
-    IPC_CHANNELS.BROWSER_RESOLVE_SWITCH_PROMPT,
-    (_event, requestId: string, approved: boolean, rememberDomain?: boolean) =>
-      browserEngine.resolveEngineSwitchPrompt(requestId, approved, rememberDomain)
   );
 
   // Conversational multimodal Agent (persisted multi-session)
@@ -396,7 +375,6 @@ app.commandLine.appendSwitch('lang', 'zh-CN');
 
 app.whenReady().then(() => {
   setupApplicationMenu();
-  chromeBridgeServer.start();
   schedulerService.start();
   registerIpcHandlers();
   createMainWindow();
@@ -410,7 +388,6 @@ app.whenReady().then(() => {
 
 app.on('before-quit', () => {
   schedulerService.stop();
-  chromeBridgeServer.stop();
 });
 
 app.on('window-all-closed', () => {

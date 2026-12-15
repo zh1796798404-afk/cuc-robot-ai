@@ -272,71 +272,27 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           </Card>
 
           {/* Card 3: Browser Session & Local Data */}
-          <Card title="浏览器登录态与自动切 Chrome 策略" style={{ borderRadius: 6 }}>
-            <div className="space-y-4">
-              {/* Approval Policy Memory: Auto-Chrome Domains */}
-              <div className="space-y-2">
-                <div className="text-[13px] font-medium text-[#1c1f23]">
-                  已记住自动切换本机 Chrome 的网站
-                </div>
-                <div className="text-[12px] text-[rgba(28,31,35,0.52)]">
-                  当本机 Chrome 扩展已连接时，以下网站遇风控或跑 Chrome 插件将免弹窗直接自动切换；点击标签上的 × 可随时取消记忆。
-                </div>
-                {(form.autoChromeDomains || []).length > 0 ? (
-                  <div className="flex flex-wrap gap-1.5 pt-0.5">
-                    {(form.autoChromeDomains || []).map((domain) => (
-                      <Tag
-                        key={domain}
-                        color="blue"
-                        type="light"
-                        closable
-                        onClose={() => {
-                          const nextDomains = (form.autoChromeDomains || []).filter(
-                            (d) => d !== domain
-                          );
-                          setForm((prev) => ({ ...prev, autoChromeDomains: nextDomains }));
-                          if (!isDirty) {
-                            void onSaveSettings({ autoChromeDomains: nextDomains });
-                          } else {
-                            setIsDirty(true);
-                          }
-                        }}
-                      >
-                        <span className="font-mono-code text-[12px]">{domain}</span>
-                      </Tag>
-                    ))}
-                  </div>
-                ) : (
-                  <div className="text-[12px] text-[rgba(28,31,35,0.4)]">
-                    暂无已记住的网站（首次弹窗切换本机 Chrome 时勾选「记住该网站」即可添加）
-                  </div>
-                )}
+          <Card title="浏览器登录态与本机数据" style={{ borderRadius: 6 }}>
+            <div className="flex flex-wrap items-center justify-between gap-4">
+              <div className="text-[12.5px] text-[rgba(28,31,35,0.62)] leading-relaxed max-w-[460px]">
+                API Key、已安装插件、采集历史与浏览器 Cookie 均仅存储于本机。切换网站账号时可清理内置浏览器登录态。
               </div>
-
-              <div
-                className="flex flex-wrap items-center justify-between gap-4 pt-3"
-                style={{ borderTop: '1px solid var(--semi-color-border, rgba(28,31,35,0.08))' }}
+              <Popconfirm
+                title="确认清理内置浏览器登录态？"
+                content="清理后已登录的网站需要重新登录。"
+                okText="确认清理"
+                cancelText="取消"
+                okType="danger"
+                onConfirm={handleClearSession}
               >
-                <div className="text-[12.5px] text-[rgba(28,31,35,0.62)] leading-relaxed max-w-[460px]">
-                  API Key、已安装插件、采集历史与浏览器 Cookie 均仅存储于本机。切换网站账号时可清理内置浏览器登录态。
-                </div>
-                <Popconfirm
-                  title="确认清理内置浏览器登录态？"
-                  content="清理后已登录的网站需要重新登录。"
-                  okText="确认清理"
-                  cancelText="取消"
-                  okType="danger"
-                  onConfirm={handleClearSession}
+                <Button
+                  type="danger"
+                  theme="light"
+                  loading={isClearingSession}
                 >
-                  <Button
-                    type="danger"
-                    theme="light"
-                    loading={isClearingSession}
-                  >
-                    清理浏览器登录态
-                  </Button>
-                </Popconfirm>
-              </div>
+                  清理浏览器登录态
+                </Button>
+              </Popconfirm>
             </div>
           </Card>
 

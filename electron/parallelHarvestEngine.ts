@@ -1,5 +1,4 @@
 import { app, BrowserWindow, Notification } from 'electron';
-import { execFile } from 'node:child_process';
 import crypto from 'node:crypto';
 import type {
   AppSettings,
@@ -36,7 +35,6 @@ import {
   formatLocalDateYMD,
   normalizeTargetUrl,
 } from './browserEngine';
-import type { ChromeBridgeServer } from './chromeBridgeServer';
 import {
   extractDetailFromHtml,
   extractListFromHtml,
@@ -347,7 +345,7 @@ function detectAntiBotBlock(
 }
 
 interface WorkerTabDriver {
-  kind: 'electron' | 'chrome';
+  kind: 'electron';
   getCurrentUrl: () => string;
   getCurrentTitle: () => string;
   navigate: (url: string, timeoutMs?: number) => Promise<void>;
@@ -399,104 +397,6 @@ function createElectronTabDriver(tab: IsolatedWorkerTab): WorkerTabDriver {
     executePluginExtract: (rule) => tab.engine.executePluginExtract(rule),
     executePaginationStep: (pag, prevCount) => tab.engine.executePaginationStep(pag, prevCount),
     extractDetailArticle: (rule, opts) => tab.engine.extractDetailArticle(rule, opts),
-  };
-}
-
-function createChromeTabDriver(
-  bridge: ChromeBridgeServer,
-  tabId: number,
-  initialUrl: string,
-  initialTitle: string
-): WorkerTabDriver {
-  let curUrl = initialUrl;
-  let curTitle = initialTitle;
-  return {
-    kind: 'chrome',
-    getCurrentUrl: () => curUrl,
-    getCurrentTitle: () => curTitle,
-    navigate: async (url, timeoutMs = 15_000) => {
-      const info = await bridge.call<{ url?: string; title?: string }>(
-        'navigate',
-        { tabId, url, timeoutMs },
-        timeoutMs + 5000
-      );
-      if (info?.url) curUrl = info.url;
-      if (info?.title) curTitle = info.title;
-    },
-    smoothScroll: async (times = 1, returnToTop = true) => {
-      await bridge
-        .call('scroll_page', { tabId, direction: 'down', times, returnToTop }, 12_000)
-        .catch(() => {});
-    },
-    takeInteractiveSnapshot: async () => {
-      const snap = await bridge.call<Awaited<ReturnType<BrowserEngine['takeInteractiveSnapshot']>>>(
-        'take_interactive_snapshot',
-        { tabId },
-        18_000
-      );
-      if (snap?.url) curUrl = snap.url;
-      if (snap?.title) curTitle = snap.title;
-      return snap;
-    },
-    // Background Chrome worker tabs skip captureVisibleTab so they never steal foreground focus
-    captureScreenshotBase64: async () => undefined,
-    clickByUid: async (uid) => {
-      const res = await bridge.call<Awaited<ReturnType<BrowserEngine['clickByUid']>>>(
-        'click_by_uid',
-        { tabId, uid },
-        16_000
-      );
-      if (res?.urlAfter) curUrl = res.urlAfter;
-      return res;
-    },
-    clickByText: async (text, selector) => {
-      const res = await bridge.call<Awaited<ReturnType<BrowserEngine['clickByText']>>>(
-        'click_by_text',
-        { tabId, text, selector },
-        16_000
-      );
-      if (res?.urlAfter) curUrl = res.urlAfter;
-      return res;
-    },
-    fillByUid: async (uid, text, submit = true) => {
-      const res = await bridge.call<Awaited<ReturnType<BrowserEngine['fillByUid']>>>(
-        'fill_by_uid',
-        { tabId, uid, text, submit },
-        16_000
-      );
-      if (res?.urlAfter) curUrl = res.urlAfter;
-      return res;
-    },
-    scrollPage: async (direction, times = 2, selector, toBottom = false) =>
-      bridge.call<Awaited<ReturnType<BrowserEngine['scrollPage']>>>(
-        'scroll_page',
-        { tabId, direction, times, selector, toBottom },
-        15_000
-      ),
-    inspectDom: async (opts) =>
-      bridge.call<Awaited<ReturnType<BrowserEngine['inspectDom']>>>(
-        'inspect_dom',
-        { tabId, ...opts },
-        16_000
-      ),
-    executePluginExtract: async (rule) =>
-      bridge.call<Awaited<ReturnType<BrowserEngine['executePluginExtract']>>>(
-        'execute_plugin_extract',
-        { tabId, rule },
-        18_000
-      ),
-    executePaginationStep: async (pagination, prevCount) =>
-      bridge.call<Awaited<ReturnType<BrowserEngine['executePaginationStep']>>>(
-        'execute_pagination_step',
-        { tabId, pagination, prevCount },
-        18_000
-      ),
-    extractDetailArticle: async (rule, opts) =>
-      bridge.call<Awaited<ReturnType<BrowserEngine['extractDetailArticle']>>>(
-        'extract_detail_article',
-        { tabId, rule, options: opts },
-        20_000
-      ),
   };
 }
 
@@ -801,7 +701,6 @@ async function runWorkerAiAgentLoop(params: {
   updateStage: (stage: string, extra?: Partial<ScheduleWorkerProgress>) => void;
   pushLog: (entry: string) => void;
   pauseForHuman: (reason: string) => Promise<boolean>;
-  escalateToChromeTab?: (url: string, reason: string) => Promise<WorkerTabDriver | null>;
 }): Promise<{
   title: string;
   pageType: 'list' | 'article';
@@ -824,12 +723,9 @@ async function runWorkerAiAgentLoop(params: {
     updateStage,
     pushLog,
     pauseForHuman,
-    escalateToChromeTab,
   } = params;
 
-  let driver: WorkerTabDriver = params.initialDriver;
-  let escalatedToChrome = driver.kind === 'chrome';
-  let chromeEscalationAttempted = escalatedToChrome;
+  const driver: WorkerTabDriver = params.initialDriver;
 
   let title = target.label || targetUrl;
   let pageType: 'list' | 'article' = 'list';
@@ -857,24 +753,10 @@ async function runWorkerAiAgentLoop(params: {
   updateStage('观察页面结构与风控状态...');
   let initialSnap = await driver.takeInteractiveSnapshot();
 
-  // Auto-escalate strong anti-bot walls (e.g. Zhihu 40362, Cloudflare, DataDome) directly to a real Chrome tab!
   const antiBotReason = detectAntiBotBlock(initialSnap.url || targetUrl, initialSnap);
-  if (antiBotReason && !chromeEscalationAttempted && escalateToChromeTab && !checkAborted()) {
-    pushLog(`${antiBotReason}，尝试切换本机 Chrome 独立标签页`);
-    const chromeDriver = await escalateToChromeTab(targetUrl, antiBotReason);
-    if (chromeDriver) {
-      driver = chromeDriver;
-      escalatedToChrome = true;
-      chromeEscalationAttempted = true;
-      pushLog('已切换至本机 Chrome 独立标签页，重新观察页面');
-      updateStage('已切换本机 Chrome 标签页，观察页面...');
-      initialSnap = await driver.takeInteractiveSnapshot();
-    }
-  }
-
   const initialObstacle =
     detectLoginOrCaptchaObstacle(initialSnap.url || targetUrl, initialSnap) ||
-    (!escalatedToChrome && antiBotReason
+    (antiBotReason
       ? `${antiBotReason}，请在弹出窗口中登录或完成安全验证后点击「我已完成，继续采集」`
       : null);
   if (initialObstacle && !checkAborted()) {
@@ -904,7 +786,7 @@ async function runWorkerAiAgentLoop(params: {
 
   const systemPrompt = `你是运行在独立并发标签页中的自主浏览器采集 Agent（DeepSeek Multi-Step Harness）。
 今天本地日期：${formatLocalDateYMD(new Date())}
-当前引擎：${driver.kind === 'chrome' ? '本机真实 Chrome 独立标签页（已带日常登录态）' : '独立隔离浏览器标签页'}
+当前引擎：内置独立原生浏览器标签页
 目标网址：${targetUrl}
 用户采集需求：${promptText}
 期望帖子/新闻条数：${maxItemsLimit} 条${wantDetail ? '（用户已勾选「正文」，列表拿到后必须调用 batch_extract_details 补齐正文！）' : ''}${
@@ -1036,18 +918,7 @@ async function runWorkerAiAgentLoop(params: {
       try {
         if (toolName === 'take_snapshot') {
           updateStage('观察独立标签页最新结构...');
-          let snap = await driver.takeInteractiveSnapshot();
-          const midAntiBot = detectAntiBotBlock(snap.url || targetUrl, snap);
-          if (midAntiBot && !chromeEscalationAttempted && escalateToChromeTab && !checkAborted()) {
-            const chromeDriver = await escalateToChromeTab(snap.url || targetUrl, midAntiBot);
-            if (chromeDriver) {
-              pushLog(`${midAntiBot}，已自动切换至本机 Chrome 独立标签页`);
-              driver = chromeDriver;
-              escalatedToChrome = true;
-              chromeEscalationAttempted = true;
-              snap = await driver.takeInteractiveSnapshot();
-            }
-          }
+          const snap = await driver.takeInteractiveSnapshot();
           if (args.include_screenshot !== false && settings.useVision) {
             const b64 = await driver.captureScreenshotBase64();
             if (b64) pendingShot = { label: `页面截图 (${snap.title || snap.url})：`, base64: b64 };
@@ -1568,7 +1439,6 @@ async function runWorkerAiAgentLoop(params: {
       detail: lastDetailRule,
       execution: {
         tier: 'browser_real',
-        preferredEngine: driver.kind === 'chrome' ? 'chrome_extension' : 'embedded',
         autoEscalateToBrowser: true,
       },
       policy: {
@@ -1596,7 +1466,6 @@ export interface ParallelRunOptions {
   title: string;
   targets: ScheduleTarget[];
   concurrency?: number;
-  chromeBridge?: ChromeBridgeServer | null;
   signal?: AbortSignal;
   onProgress?: (workers: ScheduleWorkerProgress[]) => void;
   onRegisterHandle?: (targetId: string, handle: WorkerRuntimeHandle | null) => void;
@@ -1659,29 +1528,15 @@ export async function runParallelHarvestBatch(
     emitProgress();
 
     let workerTab: IsolatedWorkerTab | null = null;
-    let chromeTabId: number | null = null;
     let resumeResolver: ((resumed: boolean) => void) | null = null;
 
-    const bringChromeToFront = () => {
-      if (chromeTabId !== null && options.chromeBridge?.isConnected()) {
-        options.chromeBridge.call('focus_tab', { tabId: chromeTabId }, 3000).catch(() => {});
-      }
-      if (process.platform === 'darwin') {
-        execFile('open', ['-a', 'Google Chrome'], () => {});
-      }
-    };
-
     const syncRuntimeHandle = () => {
-      const hasInteractiveWindow = Boolean(workerTab || chromeTabId !== null);
+      const hasInteractiveWindow = Boolean(workerTab);
       progress.hasWindow = hasInteractiveWindow;
       progress.windowVisible = workerTab ? workerTab.isVisible() : false;
       options.onRegisterHandle?.(progress.targetId, {
         showWindow: () => {
-          if (workerTab) {
-            workerTab.showWindow();
-          } else if (chromeTabId !== null) {
-            bringChromeToFront();
-          }
+          workerTab?.showWindow();
         },
         hideWindow: () => {
           workerTab?.hideWindow();
@@ -1707,8 +1562,6 @@ export async function runParallelHarvestBatch(
       syncRuntimeHandle();
       if (workerTab) {
         workerTab.showWindow(`需要协助：${progress.label}（完成后回主界面点「继续」）`);
-      } else if (chromeTabId !== null) {
-        bringChromeToFront();
       }
       progress.status = 'paused_human';
       progress.humanReason = reason;
@@ -1733,11 +1586,7 @@ export async function runParallelHarvestBatch(
               silent: false,
             });
             n.on('click', () => {
-              if (workerTab) {
-                workerTab.showWindow();
-              } else if (chromeTabId !== null) {
-                bringChromeToFront();
-              }
+              workerTab?.showWindow();
             });
             n.show();
           }
@@ -1943,201 +1792,7 @@ export async function runParallelHarvestBatch(
         }
 
         if (!l1Succeeded && !checkAborted()) {
-          // Single-browser native policy: only use external Chrome tab if user explicitly whitelisted this domain in Settings.
-          let domainAutoChrome = false;
-          try {
-            const host = new URL(startUrl).hostname.toLowerCase().replace(/^www\./, '');
-            const allowed = localStore.getSettings().autoChromeDomains || [];
-            domainAutoChrome = allowed.some((d) => {
-              const clean = String(d || '').toLowerCase().replace(/^www\./, '');
-              return Boolean(clean && (host === clean || host.endsWith(`.${clean}`)));
-            });
-          } catch {
-            domainAutoChrome = false;
-          }
-
-          const useChromeTab = Boolean(
-            domainAutoChrome &&
-              plugin.execution?.preferredEngine === 'chrome_extension' &&
-              options.chromeBridge?.isConnected()
-          );
-
-          if (useChromeTab && options.chromeBridge) {
-            progress.tabLabel = `Chrome 标签页 #${index + 1}`;
-            progress.stage = '正在 Chrome 打开独立标签页...';
-            emitProgress();
-
-            const created = await options.chromeBridge.call<{
-              tabId: number;
-              url: string;
-              title: string;
-            }>('create_tab', { url: startUrl, active: false, timeoutMs: 15_000 }, 20_000);
-            chromeTabId = created.tabId;
-
-            if (plugin.preActions?.length) {
-              progress.stage = '执行插件前置交互...';
-              emitProgress();
-              await options.chromeBridge
-                .call(
-                  'run_pre_actions',
-                  { tabId: chromeTabId, preActions: plugin.preActions },
-                  20_000
-                )
-                .catch(() => {});
-            }
-
-            if (plugin.extract.pageType === 'article') {
-              progress.stage = 'Chrome 提取单篇正文...';
-              emitProgress();
-              const artRes = await options.chromeBridge.call<ArticleResult>(
-                'extract_detail_article',
-                { tabId: chromeTabId, rule: plugin.extract },
-                20_000
-              );
-              article = { ...artRes, url: startUrl };
-              pageType = 'article';
-              rows = [
-                {
-                  title: artRes.title || title,
-                  publishedAt: artRes.publishedAt || '',
-                  summary: artRes.summary || '',
-                  content: artRes.markdown || '',
-                  url: startUrl,
-                },
-              ];
-              columns = [
-                { key: 'title', label: '标题' },
-                { key: 'publishedAt', label: '发布时间' },
-                { key: 'summary', label: '摘要' },
-                { key: 'content', label: '正文内容' },
-                { key: 'url', label: '原文链接' },
-              ];
-            } else {
-              progress.stage = 'Chrome 提取结构化列表...';
-              emitProgress();
-              const listRes = await options.chromeBridge.call<{
-                columns: ColumnDef[];
-                rows: Record<string, string>[];
-              }>('execute_plugin_extract', { tabId: chromeTabId, rule: plugin.extract }, 20_000);
-              columns = listRes.columns || [];
-              rows = listRes.rows || [];
-              if (plugin.extract.rowFilters?.length) {
-                rows = applyRowFilters(rows, plugin.extract.rowFilters);
-              }
-              if (maxItemsLimit > 0 && rows.length > maxItemsLimit) {
-                rows = rows.slice(0, maxItemsLimit);
-              }
-              progress.rowCount = rows.length;
-
-              if (wantDetail && rows.length > 0 && !checkAborted()) {
-                const linkKey = detectLinkFieldKey(
-                  columns,
-                  rows,
-                  detailRule?.linkFieldKey,
-                  startUrl
-                );
-                if (linkKey) {
-                  const detailTotal = Math.min(
-                    rows.length,
-                    detailRule?.maxItems || maxItemsLimit || 10
-                  );
-                  const wantComments = Boolean(detailRule?.extract?.comments?.enabled);
-                  const wantSum = Boolean(
-                    detailRule?.wantSummary || detailRule?.extract?.summarySelector
-                  );
-                  const tryL1Detail = !wantComments && plugin.execution?.detailTier === 'http_fast';
-                  let doneDetails = 0;
-
-                  for (let i = 0; i < detailTotal; i += 1) {
-                    if (checkAborted()) break;
-                    const row = rows[i];
-                    const rawDetailUrl = normalizeTargetUrl(row[linkKey] || '');
-                    if (!rawDetailUrl) continue;
-                    progress.stage = `Chrome 抓取正文 ${i + 1}/${detailTotal}`;
-                    emitProgress();
-
-                    let resolvedDetailUrl = rawDetailUrl;
-                    let filledViaL1 = false;
-                    if (tryL1Detail) {
-                      const dFetch = await fetchHtmlWithSession(rawDetailUrl, 10_000);
-                      if (dFetch.finalUrl && dFetch.finalUrl !== rawDetailUrl && !/\/(sorry|captcha|login|signin)\b/i.test(dFetch.finalUrl)) {
-                        resolvedDetailUrl = dFetch.finalUrl;
-                        if (/(?:google\.[^/]+\/(?:goto|url)\b|baidu\.com\/link\b|bing\.com\/ck\/a\b)/i.test(rawDetailUrl)) {
-                          row[linkKey] = resolvedDetailUrl;
-                        }
-                      }
-                      if (dFetch.ok && dFetch.html) {
-                        const dRes = extractDetailFromHtml(
-                          dFetch.html,
-                          resolvedDetailUrl,
-                          detailRule?.extract,
-                          wantSum
-                        );
-                        if (dRes.plainLength >= 120) {
-                          mergeDetailIntoRow(
-                            columns,
-                            row,
-                            {
-                              publishedAt: dRes.publishedAt,
-                              author: dRes.author,
-                              summary: dRes.summary,
-                              markdown: dRes.markdown,
-                            },
-                            wantSum,
-                            false,
-                            Boolean(detailRule?.extract?.dateSelector),
-                            Boolean(detailRule?.extract?.authorSelector)
-                          );
-                          doneDetails += 1;
-                          filledViaL1 = true;
-                        }
-                      }
-                    }
-
-                    if (!filledViaL1 && !checkAborted()) {
-                      try {
-                        await options.chromeBridge.call(
-                          'navigate',
-                          { tabId: chromeTabId, url: resolvedDetailUrl, timeoutMs: 14_000 },
-                          19_000
-                        );
-                        const dRes = await options.chromeBridge.call<ArticleResult & { commentsText?: string }>(
-                          'extract_detail_article',
-                          {
-                            tabId: chromeTabId,
-                            rule: detailRule?.extract || {},
-                            wantSummary: wantSum,
-                            wantComments,
-                          },
-                          25_000
-                        );
-                        mergeDetailIntoRow(
-                          columns,
-                          row,
-                          {
-                            publishedAt: dRes?.publishedAt,
-                            author: dRes?.author,
-                            summary: dRes?.summary,
-                            markdown: dRes?.markdown || '',
-                            commentsText: dRes?.commentsText,
-                          },
-                          wantSum,
-                          wantComments,
-                          Boolean(detailRule?.extract?.dateSelector),
-                          Boolean(detailRule?.extract?.authorSelector)
-                        );
-                        if (dRes?.markdown) doneDetails += 1;
-                      } catch {
-                        // Skip single failed detail page cleanly
-                      }
-                    }
-                  }
-                  progress.detailCount = doneDetails;
-                }
-              }
-            }
-            progress.rowCount = rows.length;
-          } else {
+          {
             progress.tabLabel = `独立标签页 #${index + 1}`;
             progress.stage = '启动独立浏览器标签页并加载网页...';
             emitProgress();
@@ -2296,52 +1951,6 @@ export async function runParallelHarvestBatch(
         await tab.engine.smoothScroll(1, true).catch(() => {});
         const commentLimit = extractRequestedCommentLimitFromPrompt(target.prompt);
 
-        let chromeMultiTabUnsupported = false;
-        const escalateToChromeTab = async (
-          escalateUrl: string,
-          reason: string
-        ): Promise<WorkerTabDriver | null> => {
-          if (chromeMultiTabUnsupported) return null;
-          if (!options.chromeBridge?.isConnected()) return null;
-          try {
-            progress.stage = `${reason}，正切换至本机 Chrome 独立标签页...`;
-            emitProgress();
-            const created = await options.chromeBridge.call<{
-              tabId: number;
-              url: string;
-              title: string;
-            }>(
-              'create_tab',
-              { url: escalateUrl, active: false, timeoutMs: 15_000 },
-              20_000
-            );
-            chromeTabId = created.tabId;
-            // Tear down blocked Electron window cleanly once Chrome tab is live,
-            // while keeping resumeHuman + showWindow handle active for the Chrome tab!
-            destroyIsolatedWorkerTab(workerTab);
-            workerTab = null;
-            progress.tabLabel = `AI Chrome 标签页 #${index + 1}`;
-            syncRuntimeHandle();
-            return createChromeTabDriver(
-              options.chromeBridge,
-              created.tabId,
-              created.url || escalateUrl,
-              created.title || ''
-            );
-          } catch (escErr) {
-            const msg = escErr instanceof Error ? escErr.message : String(escErr);
-            if (/不支持的桥接\s*RPC\s*方法/i.test(msg)) {
-              chromeMultiTabUnsupported = true;
-              pushWorkerLog(
-                '本机 Chrome 扩展脚本缓存仍是旧版（暂不支持并行新建标签页），请前往 chrome://extensions 点击扩展卡片的「刷新 ↻」图标重载至 v1.0.6；当前改用内置窗口人工协助'
-              );
-            } else {
-              pushWorkerLog(`切换本机 Chrome 失败：${msg}`);
-            }
-            return null;
-          }
-        };
-
         const aiResult = await runWorkerAiAgentLoop({
           initialDriver: createElectronTabDriver(tab),
           target,
@@ -2358,8 +1967,6 @@ export async function runParallelHarvestBatch(
           },
           pushLog: pushWorkerLog,
           pauseForHuman: pauseWorkerForHuman,
-          // Native single-browser first: never auto-jump to external Chrome; pop isolated native worker window for human verification instead
-          escalateToChromeTab: undefined,
         });
 
         title = aiResult.title;
@@ -2448,11 +2055,6 @@ export async function runParallelHarvestBatch(
       progress.windowVisible = false;
       options.onRegisterHandle?.(progress.targetId, null);
       destroyIsolatedWorkerTab(workerTab);
-      if (chromeTabId !== null && options.chromeBridge?.isConnected()) {
-        await options.chromeBridge
-          .call('close_tab', { tabId: chromeTabId }, 4000)
-          .catch(() => {});
-      }
       emitProgress();
     }
   };

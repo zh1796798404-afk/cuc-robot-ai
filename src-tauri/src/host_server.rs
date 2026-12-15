@@ -550,6 +550,7 @@ async fn handle_notify(
     Json(req): Json<NotifyReq>,
 ) -> Result<Json<OkResp>, (StatusCode, Json<Value>)> {
     st.check_auth(&headers)?;
+    #[allow(unused_mut)]
     let mut builder = st
         .app
         .notification()

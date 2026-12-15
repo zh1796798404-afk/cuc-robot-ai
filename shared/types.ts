@@ -88,7 +88,6 @@ export type PluginExecutionTier = 'auto' | 'http_fast' | 'browser_real';
 export interface PluginExecutionProfile {
   tier: PluginExecutionTier;
   detailTier?: PluginExecutionTier;
-  preferredEngine?: BrowserEngineMode;
   resolvedListUrl?: string;
   autoEscalateToBrowser: boolean;
   benchmarkedAt?: string;
@@ -131,7 +130,6 @@ export interface AppSettings {
   delayMsMax: number;
   respectRobotsAdvisory: boolean;
   authorName: string;
-  autoChromeDomains?: string[];
 }
 
 export type HarvestStatus =
@@ -334,29 +332,6 @@ export interface BrowserBounds {
   height: number;
 }
 
-export type BrowserEngineMode = 'embedded' | 'chrome_extension';
-
-export interface ChromeBridgeStatus {
-  mode: BrowserEngineMode;
-  connected: boolean;
-  port: number;
-  extensionVersion?: string;
-  supportsMultiTab?: boolean;
-  activeTabId?: number;
-  activeTabUrl?: string;
-  activeTabTitle?: string;
-  lastHeartbeat?: string;
-  extensionDirPath: string;
-}
-
-export interface EngineSwitchPrompt {
-  requestId: string;
-  targetEngine: 'chrome_extension';
-  targetUrl: string;
-  reason: string;
-  createdAt: string;
-}
-
 export interface BrowserState {
   url: string;
   title: string;
@@ -365,8 +340,6 @@ export interface BrowserState {
   canGoForward: boolean;
   pickerActive: boolean;
   zoomFactor: number;
-  engineMode?: BrowserEngineMode;
-  chromeConnected?: boolean;
 }
 
 export interface PickedElementInfo {

@@ -8,7 +8,6 @@ import type {
   ScheduleWorkerProgress,
 } from '@shared/types';
 import { IPC_CHANNELS } from '@shared/ipc';
-import type { ChromeBridgeServer } from './chromeBridgeServer';
 import { runParallelHarvestBatch, type WorkerRuntimeHandle } from './parallelHarvestEngine';
 import { localStore } from './store';
 
@@ -72,7 +71,7 @@ export class SchedulerService {
   private readonly liveWorkers = new Map<string, ScheduleWorkerProgress[]>();
   private readonly workerHandles = new Map<string, WorkerRuntimeHandle>();
 
-  constructor(private readonly chromeBridge: ChromeBridgeServer) {}
+  constructor() {}
 
   attachWindow(win: BrowserWindow): void {
     this.win = win;
@@ -283,7 +282,6 @@ export class SchedulerService {
         title: params.title,
         targets: params.targets,
         concurrency: params.concurrency || 3,
-        chromeBridge: this.chromeBridge,
         signal: ctrl.signal,
         onProgress: params.onProgress,
       });
@@ -327,7 +325,6 @@ export class SchedulerService {
         title: task.name,
         targets: task.targets,
         concurrency: task.concurrency,
-        chromeBridge: this.chromeBridge,
         signal: ctrl.signal,
         onRegisterHandle: (targetId, handle) => {
           const key = `${task.id}:${targetId}`;

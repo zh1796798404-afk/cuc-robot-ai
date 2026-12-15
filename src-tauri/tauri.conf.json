@@ -26,9 +26,6 @@
     "externalBin": [
       "binaries/cuc-engine"
     ],
-    "resources": [
-      "../chrome-extension"
-    ],
     "macOS": {
       "minimumSystemVersion": "12.0"
     }

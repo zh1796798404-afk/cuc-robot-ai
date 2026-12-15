@@ -260,10 +260,6 @@ export function validatePluginPackage(
     executionNormalized = {
       tier: normalizeTier(ex.tier),
       detailTier: ex.detailTier !== undefined ? normalizeTier(ex.detailTier) : undefined,
-      preferredEngine:
-        ex.preferredEngine === 'chrome_extension' || ex.preferredEngine === 'embedded'
-          ? ex.preferredEngine
-          : undefined,
       resolvedListUrl:
         typeof ex.resolvedListUrl === 'string' && ex.resolvedListUrl.trim()
           ? ex.resolvedListUrl.trim()

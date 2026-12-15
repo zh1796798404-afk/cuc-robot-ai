@@ -57,14 +57,14 @@ function detectAntiBotObstacle(snapshot: PageInspectionSnapshot): {
     return {
       blocked: true,
       reason:
-        '内置浏览器打开该网站时触发了访问受限或安全风控验证，建议切换至本机真实 Chrome 浏览器继续零 Token 采集。',
+        '检测到目标网站出现人机验证或安全检查，请在左侧内置浏览器中完成验证后点击「我已完成，继续」。',
     };
   }
   if ((sig?.visibleTextLength ?? 0) < 120 && (snapshot.candidateLists?.length ?? 0) === 0) {
     return {
       blocked: true,
       reason:
-        '内置浏览器未能正常加载目标网页主体内容（可能受到站点风控限制），建议切换至本机真实 Chrome 浏览器重试。',
+        '目标网页主体尚未加载完成或需要人工验证，请在左侧内置浏览器检查并完成后点击「我已完成，继续」。',
     };
   }
   return { blocked: false, reason: '' };
@@ -416,7 +416,6 @@ export class HarvestOrchestrator {
   }
 
   async stopHarvest(): Promise<void> {
-    this.browserEngine.cancelPendingSwitchPrompt();
     if (!this.state) return;
     const runId = this.state.runId;
     this.stopRequestedForRun = runId;
@@ -435,7 +434,6 @@ export class HarvestOrchestrator {
 
   async startHarvest(req: StartHarvestRequest): Promise<HarvestRunState> {
     // Cancel any previous in-flight run cleanly
-    this.browserEngine.cancelPendingSwitchPrompt();
     if (this.activeRunId) {
       this.stopRequestedForRun = this.activeRunId;
       this.releasePauseGate();
@@ -963,52 +961,11 @@ export class HarvestOrchestrator {
 
     if (!(await this.waitIfPaused(runId))) return;
 
-    let skipInitialNavigate = false;
-    const chromeSwitchDeclined = true;
-
-    // Native single-browser first: only auto-switch to external Chrome if the user explicitly remembered this domain in Settings.
-    if (
-      plugin.execution?.preferredEngine === 'chrome_extension' &&
-      this.browserEngine.getEngineMode() === 'embedded'
-    ) {
-      let rememberedDomain = false;
-      try {
-        const host = new URL(targetUrl).hostname.toLowerCase().replace(/^www\./, '');
-        const remembered = localStore.getSettings().autoChromeDomains || [];
-        rememberedDomain = remembered.some((d: string) => {
-          const clean = String(d || '').toLowerCase().replace(/^www\./, '');
-          return Boolean(clean && (host === clean || host.endsWith(`.${clean}`)));
-        });
-      } catch {
-        rememberedDomain = false;
-      }
-
-      if (rememberedDomain) {
-        const switchRes = await this.browserEngine.requestSwitchToChrome(
-          `按已记住的站点策略自动切换至本机 Chrome 执行插件「${plugin.name}」。`,
-          targetUrl
-        );
-        if (this.isRunCancelled(runId)) return;
-        if (switchRes.approved) {
-          this.pushStep(
-            runId,
-            'success',
-            '已按记住的网站策略自动切至本机 Chrome（免弹窗）',
-            switchRes.currentUrl || targetUrl
-          );
-          if (switchRes.currentUrl && !switchRes.error) {
-            skipInitialNavigate = true;
-          }
-        }
-      }
-    }
-
     await this.executePluginExtractionLoop(runId, plugin, targetUrl, maxPages, {
-      skipInitialNavigate,
+      skipInitialNavigate: false,
       allowAiSelfHealHint: allowAiSelfHeal ?? plugin.policy?.allowAiSelfHeal ?? true,
       fetchDetail,
       detailMaxItems,
-      chromeSwitchDeclined,
     });
   }
 
@@ -1206,7 +1163,6 @@ export class HarvestOrchestrator {
       allowAiSelfHealHint: boolean;
       fetchDetail: boolean;
       detailMaxItems: number;
-      chromeSwitchDeclined?: boolean;
     }
   ): Promise<void> {
     const execProfile = plugin.execution;
@@ -1216,14 +1172,8 @@ export class HarvestOrchestrator {
       !plugin.preActions?.length ||
       plugin.preActions.every((a) => a.type === 'wait_selector' || a.type === 'wait_ms');
 
-    const skipL1ForChromePreferred =
-      this.browserEngine.getEngineMode() === 'chrome_extension' &&
-      execProfile?.preferredEngine === 'chrome_extension' &&
-      tierPref !== 'http_fast';
-
     const tryListFast =
       !options.skipInitialNavigate &&
-      !skipL1ForChromePreferred &&
       (tierPref === 'http_fast' ||
         (tierPref === 'auto' &&
           (hasOnlyPassivePreActions || Boolean(execProfile?.resolvedListUrl))));
@@ -1513,18 +1463,7 @@ export class HarvestOrchestrator {
 
     // Build reusable shareable draft plugin
     const now = new Date().toISOString();
-    const usedChromeEngine = this.browserEngine.getEngineMode() === 'chrome_extension';
-    const nextExecution: PluginExecutionProfile | undefined = usedChromeEngine
-      ? {
-          tier: execProfile?.tier ?? 'browser_real',
-          ...(execProfile?.detailTier ? { detailTier: execProfile.detailTier } : {}),
-          ...(execProfile?.resolvedListUrl ? { resolvedListUrl: execProfile.resolvedListUrl } : {}),
-          autoEscalateToBrowser: execProfile?.autoEscalateToBrowser ?? true,
-          ...(execProfile?.benchmarkedAt ? { benchmarkedAt: execProfile.benchmarkedAt } : {}),
-          ...(execProfile?.benchmarkNote ? { benchmarkNote: execProfile.benchmarkNote } : {}),
-          preferredEngine: 'chrome_extension',
-        }
-      : execProfile;
+    const nextExecution: PluginExecutionProfile | undefined = execProfile;
 
     const updatedDraft: WebHarvesterPlugin = {
       ...plugin,
@@ -3449,29 +3388,19 @@ export class HarvestOrchestrator {
         sleep(4000).then(() => null),
       ]);
 
-      const preferChrome =
-        this.browserEngine.getEngineMode() === 'chrome_extension' ||
-        draftPlugin.execution?.preferredEngine === 'chrome_extension';
-
       if (!profile) {
         return {
           ...draftPlugin,
           execution: {
-            tier: preferChrome ? 'browser_real' : 'auto',
+            tier: 'auto',
             ...(draftPlugin.detail?.enabled ? { detailTier: 'auto' } : {}),
-            ...(preferChrome ? { preferredEngine: 'chrome_extension' as const } : {}),
             ...(resolvedListUrl ? { resolvedListUrl } : {}),
             autoEscalateToBrowser: true,
           },
         };
       }
 
-      const finalProfile: PluginExecutionProfile = preferChrome
-        ? {
-            ...profile,
-            preferredEngine: 'chrome_extension',
-          }
-        : profile;
+      const finalProfile: PluginExecutionProfile = profile;
 
       this.pushStep(
         runId,
@@ -3521,33 +3450,6 @@ export class HarvestOrchestrator {
         this.state.draftPlugin,
         resolvedListUrl
       );
-    }
-
-    if (
-      this.state.draftPlugin &&
-      this.browserEngine.getEngineMode() === 'chrome_extension' &&
-      this.state.draftPlugin.execution?.preferredEngine !== 'chrome_extension'
-    ) {
-      this.state.draftPlugin = {
-        ...this.state.draftPlugin,
-        execution: {
-          tier: this.state.draftPlugin.execution?.tier ?? 'browser_real',
-          ...(this.state.draftPlugin.execution?.detailTier
-            ? { detailTier: this.state.draftPlugin.execution.detailTier }
-            : {}),
-          ...(this.state.draftPlugin.execution?.resolvedListUrl
-            ? { resolvedListUrl: this.state.draftPlugin.execution.resolvedListUrl }
-            : {}),
-          autoEscalateToBrowser: this.state.draftPlugin.execution?.autoEscalateToBrowser ?? true,
-          ...(this.state.draftPlugin.execution?.benchmarkedAt
-            ? { benchmarkedAt: this.state.draftPlugin.execution.benchmarkedAt }
-            : {}),
-          ...(this.state.draftPlugin.execution?.benchmarkNote
-            ? { benchmarkNote: this.state.draftPlugin.execution.benchmarkNote }
-            : {}),
-          preferredEngine: 'chrome_extension',
-        },
-      };
     }
 
     this.emitState();
@@ -3656,7 +3558,6 @@ export class HarvestOrchestrator {
       patternSet.add(deriveUrlPattern(currentUrl));
     }
 
-    const usedChromeEngine = this.browserEngine.getEngineMode() === 'chrome_extension';
     const candidate: WebHarvesterPlugin = {
       schemaVersion: '1.0',
       kind: 'webharvester-plugin',
@@ -3674,15 +3575,6 @@ export class HarvestOrchestrator {
       extract: params.extract,
       pagination: params.pagination,
       detail: params.detail,
-      ...(usedChromeEngine
-        ? {
-            execution: {
-              tier: 'browser_real' as const,
-              autoEscalateToBrowser: true,
-              preferredEngine: 'chrome_extension' as const,
-            },
-          }
-        : {}),
       policy: {
         zeroTokenMode: true,
         allowAiSelfHeal: true,

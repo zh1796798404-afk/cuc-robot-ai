@@ -2,13 +2,10 @@ import type {
   AgentChatMessage,
   AppSettings,
   BrowserBounds,
-  BrowserEngineMode,
   BrowserState,
   ChatImageAttachment,
   ChatSessionsState,
-  ChromeBridgeStatus,
   ColumnDef,
-  EngineSwitchPrompt,
   EnrichDetailRequest,
   ExportDataRequest,
   HarvestHistoryItem,
@@ -41,14 +38,7 @@ export const IPC_CHANNELS = {
   BROWSER_START_REGION_CAPTURE: 'browser:startRegionCapture',
   BROWSER_CANCEL_REGION_CAPTURE: 'browser:cancelRegionCapture',
   BROWSER_CAPTURE_VIEWPORT: 'browser:captureViewport',
-  BROWSER_GET_ENGINE_STATUS: 'browser:getEngineStatus',
-  BROWSER_SET_ENGINE_MODE: 'browser:setEngineMode',
-  BROWSER_OPEN_EXTENSION_DIR: 'browser:openExtensionDir',
-  BROWSER_ACTIVATE_CHROME: 'browser:activateChrome',
-  BROWSER_RESOLVE_SWITCH_PROMPT: 'browser:resolveSwitchPrompt',
   BROWSER_STATE_EVENT: 'browser:stateEvent',
-  BROWSER_ENGINE_STATUS_EVENT: 'browser:engineStatusEvent',
-  BROWSER_SWITCH_PROMPT_EVENT: 'browser:switchPromptEvent',
   BROWSER_ELEMENT_PICKED: 'browser:elementPicked',
   BROWSER_REGION_CAPTURED: 'browser:regionCaptured',
 
@@ -132,18 +122,7 @@ export interface HarvesterAPI {
   startRegionCapture: () => Promise<void>;
   cancelRegionCapture: () => Promise<void>;
   captureViewportScreenshot: () => Promise<ChatImageAttachment | null>;
-  getBrowserEngineStatus: () => Promise<ChromeBridgeStatus>;
-  setBrowserEngineMode: (mode: BrowserEngineMode) => Promise<ChromeBridgeStatus>;
-  openChromeExtensionDir: () => Promise<{ ok: boolean; path: string }>;
-  activateChromeApp: () => Promise<{ ok: boolean }>;
-  resolveEngineSwitchPrompt: (
-    requestId: string,
-    approved: boolean,
-    rememberDomain?: boolean
-  ) => Promise<{ ok: boolean; error?: string }>;
   onBrowserState: (cb: (state: BrowserState) => void) => () => void;
-  onBrowserEngineStatus: (cb: (status: ChromeBridgeStatus) => void) => () => void;
-  onBrowserSwitchPrompt: (cb: (prompt: EngineSwitchPrompt | null) => void) => () => void;
   onElementPicked: (cb: (info: PickedElementInfo) => void) => () => void;
   onRegionCaptured: (cb: (attachment: ChatImageAttachment) => void) => () => void;
 

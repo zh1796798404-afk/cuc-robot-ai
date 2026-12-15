@@ -75,7 +75,6 @@ export const PackagePluginModal: React.FC<PackagePluginModalProps> = ({
       return {
         tier: 'http_fast',
         detailTier: draft.detail?.enabled ? 'http_fast' : undefined,
-        preferredEngine: base?.preferredEngine,
         resolvedListUrl: base?.resolvedListUrl,
         autoEscalateToBrowser: true,
         benchmarkedAt: base?.benchmarkedAt,
@@ -86,7 +85,6 @@ export const PackagePluginModal: React.FC<PackagePluginModalProps> = ({
       return {
         tier: 'browser_real',
         detailTier: draft.detail?.enabled ? 'browser_real' : undefined,
-        preferredEngine: base?.preferredEngine,
         resolvedListUrl: base?.resolvedListUrl,
         autoEscalateToBrowser: true,
         benchmarkedAt: base?.benchmarkedAt,

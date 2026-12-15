@@ -60,13 +60,9 @@
     "files": [
       "dist/**/*",
       "dist-electron/**/*",
-      "chrome-extension/**/*",
       "build/icon.png",
       "package.json",
       "!node_modules/**/*"
-    ],
-    "asarUnpack": [
-      "chrome-extension/**/*"
     ],
     "mac": {
       "icon": "build/icon.icns",

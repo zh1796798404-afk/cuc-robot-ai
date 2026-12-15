@@ -4,13 +4,10 @@ import type {
   AgentChatMessage,
   AppSettings,
   BrowserBounds,
-  BrowserEngineMode,
   BrowserState,
   ChatImageAttachment,
   ChatSessionsState,
-  ChromeBridgeStatus,
   ColumnDef,
-  EngineSwitchPrompt,
   EnrichDetailRequest,
   ExportDataRequest,
   HarvestRunState,
@@ -52,44 +49,11 @@ const api: HarvesterAPI = {
   startRegionCapture: () => ipcRenderer.invoke(IPC_CHANNELS.BROWSER_START_REGION_CAPTURE),
   cancelRegionCapture: () => ipcRenderer.invoke(IPC_CHANNELS.BROWSER_CANCEL_REGION_CAPTURE),
   captureViewportScreenshot: () => ipcRenderer.invoke(IPC_CHANNELS.BROWSER_CAPTURE_VIEWPORT),
-  getBrowserEngineStatus: () => ipcRenderer.invoke(IPC_CHANNELS.BROWSER_GET_ENGINE_STATUS),
-  setBrowserEngineMode: (mode: BrowserEngineMode) =>
-    ipcRenderer.invoke(IPC_CHANNELS.BROWSER_SET_ENGINE_MODE, mode),
-  openChromeExtensionDir: () => ipcRenderer.invoke(IPC_CHANNELS.BROWSER_OPEN_EXTENSION_DIR),
-  activateChromeApp: () => ipcRenderer.invoke(IPC_CHANNELS.BROWSER_ACTIVATE_CHROME),
-  resolveEngineSwitchPrompt: (
-    requestId: string,
-    approved: boolean,
-    rememberDomain?: boolean
-  ) =>
-    ipcRenderer.invoke(
-      IPC_CHANNELS.BROWSER_RESOLVE_SWITCH_PROMPT,
-      requestId,
-      approved,
-      rememberDomain
-    ),
   onBrowserState: (cb: (state: BrowserState) => void) => {
     const listener = (_event: Electron.IpcRendererEvent, state: BrowserState) => cb(state);
     ipcRenderer.on(IPC_CHANNELS.BROWSER_STATE_EVENT, listener);
     return () => {
       ipcRenderer.removeListener(IPC_CHANNELS.BROWSER_STATE_EVENT, listener);
-    };
-  },
-  onBrowserEngineStatus: (cb: (status: ChromeBridgeStatus) => void) => {
-    const listener = (_event: Electron.IpcRendererEvent, status: ChromeBridgeStatus) => cb(status);
-    ipcRenderer.on(IPC_CHANNELS.BROWSER_ENGINE_STATUS_EVENT, listener);
-    return () => {
-      ipcRenderer.removeListener(IPC_CHANNELS.BROWSER_ENGINE_STATUS_EVENT, listener);
-    };
-  },
-  onBrowserSwitchPrompt: (cb: (prompt: EngineSwitchPrompt | null) => void) => {
-    const listener = (
-      _event: Electron.IpcRendererEvent,
-      prompt: EngineSwitchPrompt | null
-    ) => cb(prompt);
-    ipcRenderer.on(IPC_CHANNELS.BROWSER_SWITCH_PROMPT_EVENT, listener);
-    return () => {
-      ipcRenderer.removeListener(IPC_CHANNELS.BROWSER_SWITCH_PROMPT_EVENT, listener);
     };
   },
   onElementPicked: (cb: (info: PickedElementInfo) => void) => {

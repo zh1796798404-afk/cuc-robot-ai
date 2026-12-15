@@ -94,7 +94,6 @@ class LocalStore {
       delayMsMax: 2500,
       respectRobotsAdvisory: true,
       authorName: '我的插件',
-      autoChromeDomains: [],
     };
 
     const saved = this.readJson<Partial<AppSettings>>('settings.json', {});
@@ -108,9 +107,6 @@ class LocalStore {
       apiBaseUrl: saved.apiBaseUrl || defaults.apiBaseUrl,
       apiKey: saved.apiKey !== undefined ? saved.apiKey : defaults.apiKey,
       model: migratedModel,
-      autoChromeDomains: Array.isArray(saved.autoChromeDomains)
-        ? Array.from(new Set(saved.autoChromeDomains.map((d) => String(d || '').trim().toLowerCase()).filter(Boolean)))
-        : [],
     };
 
     // Persist initial seeded config or legacy model auto-migration

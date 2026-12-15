@@ -4,13 +4,10 @@ import type {
   AgentChatMessage,
   AppSettings,
   BrowserBounds,
-  BrowserEngineMode,
   BrowserState,
   ChatImageAttachment,
   ChatSessionSummary,
-  ChromeBridgeStatus,
   ColumnDef,
-  EngineSwitchPrompt,
   EnrichDetailRequest,
   ExportDataRequest,
   HarvestHistoryItem,
@@ -29,7 +26,6 @@ import { AgentChatPane } from './components/AgentChatPane';
 import { SettingsView } from './components/SettingsView';
 import { PackagePluginModal } from './components/PackagePluginModal';
 import { ImportPluginJsonModal } from './components/ImportPluginJsonModal';
-import { ChromeSwitchModal } from './components/ChromeSwitchModal';
 import { ToastStack } from './components/Toast';
 import type {
   DetailReaderItem,
@@ -47,13 +43,6 @@ const INITIAL_BROWSER_STATE: BrowserState = {
   canGoForward: false,
   pickerActive: false,
   zoomFactor: 1.0,
-};
-
-const INITIAL_ENGINE_STATUS: ChromeBridgeStatus = {
-  mode: 'embedded',
-  connected: false,
-  port: 17892,
-  extensionDirPath: '',
 };
 
 async function copyTextUniversal(text: string): Promise<boolean> {
@@ -98,10 +87,6 @@ export const App: React.FC = () => {
     useState<WebHarvesterPlugin | null>(null);
   const [harvestState, setHarvestState] = useState<HarvestRunState | null>(null);
   const [browserState, setBrowserState] = useState<BrowserState>(INITIAL_BROWSER_STATE);
-  const [engineStatus, setEngineStatus] =
-    useState<ChromeBridgeStatus>(INITIAL_ENGINE_STATUS);
-  const [chromePreviewUrl, setChromePreviewUrl] = useState<string | null>(null);
-  const [isRefreshingPreview, setIsRefreshingPreview] = useState(false);
 
   // Conversational multimodal Agent state (persisted multi-session)
   const [chatMessages, setChatMessages] = useState<AgentChatMessage[]>([]);
@@ -157,18 +142,14 @@ export const App: React.FC = () => {
     });
   }, []);
 
-  // All Modals & SideSheets (strictly tracked for WebContentsView anti-occlusion)
+  // All Modals & SideSheets (strictly tracked for native browser view anti-occlusion)
   const [showSettingsSheet, setShowSettingsSheet] = useState(false);
-  const [engineMenuOpen, setEngineMenuOpen] = useState(false);
   const [packagingDraft, setPackagingDraft] = useState<WebHarvesterPlugin | null>(null);
   const [showImportJsonModal, setShowImportJsonModal] = useState(false);
   const [enrichModalOpen, setEnrichModalOpen] = useState(false);
   const [readingDetail, setReadingDetail] = useState<DetailReaderItem | null>(null);
   const [inspectingPlugin, setInspectingPlugin] = useState<WebHarvesterPlugin | null>(null);
   const [previewImage, setPreviewImage] = useState<ChatImageAttachment | null>(null);
-  const [switchPrompt, setSwitchPrompt] = useState<EngineSwitchPrompt | null>(null);
-  const [isResolvingSwitchPrompt, setIsResolvingSwitchPrompt] = useState(false);
-  const [switchPromptError, setSwitchPromptError] = useState<string | null>(null);
 
   // Async action flags
   const [isStarting, setIsStarting] = useState(false);
@@ -178,7 +159,6 @@ export const App: React.FC = () => {
   const [toasts, setToasts] = useState<ToastItem[]>([]);
   const prevStatusRef = useRef<HarvestRunState['status']>('idle');
   const prevBrowserUrlRef = useRef<string>('');
-  const prevChromeConnectedRef = useRef<boolean>(false);
   const lastLiveRunIdRef = useRef<string | null>(null);
   const pausedScheduleWorkersRef = useRef<Set<string>>(new Set());
 
@@ -230,7 +210,6 @@ export const App: React.FC = () => {
       api.listHistory().catch(() => []),
       api.getHarvestState().catch(() => null),
       api.listChatSessions().catch(() => null),
-      api.getBrowserEngineStatus().catch(() => null),
       api.listSchedules().catch(() => []),
     ]).then(
       ([
@@ -239,7 +218,6 @@ export const App: React.FC = () => {
         loadedHistory,
         loadedHarvest,
         loadedChatSessions,
-        loadedEngine,
         loadedSchedules,
       ]) => {
         if (!mounted) return;
@@ -254,10 +232,6 @@ export const App: React.FC = () => {
           setActiveChatSessionId(loadedChatSessions.activeSessionId);
           setChatSessions(loadedChatSessions.sessions);
           setChatMessages(loadedChatSessions.messages);
-        }
-        if (loadedEngine) {
-          setEngineStatus(loadedEngine);
-          prevChromeConnectedRef.current = loadedEngine.connected;
         }
         if (loadedSchedules) {
           setSchedules(loadedSchedules);
@@ -319,30 +293,6 @@ export const App: React.FC = () => {
       prevBrowserUrlRef.current = nextBrowser.url;
     });
 
-    const unsubEngine = api.onBrowserEngineStatus((nextEngine) => {
-      const wasConnected = prevChromeConnectedRef.current;
-      prevChromeConnectedRef.current = nextEngine.connected;
-      setEngineStatus(nextEngine);
-      if (!nextEngine.connected) {
-        setChromePreviewUrl(null);
-      } else {
-        setSwitchPromptError(null);
-        if (!wasConnected && nextEngine.mode === 'chrome_extension') {
-          pushToast(
-            'success',
-            '已连接到本机 Chrome',
-            nextEngine.activeTabTitle || nextEngine.activeTabUrl || '可直接通过对话操控采集'
-          );
-        }
-      }
-    });
-
-    const unsubSwitchPrompt = api.onBrowserSwitchPrompt((nextPrompt) => {
-      setSwitchPrompt(nextPrompt);
-      setSwitchPromptError(null);
-      setIsResolvingSwitchPrompt(false);
-    });
-
     const unsubChat = api.onChatMessages((nextMessages) => {
       setChatMessages(nextMessages);
     });
@@ -386,8 +336,6 @@ export const App: React.FC = () => {
       mounted = false;
       unsubHarvest();
       unsubBrowser();
-      unsubEngine();
-      unsubSwitchPrompt();
       unsubChat();
       unsubChatSessions();
       unsubSchedules();
@@ -405,12 +353,9 @@ export const App: React.FC = () => {
     }
   }, [activeView, refreshPlugins, refreshHistory]);
 
-  // Strict Electron WebContentsView Anti-Occlusion Guard:
-  // Visible ONLY when activeView === 'browser', engineMode === 'embedded', a real page is loaded, AND zero Modal/SideSheet is open.
-  const isChromeMode = engineStatus.mode === 'chrome_extension';
-  const effectiveBrowserUrl = isChromeMode
-    ? engineStatus.activeTabUrl || browserState.url || ''
-    : browserState.url;
+  // Strict Native Browser View Anti-Occlusion Guard:
+  // Visible ONLY when activeView === 'browser', a real page is loaded, AND zero Modal/SideSheet is open.
+  const effectiveBrowserUrl = browserState.url || '';
 
   const hasRealPage = Boolean(
     effectiveBrowserUrl &&
@@ -418,26 +363,21 @@ export const App: React.FC = () => {
       !effectiveBrowserUrl.startsWith('chrome://')
   );
 
-  const canOperateBrowser = isChromeMode
-    ? engineStatus.connected && hasRealPage
-    : hasRealPage;
+  const canOperateBrowser = hasRealPage;
 
   const hasAnyModalOpen = Boolean(
     showSettingsSheet ||
-      engineMenuOpen ||
       scheduleModalOpen ||
       packagingDraft ||
       showImportJsonModal ||
       enrichModalOpen ||
       readingDetail ||
       inspectingPlugin ||
-      previewImage ||
-      switchPrompt
+      previewImage
   );
 
   const shouldShowBrowser =
     activeView === 'browser' &&
-    engineStatus.mode === 'embedded' &&
     hasRealPage &&
     !hasAnyModalOpen;
 
@@ -524,13 +464,7 @@ export const App: React.FC = () => {
     const api = window.harvesterAPI;
     if (!api) return;
     if (!canOperateBrowser) {
-      pushToast(
-        'warning',
-        isChromeMode ? '本机 Chrome 尚未连接或无有效网页' : '请先打开目标网页',
-        isChromeMode
-          ? '请先连接 Chrome 扩展并打开任意网页标签页'
-          : '打开网页后即可拖拽框选目标区域'
-      );
+      pushToast('warning', '请先打开目标网页', '打开网页后即可拖拽框选目标区域');
       return;
     }
     const startNow = () => {
@@ -545,7 +479,7 @@ export const App: React.FC = () => {
     } else {
       startNow();
     }
-  }, [activeView, canOperateBrowser, isChromeMode, pushToast]);
+  }, [activeView, canOperateBrowser, pushToast]);
 
   const handleCancelRegionCapture = useCallback(() => {
     setRegionCaptureActive(false);
@@ -556,25 +490,15 @@ export const App: React.FC = () => {
     const api = window.harvesterAPI;
     if (!api || isCapturingViewport) return;
     if (!canOperateBrowser) {
-      pushToast(
-        'warning',
-        isChromeMode ? '本机 Chrome 尚未连接或无有效网页' : '请先打开目标网页'
-      );
+      pushToast('warning', '请先打开目标网页');
       return;
     }
     setIsCapturingViewport(true);
     try {
       const attachment = await api.captureViewportScreenshot();
       if (attachment) {
-        if (isChromeMode) {
-          setChromePreviewUrl(attachment.dataUrl);
-        }
         setPendingImages((prev) => [...prev.slice(-3), attachment]);
-        pushToast(
-          'success',
-          isChromeMode ? '已截取 Chrome 画面' : '已截取当前画面',
-          '已加入右侧对话附件'
-        );
+        pushToast('success', '已截取当前画面', '已加入右侧对话附件');
       } else {
         pushToast('warning', '暂无法截取当前画面', '请等待页面加载完成后重试');
       }
@@ -583,136 +507,7 @@ export const App: React.FC = () => {
     } finally {
       setIsCapturingViewport(false);
     }
-  }, [canOperateBrowser, isChromeMode, isCapturingViewport, pushToast]);
-
-  const handleChangeEngineMode = useCallback(
-    async (mode: BrowserEngineMode) => {
-      const api = window.harvesterAPI;
-      if (!api) return;
-      setActiveView('browser');
-      setRegionCaptureActive(false);
-      try {
-        const nextStatus = await api.setBrowserEngineMode(mode);
-        setEngineStatus(nextStatus);
-        prevChromeConnectedRef.current = nextStatus.connected;
-        if (mode === 'embedded') {
-          pushToast('info', '已切换至内置浏览器');
-        } else if (nextStatus.connected) {
-          pushToast(
-            'success',
-            '已切换至本机 Chrome',
-            nextStatus.activeTabTitle || nextStatus.activeTabUrl || '实时同步中'
-          );
-        }
-      } catch (err) {
-        pushToast(
-          'error',
-          '切换浏览器引擎失败',
-          err instanceof Error ? err.message : String(err)
-        );
-      }
-    },
-    [pushToast]
-  );
-
-  const handleOpenChromeExtensionDir = useCallback(async () => {
-    const api = window.harvesterAPI;
-    if (!api) return;
-    try {
-      const res = await api.openChromeExtensionDir();
-      if (res.ok) {
-        pushToast('info', '已打开扩展目录', res.path);
-      } else {
-        pushToast('error', '无法打开扩展目录', res.path);
-      }
-    } catch {
-      pushToast('error', '打开扩展目录失败');
-    }
-  }, [pushToast]);
-
-  const handleActivateChromeApp = useCallback(() => {
-    window.harvesterAPI?.activateChromeApp().catch(() => {});
-  }, []);
-
-  const handleApproveSwitchPrompt = useCallback(async (rememberDomain = false) => {
-    const api = window.harvesterAPI;
-    if (!api || !switchPrompt || isResolvingSwitchPrompt) return;
-    setIsResolvingSwitchPrompt(true);
-    setSwitchPromptError(null);
-    try {
-      const res = await api.resolveEngineSwitchPrompt(
-        switchPrompt.requestId,
-        true,
-        rememberDomain
-      );
-      if (!res.ok) {
-        setSwitchPromptError(
-          res.error || '请先在 Chrome 中加载扩展，显示已连接后再点击允许'
-        );
-        return;
-      }
-      setSwitchPrompt(null);
-      setActiveView('browser');
-      if (rememberDomain) {
-        const refreshed = await api.getSettings().catch(() => null);
-        if (refreshed) setSettings(refreshed);
-      }
-      pushToast(
-        'success',
-        '已切换至本机 Chrome',
-        rememberDomain
-          ? '已记住该网站审批策略，下次自动切换本机 Chrome'
-          : '正在使用你的 Chrome 标签页继续采集'
-      );
-    } catch (err) {
-      setSwitchPromptError(
-        err instanceof Error ? err.message : '切换失败，请重试'
-      );
-    } finally {
-      setIsResolvingSwitchPrompt(false);
-    }
-  }, [isResolvingSwitchPrompt, pushToast, switchPrompt]);
-
-  const handleDeclineSwitchPrompt = useCallback(async () => {
-    const api = window.harvesterAPI;
-    if (!switchPrompt) return;
-    const reqId = switchPrompt.requestId;
-    setSwitchPrompt(null);
-    setSwitchPromptError(null);
-    setIsResolvingSwitchPrompt(false);
-    if (api) {
-      await api.resolveEngineSwitchPrompt(reqId, false).catch(() => {});
-    }
-  }, [switchPrompt]);
-
-  const handleRefreshChromePreview = useCallback(async () => {
-    const api = window.harvesterAPI;
-    if (!api || isRefreshingPreview || !canOperateBrowser) return;
-    setIsRefreshingPreview(true);
-    try {
-      const attachment = await api.captureViewportScreenshot();
-      if (attachment) {
-        setChromePreviewUrl(attachment.dataUrl);
-      } else {
-        pushToast(
-          'warning',
-          '暂无法获取 Chrome 画面预览',
-          '请确认 Chrome 窗口未最小化，或在 chrome://extensions 点刷新更新扩展至 v1.0.1（不影响采集）'
-        );
-      }
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : '';
-      pushToast(
-        'warning',
-        '暂无法刷新 Chrome 预览',
-        msg
-          ? msg.slice(0, 72)
-          : '请在 chrome://extensions 刷新扩展至 v1.0.1 后重试（不影响正常采集）'
-      );
-    } finally {
-      setIsRefreshingPreview(false);
-    }
-  }, [canOperateBrowser, isRefreshingPreview, pushToast]);
+  }, [canOperateBrowser, isCapturingViewport, pushToast]);
 
   // Conversational multimodal Agent callbacks
   const handleSendChatMessage = useCallback(
@@ -1358,11 +1153,7 @@ export const App: React.FC = () => {
           (s.activeWorkers || []).some((w) => w.status === 'paused_human')
         )}
         hasApiKey={Boolean(settings?.apiKey?.trim())}
-        engineMode={engineStatus.mode}
-        chromeConnected={engineStatus.connected}
-        onChangeEngineMode={(mode) => void handleChangeEngineMode(mode)}
         onOpenSettings={() => setShowSettingsSheet(true)}
-        onEngineMenuOpenChange={setEngineMenuOpen}
         disableDrag={hasAnyModalOpen}
       />
 
@@ -1374,12 +1165,8 @@ export const App: React.FC = () => {
             <BrowserStagePane
               browserState={browserState}
               browserVisible={shouldShowBrowser}
-              engineStatus={engineStatus}
-              chromePreviewUrl={chromePreviewUrl}
-              isRefreshingPreview={isRefreshingPreview}
               plugins={plugins}
               regionCaptureActive={regionCaptureActive}
-              isCapturingViewport={isCapturingViewport}
               isBusy={isStarting || isLiveActive}
               onSyncBounds={handleSyncBrowserBounds}
               onNavigate={handleNavigateBrowser}
@@ -1387,15 +1174,8 @@ export const App: React.FC = () => {
               onForward={handleBrowserForward}
               onReload={handleBrowserReload}
               onSetZoom={handleSetBrowserZoom}
-              onStartRegionCapture={handleStartRegionCapture}
               onCancelRegionCapture={handleCancelRegionCapture}
-              onCaptureViewport={() => void handleCaptureViewport()}
               onRunPlugin={handleRunPlugin}
-              onSwitchEngineMode={(mode) => void handleChangeEngineMode(mode)}
-              onOpenChromeExtensionDir={() => void handleOpenChromeExtensionDir()}
-              onActivateChromeApp={handleActivateChromeApp}
-              onRefreshChromePreview={() => void handleRefreshChromePreview()}
-              onCopyText={handleCopyText}
             />
           )}
 
@@ -1530,21 +1310,6 @@ export const App: React.FC = () => {
           onClose={() => setShowImportJsonModal(false)}
           onImportJson={handleImportPluginJson}
           onImportFile={handleImportPluginFile}
-        />
-      )}
-
-      {/* AI-Initiated Switch to Local Chrome Confirmation Modal */}
-      {switchPrompt && (
-        <ChromeSwitchModal
-          prompt={switchPrompt}
-          engineStatus={engineStatus}
-          isResolving={isResolvingSwitchPrompt}
-          errorMessage={switchPromptError}
-          onApprove={(remember) => void handleApproveSwitchPrompt(remember)}
-          onDecline={() => void handleDeclineSwitchPrompt()}
-          onOpenChromeExtensionDir={() => void handleOpenChromeExtensionDir()}
-          onActivateChromeApp={handleActivateChromeApp}
-          onCopyText={handleCopyText}
         />
       )}
 

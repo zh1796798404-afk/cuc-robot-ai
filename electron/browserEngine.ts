@@ -1,25 +1,15 @@
 import {
-  app,
   BrowserWindow,
-  nativeImage,
-  Notification,
   session,
-  shell,
   WebContentsView,
 } from 'electron';
-import { execFile } from 'node:child_process';
 import crypto from 'node:crypto';
-import fs from 'node:fs';
-import path from 'node:path';
 import type {
   ArticleResult,
   BrowserBounds,
-  BrowserEngineMode,
   BrowserState,
   ChatImageAttachment,
-  ChromeBridgeStatus,
   ColumnDef,
-  EngineSwitchPrompt,
   PickedElementInfo,
   PluginDetailRule,
   PluginExtractRule,
@@ -27,14 +17,11 @@ import type {
   PluginPreAction,
   RegionDomContext,
 } from '@shared/types';
-import type { BridgeTabInfo } from '@shared/chromeBridgeProtocol';
 import { normalizeDateTime, pickHigherPrecisionDate } from '@shared/dateNormalizer';
-import { localStore } from './store';
 import { IPC_CHANNELS } from '@shared/ipc';
 import type { PageInspectionSnapshot } from './aiClient';
 import { applyRowFilters, formatLocalDateYMD } from './rowFilter';
-import { applyStealthToSession, getRealChromeProfile } from './browserStealth';
-import { ChromeBridgeServer, resolveChromeExtensionDir } from './chromeBridgeServer';
+import { applyStealthToSession } from './browserStealth';
 
 export { applyRowFilters, formatLocalDateYMD };
 
@@ -175,15 +162,6 @@ export function extractPolicyDomain(rawUrl?: string): string {
   }
 }
 
-export interface SwitchToChromeResult {
-  approved: boolean;
-  connected: boolean;
-  autoApproved?: boolean;
-  currentUrl?: string;
-  currentTitle?: string;
-  error?: string;
-}
-
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
@@ -218,73 +196,6 @@ export function normalizeTargetUrl(rawUrl: string): string {
   return `https://${trimmed}`;
 }
 
-function execFileAsync(file: string, args: string[]): Promise<void> {
-  return new Promise((resolve, reject) => {
-    execFile(file, args, { timeout: 6000 }, (err) => {
-      if (err) reject(err);
-      else resolve();
-    });
-  });
-}
-
-function copyDirRecursive(src: string, dest: string): void {
-  fs.mkdirSync(dest, { recursive: true });
-  for (const entry of fs.readdirSync(src, { withFileTypes: true })) {
-    const srcPath = path.join(src, entry.name);
-    const destPath = path.join(dest, entry.name);
-    if (entry.isDirectory()) {
-      copyDirRecursive(srcPath, destPath);
-    } else if (entry.isFile()) {
-      fs.copyFileSync(srcPath, destPath);
-    }
-  }
-}
-
-function extractBase64FromScreenshotPayload(payload: unknown): {
-  base64?: string;
-  dataUrl?: string;
-  url?: string;
-  title?: string;
-} {
-  if (!payload) return {};
-  if (typeof payload === 'string') {
-    const trimmed = payload.trim();
-    if (!trimmed) return {};
-    if (trimmed.startsWith('data:image/')) {
-      const idx = trimmed.indexOf(',');
-      return {
-        dataUrl: trimmed,
-        base64: idx >= 0 ? trimmed.slice(idx + 1) : undefined,
-      };
-    }
-    return {
-      base64: trimmed,
-      dataUrl: `data:image/jpeg;base64,${trimmed}`,
-    };
-  }
-  if (typeof payload === 'object') {
-    const obj = payload as Record<string, unknown>;
-    const url = typeof obj.url === 'string' ? obj.url : undefined;
-    const title = typeof obj.title === 'string' ? obj.title : undefined;
-    let dataUrl = typeof obj.dataUrl === 'string' ? obj.dataUrl.trim() : '';
-    let base64 = typeof obj.base64 === 'string' ? obj.base64.trim() : '';
-    if (!base64 && dataUrl.startsWith('data:image/')) {
-      const idx = dataUrl.indexOf(',');
-      if (idx >= 0) base64 = dataUrl.slice(idx + 1);
-    }
-    if (!dataUrl && base64) {
-      dataUrl = `data:image/jpeg;base64,${base64}`;
-    }
-    return {
-      base64: base64 || undefined,
-      dataUrl: dataUrl || undefined,
-      url,
-      title,
-    };
-  }
-  return {};
-}
-
 export class BrowserEngine {
   private win: BrowserWindow | null = null;
   private view: WebContentsView | null = null;
@@ -293,22 +204,10 @@ export class BrowserEngine {
   private pickerActive = false;
   private isLoading = false;
   private zoomFactor = 1.0;
-  private engineMode: BrowserEngineMode = 'embedded';
-  private readonly chromeBridge: ChromeBridgeServer | null;
-  private bridgeUnsubs: Array<() => void> = [];
-  private pendingSwitchPrompt: {
-    prompt: EngineSwitchPrompt;
-    resolve: (result: SwitchToChromeResult) => void;
-  } | null = null;
   private readonly pickerPrefix = `__WH_PICK_${crypto.randomBytes(6).toString('hex')}__:`;
-
-  constructor(chromeBridge?: ChromeBridgeServer) {
-    this.chromeBridge = chromeBridge ?? null;
-  }
 
   attach(win: BrowserWindow): void {
     this.win = win;
-    this.bindBridgeListeners();
     const userSession = session.fromPartition(USER_PARTITION);
     const chromeProfile = applyStealthToSession(userSession);
 
@@ -427,8 +326,6 @@ export class BrowserEngine {
   }
 
   destroy(): void {
-    this.cancelPendingSwitchPrompt();
-    this.unbindBridgeListeners();
     if (this.view) {
       try {
         if (this.win && !this.win.isDestroyed()) {
@@ -449,389 +346,6 @@ export class BrowserEngine {
     this.win = null;
   }
 
-  private bindBridgeListeners(): void {
-    this.unbindBridgeListeners();
-    if (!this.chromeBridge) return;
-
-    this.bridgeUnsubs.push(
-      this.chromeBridge.onStatusChange(() => {
-        this.emitEngineStatus();
-        this.emitState();
-      }),
-      this.chromeBridge.onTabUpdate(() => {
-        if (this.engineMode === 'chrome_extension') {
-          this.emitState();
-        }
-      }),
-      this.chromeBridge.onRegionCaptured((attachment) => {
-        if (this.win && !this.win.isDestroyed()) {
-          if (this.win.isMinimized()) this.win.restore();
-          this.win.show();
-          this.win.focus();
-          this.win.webContents.send(IPC_CHANNELS.BROWSER_REGION_CAPTURED, attachment);
-        }
-      })
-    );
-  }
-
-  private unbindBridgeListeners(): void {
-    for (const unsub of this.bridgeUnsubs) {
-      try {
-        unsub();
-      } catch {
-        // Ignore
-      }
-    }
-    this.bridgeUnsubs = [];
-  }
-
-  private isChromeMode(): boolean {
-    return this.engineMode === 'chrome_extension';
-  }
-
-  private requireChromeBridge(): ChromeBridgeServer {
-    if (!this.chromeBridge || !this.chromeBridge.isConnected()) {
-      throw new Error('本机 Chrome 扩展尚未连接，请先在 Chrome 中加载扩展或切回内置浏览器');
-    }
-    return this.chromeBridge;
-  }
-
-  getEngineMode(): BrowserEngineMode {
-    return this.engineMode;
-  }
-
-  getEngineStatus(): ChromeBridgeStatus {
-    if (this.chromeBridge) {
-      return this.chromeBridge.getStatus(this.engineMode);
-    }
-    return {
-      mode: this.engineMode,
-      connected: false,
-      port: 17892,
-      extensionDirPath: resolveChromeExtensionDir(),
-    };
-  }
-
-  setEngineMode(mode: BrowserEngineMode): ChromeBridgeStatus {
-    const nextMode: BrowserEngineMode =
-      mode === 'chrome_extension' ? 'chrome_extension' : 'embedded';
-    this.engineMode = nextMode;
-
-    if (nextMode === 'chrome_extension') {
-      if (this.pickerActive) {
-        this.pickerActive = false;
-        void this.applyElementPickerInPage(false).catch(() => {});
-      }
-      if (this.view && !this.view.webContents.isDestroyed()) {
-        this.view.setVisible(false);
-      }
-      if (this.chromeBridge?.isConnected() && !this.chromeBridge.getActiveTab()) {
-        void this.chromeBridge
-          .call<BridgeTabInfo | null>('get_active_tab', {}, 5000)
-          .then((tab) => {
-            if (tab && typeof tab === 'object') {
-              this.chromeBridge?.updateActiveTabHint(tab);
-            }
-          })
-          .catch(() => {});
-      }
-    } else if (this.view && !this.view.webContents.isDestroyed()) {
-      if (this.visible && this.lastBounds.width >= 60 && this.lastBounds.height >= 60) {
-        this.view.setBounds(this.lastBounds);
-      }
-      this.view.setVisible(this.visible);
-    }
-
-    this.emitEngineStatus();
-    this.emitState();
-    return this.getEngineStatus();
-  }
-
-  async openChromeExtensionDir(): Promise<{ ok: boolean; path: string }> {
-    const sourceDir = this.chromeBridge?.getExtensionDirPath() || resolveChromeExtensionDir();
-    let targetDir = sourceDir;
-
-    // If packaged inside app.asar, mirror to a real directory under userData so Finder & Chrome can load it
-    if (sourceDir.includes('.asar') && !sourceDir.includes('.asar.unpacked')) {
-      try {
-        const unpackedTarget = path.join(app.getPath('userData'), 'chrome-extension');
-        if (fs.existsSync(sourceDir)) {
-          copyDirRecursive(sourceDir, unpackedTarget);
-          targetDir = unpackedTarget;
-        }
-      } catch {
-        targetDir = sourceDir;
-      }
-    }
-
-    if (!fs.existsSync(targetDir)) {
-      return { ok: false, path: targetDir };
-    }
-
-    const errMsg = await shell.openPath(targetDir);
-    return { ok: !errMsg, path: targetDir };
-  }
-
-  async activateChromeApp(): Promise<{ ok: boolean }> {
-    try {
-      if (process.platform === 'darwin') {
-        await execFileAsync('open', ['-a', 'Google Chrome']);
-        return { ok: true };
-      }
-      if (process.platform === 'win32') {
-        try {
-          await execFileAsync('cmd', ['/c', 'start', '', 'chrome']);
-          return { ok: true };
-        } catch {
-          // Windows 10/11 universally ships Microsoft Edge (Chromium MV3 compatible with our bridge extension)
-          await execFileAsync('cmd', ['/c', 'start', '', 'msedge']);
-          return { ok: true };
-        }
-      }
-      await execFileAsync('google-chrome', []);
-      return { ok: true };
-    } catch {
-      return { ok: false };
-    }
-  }
-
-  private emitEngineStatus(): void {
-    if (this.win && !this.win.isDestroyed()) {
-      this.win.webContents.send(IPC_CHANNELS.BROWSER_ENGINE_STATUS_EVENT, this.getEngineStatus());
-    }
-  }
-
-  private emitSwitchPrompt(prompt: EngineSwitchPrompt | null): void {
-    if (this.win && !this.win.isDestroyed()) {
-      this.win.webContents.send(IPC_CHANNELS.BROWSER_SWITCH_PROMPT_EVENT, prompt);
-    }
-  }
-
-  private showChromeSwitchNotification(reason: string): void {
-    try {
-      if (process.platform === 'darwin' && app.dock) {
-        app.dock.bounce('informational');
-      }
-      if (!Notification.isSupported()) return;
-      const notif = new Notification({
-        title: 'cuc robot AI版 · 建议切换本机 Chrome',
-        body: reason,
-        silent: false,
-      });
-      notif.on('click', () => {
-        if (this.win && !this.win.isDestroyed()) {
-          if (this.win.isMinimized()) this.win.restore();
-          this.win.show();
-          this.win.focus();
-        }
-      });
-      notif.show();
-    } catch {
-      // Ignore notification errors in non-GUI/restricted environments
-    }
-  }
-
-  private isSameTargetDestination(currentUrl: string, targetUrl: string): boolean {
-    if (!currentUrl || !targetUrl) return false;
-    try {
-      const cur = new URL(normalizeTargetUrl(currentUrl));
-      const tgt = new URL(normalizeTargetUrl(targetUrl));
-      const hostA = cur.hostname.toLowerCase().replace(/^www\./, '');
-      const hostB = tgt.hostname.toLowerCase().replace(/^www\./, '');
-      if (hostA !== hostB) return false;
-
-      const pathA = cur.pathname.replace(/\/+$/, '');
-      const pathB = tgt.pathname.replace(/\/+$/, '');
-      if (pathA === pathB) return true;
-      // Target is root homepage and user is already browsing a page on that same site
-      if (!pathB) return true;
-      return false;
-    } catch {
-      return false;
-    }
-  }
-
-  async requestSwitchToChrome(
-    reason: string,
-    targetUrl?: string
-  ): Promise<SwitchToChromeResult> {
-    if (this.engineMode === 'chrome_extension' && this.chromeBridge?.isConnected()) {
-      return {
-        approved: true,
-        connected: true,
-        currentUrl: this.getCurrentUrl(),
-        currentTitle: this.getCurrentTitle(),
-      };
-    }
-
-    const cleanReason =
-      (reason || '').trim() ||
-      '当前页面在内置浏览器中受限，建议切换至本机真实 Chrome 浏览器继续采集。';
-    const rawTarget = (targetUrl || '').trim() || this.getCurrentUrl();
-    const cleanTarget =
-      rawTarget && !/^about:/i.test(rawTarget) ? normalizeTargetUrl(rawTarget) : '';
-
-    // DeepSeek Harness Approval Policy Memory:
-    // If user previously remembered this domain for auto-Chrome and Chrome is connected, switch seamlessly without modal interruption!
-    const policyDomain = extractPolicyDomain(cleanTarget);
-    const savedAutoDomains = localStore.getSettings().autoChromeDomains || [];
-    if (
-      policyDomain &&
-      this.chromeBridge?.isConnected() &&
-      savedAutoDomains.some(
-        (d) => d === policyDomain || policyDomain.endsWith(`.${d}`)
-      )
-    ) {
-      this.setEngineMode('chrome_extension');
-      if (!this.chromeBridge.getActiveTab()) {
-        const tab = await this.chromeBridge
-          .call<BridgeTabInfo | null>('get_active_tab', {}, 4000)
-          .catch(() => null);
-        if (tab && typeof tab === 'object') {
-          this.chromeBridge.updateActiveTabHint(tab);
-        }
-      }
-      let navError: string | undefined;
-      const currentChromeUrl = this.getCurrentUrl();
-      if (
-        cleanTarget &&
-        /^https?:\/\//i.test(cleanTarget) &&
-        !this.isSameTargetDestination(currentChromeUrl, cleanTarget)
-      ) {
-        try {
-          await this.navigate(cleanTarget, 20_000);
-        } catch (err) {
-          navError = err instanceof Error ? err.message : String(err);
-        }
-      }
-      return {
-        approved: true,
-        connected: true,
-        autoApproved: true,
-        currentUrl: this.getCurrentUrl(),
-        currentTitle: this.getCurrentTitle(),
-        ...(navError ? { error: navError } : {}),
-      };
-    }
-
-    if (this.pendingSwitchPrompt) {
-      const prev = this.pendingSwitchPrompt;
-      this.pendingSwitchPrompt = null;
-      prev.resolve({
-        approved: false,
-        connected: Boolean(this.chromeBridge?.isConnected()),
-        error: '已被新的切换请求替代',
-      });
-    }
-
-    const prompt: EngineSwitchPrompt = {
-      requestId: crypto.randomUUID(),
-      targetEngine: 'chrome_extension',
-      targetUrl: cleanTarget,
-      reason: cleanReason,
-      createdAt: new Date().toISOString(),
-    };
-
-    const resultPromise = new Promise<SwitchToChromeResult>((resolve) => {
-      this.pendingSwitchPrompt = { prompt, resolve };
-    });
-
-    this.emitSwitchPrompt(prompt);
-    this.showChromeSwitchNotification(cleanReason);
-
-    return resultPromise;
-  }
-
-  async resolveEngineSwitchPrompt(
-    requestId: string,
-    approved: boolean,
-    rememberDomain = false
-  ): Promise<{ ok: boolean; error?: string }> {
-    const pending = this.pendingSwitchPrompt;
-    if (!pending || pending.prompt.requestId !== requestId) {
-      this.emitSwitchPrompt(null);
-      return { ok: false, error: '当前切换请求已过期或已处理' };
-    }
-
-    if (!approved) {
-      this.pendingSwitchPrompt = null;
-      this.emitSwitchPrompt(null);
-      pending.resolve({
-        approved: false,
-        connected: Boolean(this.chromeBridge?.isConnected()),
-      });
-      return { ok: true };
-    }
-
-    if (!this.chromeBridge || !this.chromeBridge.isConnected()) {
-      return {
-        ok: false,
-        error: '请先在 Chrome 中加载扩展，显示已连接后再点允许',
-      };
-    }
-
-    if (rememberDomain) {
-      const domain = extractPolicyDomain(pending.prompt.targetUrl);
-      if (domain) {
-        const cur = localStore.getSettings().autoChromeDomains || [];
-        if (!cur.includes(domain)) {
-          localStore.saveSettings({ autoChromeDomains: [...cur, domain] });
-        }
-      }
-    }
-
-    this.pendingSwitchPrompt = null;
-    this.setEngineMode('chrome_extension');
-    this.emitSwitchPrompt(null);
-
-    // Hydrate active Chrome tab if not yet cached
-    if (!this.chromeBridge.getActiveTab()) {
-      const tab = await this.chromeBridge
-        .call<BridgeTabInfo | null>('get_active_tab', {}, 4000)
-        .catch(() => null);
-      if (tab && typeof tab === 'object') {
-        this.chromeBridge.updateActiveTabHint(tab);
-      }
-    }
-
-    let navError: string | undefined;
-    const targetUrl = pending.prompt.targetUrl;
-    const currentChromeUrl = this.getCurrentUrl();
-    if (
-      targetUrl &&
-      /^https?:\/\//i.test(targetUrl) &&
-      !this.isSameTargetDestination(currentChromeUrl, targetUrl)
-    ) {
-      try {
-        await this.navigate(targetUrl, 20_000);
-      } catch (err) {
-        navError = err instanceof Error ? err.message : String(err);
-      }
-    }
-
-    pending.resolve({
-      approved: true,
-      connected: true,
-      currentUrl: this.getCurrentUrl(),
-      currentTitle: this.getCurrentTitle(),
-      ...(navError ? { error: navError } : {}),
-    });
-
-    return { ok: true };
-  }
-
-  cancelPendingSwitchPrompt(): void {
-    if (!this.pendingSwitchPrompt) return;
-    const pending = this.pendingSwitchPrompt;
-    this.pendingSwitchPrompt = null;
-    this.emitSwitchPrompt(null);
-    pending.resolve({
-      approved: false,
-      connected: Boolean(this.chromeBridge?.isConnected()),
-      error: '已取消切换请求',
-    });
-  }
-
   private getWebContents(): Electron.WebContents {
     if (!this.view || this.view.webContents.isDestroyed()) {
       throw new Error('内置浏览器视图尚未就绪');
@@ -840,22 +354,6 @@ export class BrowserEngine {
   }
 
   getState(): BrowserState {
-    const chromeConnected = Boolean(this.chromeBridge?.isConnected());
-    if (this.isChromeMode()) {
-      const tab = this.chromeBridge?.getActiveTab();
-      return {
-        url: tab?.url || '',
-        title: tab?.title || '',
-        isLoading: Boolean(tab?.isLoading),
-        canGoBack: Boolean(tab?.url),
-        canGoForward: Boolean(tab?.url),
-        pickerActive: false,
-        zoomFactor: this.zoomFactor,
-        engineMode: this.engineMode,
-        chromeConnected,
-      };
-    }
-
     if (!this.view || this.view.webContents.isDestroyed()) {
       return {
         url: '',
@@ -865,8 +363,6 @@ export class BrowserEngine {
         canGoForward: false,
         pickerActive: this.pickerActive,
         zoomFactor: this.zoomFactor,
-        engineMode: this.engineMode,
-        chromeConnected,
       };
     }
     const wc = this.view.webContents;
@@ -878,8 +374,6 @@ export class BrowserEngine {
       canGoForward: wc.navigationHistory.canGoForward(),
       pickerActive: this.pickerActive,
       zoomFactor: this.zoomFactor,
-      engineMode: this.engineMode,
-      chromeConnected,
     };
   }
 
@@ -887,13 +381,6 @@ export class BrowserEngine {
     const raw = Number.isFinite(factor) ? factor : 1.0;
     const clamped = Math.round(Math.min(2.0, Math.max(0.5, raw)) * 100) / 100;
     this.zoomFactor = clamped;
-
-    if (this.isChromeMode()) {
-      const bridge = this.requireChromeBridge();
-      await bridge.call('set_zoom', { factor: clamped }, 10_000);
-      this.emitState();
-      return clamped;
-    }
 
     if (this.view && !this.view.webContents.isDestroyed()) {
       this.view.webContents.setZoomFactor(clamped);
@@ -918,34 +405,25 @@ export class BrowserEngine {
     };
     if (clean.width >= 60 && clean.height >= 60) {
       this.lastBounds = clean;
-      if (this.engineMode === 'embedded') {
-        this.view.setBounds(clean);
-      }
+      this.view.setBounds(clean);
     }
   }
 
   setVisible(visible: boolean): void {
     this.visible = Boolean(visible);
     if (!this.view || this.view.webContents.isDestroyed()) return;
-    const effectiveVisible = this.visible && this.engineMode === 'embedded';
-    if (effectiveVisible && this.lastBounds.width >= 60 && this.lastBounds.height >= 60) {
+    if (this.visible && this.lastBounds.width >= 60 && this.lastBounds.height >= 60) {
       this.view.setBounds(this.lastBounds);
     }
-    this.view.setVisible(effectiveVisible);
+    this.view.setVisible(this.visible);
   }
 
   getCurrentUrl(): string {
-    if (this.isChromeMode()) {
-      return this.chromeBridge?.getActiveTab()?.url || '';
-    }
     if (!this.view || this.view.webContents.isDestroyed()) return '';
     return this.view.webContents.getURL() || '';
   }
 
   getCurrentTitle(): string {
-    if (this.isChromeMode()) {
-      return this.chromeBridge?.getActiveTab()?.title || '';
-    }
     if (!this.view || this.view.webContents.isDestroyed()) return '';
     return this.view.webContents.getTitle() || '';
   }
@@ -963,26 +441,6 @@ export class BrowserEngine {
       throw new Error('请输入有效的目标网址');
     }
 
-    if (this.isChromeMode()) {
-      const bridge = this.requireChromeBridge();
-      const res = await bridge.call<Partial<BridgeTabInfo> | null>(
-        'navigate',
-        { url: targetUrl, timeoutMs },
-        Math.max(timeoutMs + 5000, 25_000)
-      );
-      if (res && typeof res === 'object') {
-        bridge.updateActiveTabHint({
-          tabId: res.tabId,
-          url: res.url || targetUrl,
-          title: res.title,
-          isLoading: false,
-        });
-      } else {
-        bridge.updateActiveTabHint({ url: targetUrl, isLoading: false });
-      }
-      this.emitState();
-      return;
-    }
 
     const wc = this.getWebContents();
 
@@ -1084,15 +542,6 @@ export class BrowserEngine {
   }
 
   async goBack(): Promise<void> {
-    if (this.isChromeMode()) {
-      const bridge = this.requireChromeBridge();
-      const res = await bridge.call<Partial<BridgeTabInfo> | null>('go_back', {}, 15_000);
-      if (res && typeof res === 'object' && res.url) {
-        bridge.updateActiveTabHint(res);
-      }
-      this.emitState();
-      return;
-    }
     const wc = this.getWebContents();
     if (wc.navigationHistory.canGoBack()) {
       wc.navigationHistory.goBack();
@@ -1100,15 +549,6 @@ export class BrowserEngine {
   }
 
   async goForward(): Promise<void> {
-    if (this.isChromeMode()) {
-      const bridge = this.requireChromeBridge();
-      const res = await bridge.call<Partial<BridgeTabInfo> | null>('go_forward', {}, 15_000);
-      if (res && typeof res === 'object' && res.url) {
-        bridge.updateActiveTabHint(res);
-      }
-      this.emitState();
-      return;
-    }
     const wc = this.getWebContents();
     if (wc.navigationHistory.canGoForward()) {
       wc.navigationHistory.goForward();
@@ -1116,15 +556,6 @@ export class BrowserEngine {
   }
 
   async reload(): Promise<void> {
-    if (this.isChromeMode()) {
-      const bridge = this.requireChromeBridge();
-      const res = await bridge.call<Partial<BridgeTabInfo> | null>('reload', {}, 20_000);
-      if (res && typeof res === 'object' && res.url) {
-        bridge.updateActiveTabHint(res);
-      }
-      this.emitState();
-      return;
-    }
     const wc = this.getWebContents();
     wc.reload();
   }
@@ -1138,24 +569,6 @@ export class BrowserEngine {
 
   async smoothScroll(times = 2, returnToTop = false): Promise<void> {
     const steps = Math.max(1, Math.min(10, Math.floor(times)));
-    if (this.isChromeMode()) {
-      const bridge = this.requireChromeBridge();
-      const pos = await bridge.call<{
-        scrollY?: number;
-        scrollHeight?: number;
-        atBottom?: boolean;
-      } | null>(
-        'scroll_page',
-        { direction: 'down', times: steps, returnToTop },
-        Math.max(15_000, steps * 2500)
-      );
-      if (returnToTop && Number(pos?.scrollY ?? 0) > 120) {
-        await bridge
-          .call('scroll_page', { direction: 'up', times: Math.min(8, Math.max(2, steps + 1)) }, 12_000)
-          .catch(() => {});
-      }
-      return;
-    }
 
     const wc = this.getWebContents();
     for (let i = 0; i < steps; i++) {
@@ -1180,37 +593,6 @@ export class BrowserEngine {
   }
 
   async captureScreenshotBase64(): Promise<string | undefined> {
-    if (this.isChromeMode()) {
-      if (!this.chromeBridge || !this.chromeBridge.isConnected()) return undefined;
-      try {
-        const res = await this.chromeBridge.call<unknown>('capture_screenshot', {}, 15_000);
-        const parsed = extractBase64FromScreenshotPayload(res);
-        if (parsed.url || parsed.title) {
-          this.chromeBridge.updateActiveTabHint({
-            url: parsed.url,
-            title: parsed.title,
-          });
-        }
-        if (!parsed.base64) return undefined;
-        try {
-          const img = nativeImage.createFromBuffer(Buffer.from(parsed.base64, 'base64'));
-          if (!img.isEmpty()) {
-            const size = img.getSize();
-            const target =
-              size.width > 1280 ? img.resize({ width: 1280, quality: 'good' }) : img;
-            const jpegBuf = target.toJPEG(78);
-            if (jpegBuf && jpegBuf.length > 0) {
-              return jpegBuf.toString('base64');
-            }
-          }
-        } catch {
-          // Fall back to raw base64 from extension
-        }
-        return parsed.base64;
-      } catch {
-        return undefined;
-      }
-    }
 
     if (!this.view || this.view.webContents.isDestroyed()) return undefined;
     try {
@@ -1228,44 +610,6 @@ export class BrowserEngine {
   }
 
   async captureViewportScreenshot(): Promise<ChatImageAttachment | null> {
-    if (this.isChromeMode()) {
-      const bridge = this.requireChromeBridge();
-      const res = await bridge.call<unknown>('capture_screenshot', {}, 15_000);
-      const parsed = extractBase64FromScreenshotPayload(res);
-      if (parsed.url || parsed.title) {
-        bridge.updateActiveTabHint({
-          url: parsed.url,
-          title: parsed.title,
-        });
-      }
-      if (!parsed.base64 && !parsed.dataUrl) return null;
-
-      let finalDataUrl = parsed.dataUrl || `data:image/jpeg;base64,${parsed.base64}`;
-      if (parsed.base64) {
-        try {
-          const img = nativeImage.createFromBuffer(Buffer.from(parsed.base64, 'base64'));
-          if (!img.isEmpty()) {
-            const size = img.getSize();
-            const target =
-              size.width > 1280 ? img.resize({ width: 1280, quality: 'good' }) : img;
-            const jpegBuf = target.toJPEG(80);
-            if (jpegBuf && jpegBuf.length > 0) {
-              finalDataUrl = `data:image/jpeg;base64,${jpegBuf.toString('base64')}`;
-            }
-          }
-        } catch {
-          // Keep original dataUrl
-        }
-      }
-
-      const title = parsed.title || this.getCurrentTitle();
-      return {
-        id: crypto.randomUUID(),
-        dataUrl: finalDataUrl,
-        label: title ? `Chrome 页面 · ${title.slice(0, 18)}` : 'Chrome 页面截屏',
-        source: 'viewport',
-      };
-    }
 
     if (!this.view || this.view.webContents.isDestroyed()) return null;
     const url = this.getCurrentUrl();
@@ -1361,22 +705,6 @@ export class BrowserEngine {
   }
 
   async inspectPage(): Promise<PageInspectionSnapshot> {
-    if (this.isChromeMode()) {
-      const snap = await this.takeInteractiveSnapshot();
-      return {
-        url: snap.url,
-        title: snap.title,
-        metaDescription: snap.metaDescription,
-        bodyTextSample: snap.bodyTextSample,
-        candidateLists: snap.candidateLists,
-        paginationCandidates: snap.paginationCandidates,
-        articleCandidate: snap.articleCandidate,
-        activeModal: snap.activeModal,
-        commentsCandidate: snap.commentsCandidate,
-        scrollableContainers: snap.scrollableContainers,
-        obstacleSignals: snap.obstacleSignals,
-      };
-    }
 
     const wc = this.getWebContents();
     const script = `(() => {
@@ -2135,21 +1463,6 @@ export class BrowserEngine {
    * Strictly uses DOM query APIs (querySelector/querySelectorAll/textContent/getAttribute) — NEVER eval!
    */
   async executePluginExtract(extract: PluginExtractRule): Promise<PluginExtractResult> {
-    if (this.isChromeMode()) {
-      const bridge = this.requireChromeBridge();
-      const res = await bridge.call<PluginExtractResult>(
-        'execute_plugin_extract',
-        { extract, rule: extract },
-        25_000
-      );
-      return {
-        pageType: res?.pageType || extract.pageType,
-        columns: Array.isArray(res?.columns) ? res.columns : [],
-        rows: Array.isArray(res?.rows) ? res.rows : [],
-        article: res?.article,
-        matchedCount: Number(res?.matchedCount ?? (Array.isArray(res?.rows) ? res.rows.length : 0)),
-      };
-    }
 
     const wc = this.getWebContents();
     const serializedRule = JSON.stringify(extract);
@@ -2548,52 +1861,6 @@ export class BrowserEngine {
     }
   ): Promise<DetailExtractResult> {
     const wantComments = Boolean(options?.wantComments || rule?.comments?.enabled);
-    if (this.isChromeMode()) {
-      const bridge = this.requireChromeBridge();
-      const mergedRule = {
-        ...(rule || {}),
-        wantSummary: Boolean(options?.wantSummary || rule?.summarySelector),
-        wantComments,
-        comments: wantComments
-          ? { enabled: true, ...(rule?.comments || {}) }
-          : rule?.comments,
-      };
-      const res = await bridge.call<DetailExtractResult>(
-        'extract_detail_article',
-        {
-          rule: mergedRule,
-          options,
-          preActions: options?.preActions,
-          wantSummary: mergedRule.wantSummary,
-          wantComments,
-        },
-        45_000
-      );
-      const currentUrlForDate = this.getCurrentUrl();
-      const normChromeDate = pickHigherPrecisionDate({
-        incoming: res?.publishedAt,
-        url: currentUrlForDate,
-      });
-      return {
-        title: res?.title || this.getCurrentTitle() || '',
-        author: res?.author,
-        publishedAt: normChromeDate.formatted || res?.publishedAt,
-        summary: res?.summary,
-        content: res?.content || '',
-        markdown: res?.markdown || '',
-        usedSelector: res?.usedSelector,
-        usedSummarySelector: res?.usedSummarySelector,
-        extraFields: res?.extraFields,
-        comments: Array.isArray(res?.comments) ? res.comments : undefined,
-        commentCount: res?.commentCount,
-        commentsText: res?.commentsText,
-        usedCommentsSelector: res?.usedCommentsSelector,
-        usedCommentItemSelector: res?.usedCommentItemSelector,
-        usedCommentScrollSelector: res?.usedCommentScrollSelector,
-        paywallHint: res?.paywallHint,
-        paywallNotice: res?.paywallNotice,
-      };
-    }
 
     if (options?.preActions && options.preActions.length > 0) {
       await this.runPreActions(options.preActions).catch(() => {});
@@ -3890,28 +3157,6 @@ export class BrowserEngine {
     const includeIframes = params.includeIframes !== false;
     const maxMatches = Math.max(1, Math.min(8, Math.floor(params.maxMatches ?? 4)));
 
-    if (this.isChromeMode()) {
-      const bridge = this.requireChromeBridge();
-      const raw = await bridge.call<DomInspectResult>(
-        'inspect_dom',
-        {
-          selector: cleanSel || undefined,
-          searchText: cleanSearch || undefined,
-          scrollIntoView,
-          includeIframes,
-          maxMatches,
-        },
-        25_000
-      );
-      return {
-        ok: Boolean(raw?.ok ?? true),
-        url: raw?.url || this.getCurrentUrl() || '',
-        matchCount: Number(raw?.matchCount ?? 0),
-        scrolledIntoView: Boolean(raw?.scrolledIntoView),
-        iframes: Array.isArray(raw?.iframes) ? raw.iframes : [],
-        matches: Array.isArray(raw?.matches) ? raw.matches : [],
-      };
-    }
 
     const wc = this.getWebContents();
     const buildInspectScript = (doScroll: boolean, frameUrlTag?: string) => {
@@ -4179,11 +3424,6 @@ export class BrowserEngine {
   }
 
   async clearHighlights(): Promise<void> {
-    if (this.isChromeMode()) {
-      if (!this.chromeBridge || !this.chromeBridge.isConnected()) return;
-      await this.chromeBridge.call('clear_highlights', {}, 8_000).catch(() => {});
-      return;
-    }
     if (!this.view || this.view.webContents.isDestroyed()) return;
     await this.view.webContents
       .executeJavaScript(
@@ -4199,11 +3439,6 @@ export class BrowserEngine {
 
   async runPreActions(preActions?: PluginPreAction[]): Promise<void> {
     if (!Array.isArray(preActions) || preActions.length === 0) return;
-    if (this.isChromeMode()) {
-      const bridge = this.requireChromeBridge();
-      await bridge.call('run_pre_actions', { preActions }, 35_000);
-      return;
-    }
     const wc = this.getWebContents();
 
     for (const action of preActions) {
@@ -4315,53 +3550,6 @@ export class BrowserEngine {
    * and returns interactiveElements, expandButtons, candidateLists, articleCandidate, obstacleSignals, and local todayDate.
    */
   async takeInteractiveSnapshot(): Promise<InteractivePageSnapshot> {
-    if (this.isChromeMode()) {
-      const bridge = this.requireChromeBridge();
-      const raw = await bridge.call<InteractivePageSnapshot>('take_interactive_snapshot', {}, 25_000);
-      const snap: InteractivePageSnapshot = {
-        url: raw?.url || this.getCurrentUrl() || '',
-        title: raw?.title || this.getCurrentTitle() || '',
-        metaDescription: raw?.metaDescription || '',
-        bodyTextSample: raw?.bodyTextSample || '',
-        candidateLists: Array.isArray(raw?.candidateLists) ? raw.candidateLists : [],
-        paginationCandidates: Array.isArray(raw?.paginationCandidates)
-          ? raw.paginationCandidates
-          : [],
-        articleCandidate: raw?.articleCandidate,
-        activeModal: raw?.activeModal,
-        commentsCandidate: raw?.commentsCandidate,
-        scrollableContainers: Array.isArray(raw?.scrollableContainers)
-          ? raw.scrollableContainers
-          : undefined,
-        obstacleSignals:
-          raw?.obstacleSignals && typeof raw.obstacleSignals === 'object'
-            ? {
-                hasPasswordInput: Boolean(raw.obstacleSignals.hasPasswordInput),
-                hasLoginModalText: Boolean(raw.obstacleSignals.hasLoginModalText),
-                hasCaptchaSignal: Boolean(raw.obstacleSignals.hasCaptchaSignal),
-                suspiciousKeywords: Array.isArray(raw.obstacleSignals.suspiciousKeywords)
-                  ? raw.obstacleSignals.suspiciousKeywords
-                  : [],
-                visibleTextLength: Number(raw.obstacleSignals.visibleTextLength ?? 0),
-              }
-            : {
-                hasPasswordInput: false,
-                hasLoginModalText: false,
-                hasCaptchaSignal: false,
-                suspiciousKeywords: [],
-                visibleTextLength: 0,
-              },
-        todayDate: raw?.todayDate || formatLocalDateYMD(new Date()),
-        interactiveElements: Array.isArray(raw?.interactiveElements)
-          ? raw.interactiveElements
-          : [],
-        expandButtons: Array.isArray(raw?.expandButtons) ? raw.expandButtons : [],
-      };
-      if (snap.url || snap.title) {
-        bridge.updateActiveTabHint({ url: snap.url, title: snap.title, isLoading: false });
-      }
-      return snap;
-    }
 
     const baseSnapshot = await this.inspectPage();
     const wc = this.getWebContents();
@@ -4637,26 +3825,6 @@ export class BrowserEngine {
   }
 
   async clickByUid(uid: string): Promise<ClickActionResult> {
-    if (this.isChromeMode()) {
-      const bridge = this.requireChromeBridge();
-      const urlBefore = this.getCurrentUrl();
-      const res = await bridge.call<Partial<ClickActionResult>>('click_by_uid', { uid }, 25_000);
-      const urlAfter = res?.urlAfter || this.getCurrentUrl() || urlBefore;
-      if (res?.urlAfter) {
-        bridge.updateActiveTabHint({ url: res.urlAfter, isLoading: false });
-      }
-      this.emitState();
-      return {
-        ok: Boolean(res?.ok),
-        clickedText: res?.clickedText || '',
-        selector: res?.selector || '',
-        urlBefore: res?.urlBefore || urlBefore,
-        urlAfter,
-        navigated: Boolean(res?.navigated ?? (urlAfter !== urlBefore)),
-        changedSnippet: res?.changedSnippet || '',
-        error: res?.error,
-      };
-    }
 
     const wc = this.getWebContents();
     const urlBefore = wc.getURL() || '';
@@ -4734,30 +3902,6 @@ export class BrowserEngine {
   }
 
   async clickByText(text: string, selector?: string): Promise<ClickActionResult> {
-    if (this.isChromeMode()) {
-      const bridge = this.requireChromeBridge();
-      const urlBefore = this.getCurrentUrl();
-      const res = await bridge.call<Partial<ClickActionResult>>(
-        'click_by_text',
-        { text, selector },
-        25_000
-      );
-      const urlAfter = res?.urlAfter || this.getCurrentUrl() || urlBefore;
-      if (res?.urlAfter) {
-        bridge.updateActiveTabHint({ url: res.urlAfter, isLoading: false });
-      }
-      this.emitState();
-      return {
-        ok: Boolean(res?.ok),
-        clickedText: res?.clickedText || text,
-        selector: res?.selector || selector || '',
-        urlBefore: res?.urlBefore || urlBefore,
-        urlAfter,
-        navigated: Boolean(res?.navigated ?? (urlAfter !== urlBefore)),
-        changedSnippet: res?.changedSnippet || '',
-        error: res?.error,
-      };
-    }
 
     const wc = this.getWebContents();
     const urlBefore = wc.getURL() || '';
@@ -4871,29 +4015,175 @@ export class BrowserEngine {
     }
   }
 
-  async fillByUid(uid: string, text: string, submit = true): Promise<FillActionResult> {
-    if (this.isChromeMode()) {
-      const bridge = this.requireChromeBridge();
-      const urlBefore = this.getCurrentUrl();
-      const res = await bridge.call<Partial<FillActionResult>>(
-        'fill_by_uid',
-        { uid, text, submit },
-        25_000
-      );
-      const urlAfter = res?.urlAfter || this.getCurrentUrl() || urlBefore;
-      if (res?.urlAfter) {
-        bridge.updateActiveTabHint({ url: res.urlAfter, isLoading: false });
+  /**
+   * Permission-free in-page visual coordinate click fallback (for non-CAPTCHA Canvas/icon/Shadow-DOM controls
+   * visible in the page screenshot when no DOM interactive UID matches).
+   * Coordinates are percentage of viewport (xPct: 0..100, yPct: 0..100) so zoom & Retina DPI stay invariant.
+   */
+  async clickAtPercent(
+    xPct: number,
+    yPct: number,
+    label?: string
+  ): Promise<ClickActionResult> {
+    const wc = this.getWebContents();
+    const urlBefore = wc.getURL() || '';
+    const clampedX = Math.max(0.5, Math.min(99.5, Number(xPct) || 50));
+    const clampedY = Math.max(0.5, Math.min(99.5, Number(yPct) || 50));
+
+    let onNav: (() => void) | null = null;
+    const navPromise = new Promise<boolean>((resolve) => {
+      onNav = () => resolve(true);
+      wc.once('did-navigate', onNav);
+      wc.once('did-navigate-in-page', onNav);
+    });
+
+    try {
+      const clickInfo = (await wc.executeJavaScript(
+        `((xPct, yPct, fallbackLabel) => {
+          const vw = window.innerWidth || document.documentElement.clientWidth || 1000;
+          const vh = window.innerHeight || document.documentElement.clientHeight || 700;
+          const cx = Math.max(1, Math.min(vw - 1, Math.round((vw * xPct) / 100)));
+          const cy = Math.max(1, Math.min(vh - 1, Math.round((vh * yPct) / 100)));
+
+          // Deep hit-test across open Shadow DOM and same-origin iframes
+          let target = document.elementFromPoint(cx, cy);
+          let doc = document;
+          let localX = cx;
+          let localY = cy;
+          let guard = 0;
+          while (target && guard < 8) {
+            guard++;
+            if (target.shadowRoot && typeof target.shadowRoot.elementFromPoint === 'function') {
+              const inner = target.shadowRoot.elementFromPoint(localX, localY);
+              if (inner && inner !== target) {
+                target = inner;
+                continue;
+              }
+            }
+            if (target.tagName === 'IFRAME') {
+              try {
+                const r = target.getBoundingClientRect();
+                const iDoc = target.contentDocument;
+                if (iDoc && typeof iDoc.elementFromPoint === 'function') {
+                  const ix = Math.round(localX - r.left);
+                  const iy = Math.round(localY - r.top);
+                  const inner = iDoc.elementFromPoint(ix, iy);
+                  if (inner) {
+                    doc = iDoc;
+                    localX = ix;
+                    localY = iy;
+                    target = inner;
+                    continue;
+                  }
+                }
+              } catch {
+                // Cross-origin iframe: click falls back cleanly on iframe element
+              }
+            }
+            break;
+          }
+
+          if (!target) {
+            return { ok: false, error: '目标视觉坐标处未命中可见网页元素' };
+          }
+
+          const interactive =
+            target.closest &&
+            target.closest('a, button, [role="button"], [role="tab"], [role="menuitem"], input, select, label, summary, [onclick]');
+          const clickEl = interactive || target;
+
+          // Subtle brief click ring feedback inside the page
+          try {
+            const ring = document.createElement('div');
+            ring.style.cssText =
+              'position:fixed;z-index:2147483647;pointer-events:none;width:24px;height:24px;border-radius:9999px;' +
+              'border:2px solid #0064fa;background:rgba(0,100,250,0.16);transform:translate(-50%,-50%) scale(0.8);' +
+              'transition:transform 280ms ease,opacity 280ms ease;left:' + cx + 'px;top:' + cy + 'px;';
+            document.documentElement.appendChild(ring);
+            requestAnimationFrame(() => {
+              ring.style.transform = 'translate(-50%,-50%) scale(1.35)';
+              ring.style.opacity = '0';
+            });
+            setTimeout(() => ring.remove(), 340);
+          } catch {}
+
+          const view = doc.defaultView || window;
+          const common = {
+            bubbles: true,
+            cancelable: true,
+            composed: true,
+            view,
+            clientX: localX,
+            clientY: localY,
+            button: 0,
+            buttons: 1,
+          };
+
+          try {
+            if (typeof PointerEvent === 'function') {
+              clickEl.dispatchEvent(new PointerEvent('pointerdown', { ...common, pointerType: 'mouse', isPrimary: true }));
+            }
+            clickEl.dispatchEvent(new MouseEvent('mousedown', common));
+            if (typeof clickEl.focus === 'function') clickEl.focus({ preventScroll: true });
+            if (typeof PointerEvent === 'function') {
+              clickEl.dispatchEvent(new PointerEvent('pointerup', { ...common, buttons: 0, pointerType: 'mouse', isPrimary: true }));
+            }
+            clickEl.dispatchEvent(new MouseEvent('mouseup', { ...common, buttons: 0 }));
+            clickEl.dispatchEvent(new MouseEvent('click', { ...common, buttons: 0 }));
+          } catch {
+            if (typeof clickEl.click === 'function') clickEl.click();
+          }
+
+          const txt = (
+            clickEl.innerText ||
+            clickEl.getAttribute?.('aria-label') ||
+            clickEl.getAttribute?.('title') ||
+            fallbackLabel ||
+            clickEl.tagName ||
+            ''
+          ).replace(/\\s+/g, ' ').trim().slice(0, 60);
+
+          const tag = (clickEl.tagName || '').toLowerCase();
+          const idPart = clickEl.id ? '#' + clickEl.id : '';
+          return {
+            ok: true,
+            clickedText: txt || (tag + ' @ ' + xPct.toFixed(1) + '%,' + yPct.toFixed(1) + '%'),
+            selector: tag + idPart,
+          };
+        })(${clampedX}, ${clampedY}, ${JSON.stringify(label || '')})`,
+        true
+      )) as { ok: boolean; clickedText?: string; selector?: string; error?: string };
+
+      if (!clickInfo?.ok) {
+        return {
+          ok: false,
+          clickedText: '',
+          selector: '',
+          urlBefore,
+          urlAfter: urlBefore,
+          navigated: false,
+          changedSnippet: '',
+          error: clickInfo?.error || '视觉坐标点击未命中目标元素',
+        };
       }
-      this.emitState();
+
+      const settled = await this.waitAfterInteractiveAction(wc, urlBefore, navPromise);
       return {
-        ok: Boolean(res?.ok),
-        selector: res?.selector || '',
-        urlBefore: res?.urlBefore || urlBefore,
-        urlAfter,
-        navigated: Boolean(res?.navigated ?? (urlAfter !== urlBefore)),
-        error: res?.error,
+        ok: true,
+        clickedText: clickInfo.clickedText || label || `(${clampedX}%, ${clampedY}%)`,
+        selector: clickInfo.selector || '',
+        urlBefore,
+        ...settled,
       };
+    } finally {
+      if (onNav) {
+        wc.removeListener('did-navigate', onNav);
+        wc.removeListener('did-navigate-in-page', onNav);
+      }
     }
+  }
+
+  async fillByUid(uid: string, text: string, submit = true): Promise<FillActionResult> {
 
     const wc = this.getWebContents();
     const urlBefore = wc.getURL() || '';
@@ -4980,30 +4270,6 @@ export class BrowserEngine {
   }> {
     const steps = Math.max(1, Math.min(8, Math.floor(times)));
     const cleanSelector = typeof selector === 'string' && selector.trim() ? selector.trim() : '';
-    if (this.isChromeMode()) {
-      const bridge = this.requireChromeBridge();
-      const pos = await bridge.call<{
-        scrollY?: number;
-        scrollHeight?: number;
-        atBottom?: boolean;
-        scrolledTarget?: string;
-      } | null>(
-        'scroll_page',
-        {
-          direction,
-          times: steps,
-          ...(cleanSelector ? { selector: cleanSelector } : {}),
-          ...(toBottom ? { toBottom: true } : {}),
-        },
-        Math.max(15_000, steps * 2500)
-      );
-      return {
-        scrollY: Number(pos?.scrollY ?? 0),
-        scrollHeight: Number(pos?.scrollHeight ?? 0),
-        atBottom: Boolean(pos?.atBottom),
-        scrolledTarget: pos?.scrolledTarget || cleanSelector || 'window',
-      };
-    }
 
     const wc = this.getWebContents();
     const sign = direction === 'up' ? -1 : 1;
@@ -5154,28 +4420,6 @@ export class BrowserEngine {
       return { moved: false, reason: '当前规则为单页采集' };
     }
 
-    if (this.isChromeMode()) {
-      const bridge = this.requireChromeBridge();
-      const maxDelay = Math.max(pagination.delayMsMax || 2500, pagination.delayMsMin || 1200);
-      const res = await bridge.call<PaginationStepResult>(
-        'execute_pagination_step',
-        { pagination, prevCount },
-        Math.max(25_000, maxDelay + 15_000)
-      );
-      if (res?.moved) {
-        const tab = await bridge
-          .call<BridgeTabInfo | null>('get_active_tab', {}, 4000)
-          .catch(() => null);
-        if (tab && typeof tab === 'object') {
-          bridge.updateActiveTabHint(tab);
-        }
-        this.emitState();
-      }
-      return {
-        moved: Boolean(res?.moved),
-        reason: res?.reason,
-      };
-    }
 
     const wc = this.getWebContents();
     const delayMs = randomBetween(pagination.delayMsMin || 1200, pagination.delayMsMax || 2500);
@@ -5312,11 +4556,6 @@ export class BrowserEngine {
   }
 
   async setElementPicker(enabled: boolean): Promise<void> {
-    if (this.isChromeMode()) {
-      this.pickerActive = false;
-      this.emitState();
-      return;
-    }
     this.pickerActive = Boolean(enabled);
     this.emitState();
     await this.applyElementPickerInPage(this.pickerActive);
@@ -5497,12 +4736,6 @@ export class BrowserEngine {
   }
 
   async startRegionCapture(): Promise<void> {
-    if (this.isChromeMode()) {
-      const bridge = this.requireChromeBridge();
-      await bridge.call('start_region_capture', {}, 15_000);
-      await this.activateChromeApp();
-      return;
-    }
     if (!this.view || this.view.webContents.isDestroyed()) return;
     if (this.pickerActive) {
       await this.setElementPicker(false);
@@ -5872,11 +5105,6 @@ export class BrowserEngine {
   }
 
   async cancelRegionCapture(): Promise<void> {
-    if (this.isChromeMode()) {
-      if (!this.chromeBridge || !this.chromeBridge.isConnected()) return;
-      await this.chromeBridge.call('cancel_region_capture', {}, 8_000).catch(() => {});
-      return;
-    }
     if (!this.view || this.view.webContents.isDestroyed()) return;
     await this.view.webContents
       .executeJavaScript(
