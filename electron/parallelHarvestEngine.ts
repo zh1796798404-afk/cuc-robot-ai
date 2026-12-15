@@ -1909,8 +1909,22 @@ export async function runParallelHarvestBatch(
         }
 
         if (!l1Succeeded && !checkAborted()) {
+          // Single-browser native policy: only use external Chrome tab if user explicitly whitelisted this domain in Settings.
+          let domainAutoChrome = false;
+          try {
+            const host = new URL(startUrl).hostname.toLowerCase().replace(/^www\./, '');
+            const allowed = localStore.getSettings().autoChromeDomains || [];
+            domainAutoChrome = allowed.some((d) => {
+              const clean = String(d || '').toLowerCase().replace(/^www\./, '');
+              return Boolean(clean && (host === clean || host.endsWith(`.${clean}`)));
+            });
+          } catch {
+            domainAutoChrome = false;
+          }
+
           const useChromeTab = Boolean(
-            plugin.execution?.preferredEngine === 'chrome_extension' &&
+            domainAutoChrome &&
+              plugin.execution?.preferredEngine === 'chrome_extension' &&
               options.chromeBridge?.isConnected()
           );
 
@@ -2310,7 +2324,8 @@ export async function runParallelHarvestBatch(
           },
           pushLog: pushWorkerLog,
           pauseForHuman: pauseWorkerForHuman,
-          escalateToChromeTab,
+          // Native single-browser first: never auto-jump to external Chrome; pop isolated native worker window for human verification instead
+          escalateToChromeTab: undefined,
         });
 
         title = aiResult.title;

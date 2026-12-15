@@ -866,6 +866,7 @@ export class ChatAgent {
   private readonly msgIdToSessionId = new Map<string, string>();
   private readonly pluginRunToMsgId = new Map<string, string>();
   private readonly planTokensByMsgId = new Map<string, number>();
+  private readonly activeRunAborts = new Map<string, AbortController>();
   private persistTimers = new Map<string, NodeJS.Timeout>();
 
   constructor(
@@ -880,6 +881,36 @@ export class ChatAgent {
 
   attachWindow(win: BrowserWindow): void {
     this.win = win;
+  }
+
+  stopActiveRun(): void {
+    for (const [id, ctrl] of Array.from(this.activeRunAborts.entries())) {
+      try {
+        ctrl.abort();
+      } catch {
+        // Ignore abort errors
+      }
+      this.activeRunAborts.delete(id);
+    }
+    const active = this.sessions.get(this.activeSessionId);
+    if (!active) return;
+    let changed = false;
+    for (const msg of active.messages) {
+      if (
+        msg.role === 'assistant' &&
+        (msg.status === 'thinking' || msg.status === 'running' || msg.status === 'paused_human')
+      ) {
+        msg.status = 'done';
+        msg.actionSummary = '已停止';
+        if (msg.text === '正在规划并观察网页...') {
+          msg.text = '已停止当前任务。';
+        }
+        changed = true;
+      }
+    }
+    if (changed) {
+      this.emitMessages(active.id, true);
+    }
   }
 
   private createDraftSession(): ChatSession {
@@ -1369,6 +1400,9 @@ export class ChatAgent {
       url: browserUrl,
       prompt: userMsg.text,
     });
+    const runAbortCtrl = new AbortController();
+    this.activeRunAborts.set(runId, runAbortCtrl);
+    try {
 
     let totalUsage: TokenUsage = {
       promptTokens: 0,
@@ -1521,8 +1555,22 @@ export class ChatAgent {
           messages: payloadMessages,
           tools: HARNESS_TOOLS,
           maxTokens: 4096,
+          signal: runAbortCtrl.signal,
         });
       } catch (stepErr) {
+        if (runAbortCtrl.signal.aborted || this.orchestrator.isRunAborted(runId)) {
+          assistantMsg.status = 'done';
+          assistantMsg.actionSummary = '已停止';
+          if (assistantMsg.text === '正在规划并观察网页...') {
+            assistantMsg.text = '已停止当前任务。';
+          }
+          const cur = this.orchestrator.getState();
+          if (cur && cur.rows.length > 0) {
+            assistantMsg.resultCard = this.buildResultCard(cur);
+          }
+          this.emitMessages(sessionId, true);
+          return;
+        }
         const errText = stepErr instanceof Error ? stepErr.message : String(stepErr);
         const curState = this.orchestrator.getState();
         if (didMutateData && curState && curState.rows.length > 0) {
@@ -3085,5 +3133,8 @@ export class ChatAgent {
         : '已完成当前页面操作。如需进一步采集或筛选，请直接告诉我。');
 
     this.emitMessages(sessionId, true);
+    } finally {
+      this.activeRunAborts.delete(runId);
+    }
   }
 }

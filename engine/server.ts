@@ -242,7 +242,10 @@ const handlers: Record<string, ApiHandler> = {
   pauseForHuman: ([reason]) =>
     orchestrator.pauseForHuman(typeof reason === 'string' ? reason : undefined),
   resumeFromHuman: () => orchestrator.resumeFromHuman(),
-  stopHarvest: () => orchestrator.stopHarvest(),
+  stopHarvest: () => {
+    chatAgent.stopActiveRun();
+    return orchestrator.stopHarvest();
+  },
   healPluginAndRetry: ([pluginId, url]) =>
     orchestrator.healPluginAndRetry(String(pluginId || ''), String(url || '')),
   enrichDetailContent: ([req]) => orchestrator.enrichDetailContent(req as EnrichDetailRequest),

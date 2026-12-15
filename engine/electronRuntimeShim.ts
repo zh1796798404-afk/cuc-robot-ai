@@ -171,6 +171,10 @@ class ShimSession {
     await hostCall('/webview/clear-session', { id: primaryStageWebviewId }).catch(() => {});
   }
 
+  async clearCache(): Promise<void> {
+    await hostCall('/webview/clear-session', { id: primaryStageWebviewId }).catch(() => {});
+  }
+
   async fetch(input: string, init?: RequestInit): Promise<Response> {
     const headers = new Headers(init?.headers || {});
     if (!headers.has('User-Agent')) {
@@ -674,6 +678,14 @@ export class BrowserWindow extends EventEmitter {
   }
 
   getContentBounds(): { x: number; y: number; width: number; height: number } {
+    return { x: 0, y: 0, width: 1200, height: 820 };
+  }
+
+  getContentSize(): [number, number] {
+    return [1200, 820];
+  }
+
+  getBounds(): { x: number; y: number; width: number; height: number } {
     return { x: 0, y: 0, width: 1200, height: 820 };
   }
 

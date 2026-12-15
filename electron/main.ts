@@ -255,7 +255,10 @@ function registerIpcHandlers(): void {
   ipcMain.handle(IPC_CHANNELS.HARVEST_RESUME_HUMAN, () =>
     orchestrator.resumeFromHuman()
   );
-  ipcMain.handle(IPC_CHANNELS.HARVEST_STOP, () => orchestrator.stopHarvest());
+  ipcMain.handle(IPC_CHANNELS.HARVEST_STOP, () => {
+    chatAgent.stopActiveRun();
+    return orchestrator.stopHarvest();
+  });
   ipcMain.handle(
     IPC_CHANNELS.HARVEST_HEAL_PLUGIN,
     (_event, pluginId: string, url: string) =>

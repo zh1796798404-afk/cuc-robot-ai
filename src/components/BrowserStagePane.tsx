@@ -50,8 +50,8 @@ interface BrowserStagePaneProps {
 }
 
 const QUICK_SITES = [
-  { label: '联合早报', url: 'https://www.zaobao.com/realtime' },
   { label: '澎湃新闻', url: 'https://www.thepaper.cn/' },
+  { label: '联合早报', url: 'https://www.zaobao.com/realtime' },
   { label: 'BBC News', url: 'https://www.bbc.com/news' },
   { label: '小红书', url: 'https://www.xiaohongshu.com/explore' },
   { label: '微博热搜', url: 'https://s.weibo.com/top/summary' },

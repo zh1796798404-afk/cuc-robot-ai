@@ -18,6 +18,7 @@ interface TopBarProps {
   chromeConnected: boolean;
   onChangeEngineMode: (mode: BrowserEngineMode) => void;
   onOpenSettings: () => void;
+  onEngineMenuOpenChange?: (open: boolean) => void;
   disableDrag?: boolean;
 }
 
@@ -35,9 +36,14 @@ export const TopBar: React.FC<TopBarProps> = ({
   chromeConnected,
   onChangeEngineMode,
   onOpenSettings,
+  onEngineMenuOpenChange,
   disableDrag = false,
 }) => {
   const [engineMenuOpen, setEngineMenuOpen] = useState(false);
+
+  useEffect(() => {
+    onEngineMenuOpenChange?.(engineMenuOpen);
+  }, [engineMenuOpen, onEngineMenuOpenChange]);
   const nativeEngineName =
     typeof window !== 'undefined' ? window.__CUC_NATIVE_ENGINE__ : undefined;
   const embeddedTitle =

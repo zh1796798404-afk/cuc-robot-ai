@@ -56,6 +56,34 @@ const INITIAL_ENGINE_STATUS: ChromeBridgeStatus = {
   extensionDirPath: '',
 };
 
+async function copyTextUniversal(text: string): Promise<boolean> {
+  if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch {
+      // Fallback for WKWebView / custom-scheme clipboard restrictions
+    }
+  }
+  try {
+    const textarea = document.createElement('textarea');
+    textarea.value = text;
+    textarea.setAttribute('readonly', '');
+    textarea.style.position = 'fixed';
+    textarea.style.top = '-9999px';
+    textarea.style.left = '-9999px';
+    textarea.style.opacity = '0';
+    document.body.appendChild(textarea);
+    textarea.focus();
+    textarea.select();
+    const ok = document.execCommand('copy');
+    document.body.removeChild(textarea);
+    return ok;
+  } catch {
+    return false;
+  }
+}
+
 export const App: React.FC = () => {
   // Primary 3-segment view on left stage
   const [activeView, setActiveView] = useState<MainView>('browser');
@@ -131,6 +159,7 @@ export const App: React.FC = () => {
 
   // All Modals & SideSheets (strictly tracked for WebContentsView anti-occlusion)
   const [showSettingsSheet, setShowSettingsSheet] = useState(false);
+  const [engineMenuOpen, setEngineMenuOpen] = useState(false);
   const [packagingDraft, setPackagingDraft] = useState<WebHarvesterPlugin | null>(null);
   const [showImportJsonModal, setShowImportJsonModal] = useState(false);
   const [enrichModalOpen, setEnrichModalOpen] = useState(false);
@@ -395,6 +424,7 @@ export const App: React.FC = () => {
 
   const hasAnyModalOpen = Boolean(
     showSettingsSheet ||
+      engineMenuOpen ||
       scheduleModalOpen ||
       packagingDraft ||
       showImportJsonModal ||
@@ -956,7 +986,8 @@ export const App: React.FC = () => {
       try {
         const shareCode = encodePluginShareCode(plugin);
         const shareText = `【cuc robot AI 零 Token 采集插件】${plugin.name}\n复制本条消息到软件「插件 → 导入插件」即可免 Token 一键运行：\n${shareCode}`;
-        await navigator.clipboard.writeText(shareText);
+        const ok = await copyTextUniversal(shareText);
+        if (!ok) throw new Error('clipboard failed');
         pushToast(
           'success',
           '已复制插件分享口令',
@@ -1051,10 +1082,10 @@ export const App: React.FC = () => {
 
   const handleCopyText = useCallback(
     async (text: string, label?: string) => {
-      try {
-        await navigator.clipboard.writeText(text);
+      const ok = await copyTextUniversal(text);
+      if (ok) {
         pushToast('success', `已复制${label ? `「${label}」` : ''}`);
-      } catch {
+      } else {
         pushToast('error', '复制失败', '请检查系统剪贴板权限');
       }
     },
@@ -1331,6 +1362,7 @@ export const App: React.FC = () => {
         chromeConnected={engineStatus.connected}
         onChangeEngineMode={(mode) => void handleChangeEngineMode(mode)}
         onOpenSettings={() => setShowSettingsSheet(true)}
+        onEngineMenuOpenChange={setEngineMenuOpen}
         disableDrag={hasAnyModalOpen}
       />
 

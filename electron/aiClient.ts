@@ -1115,8 +1115,9 @@ export async function callHarnessStep(params: {
   tools: HarnessToolDefinition[];
   maxTokens?: number;
   temperature?: number;
+  signal?: AbortSignal;
 }): Promise<HarnessStepResult> {
-  const { settings, messages, tools, maxTokens = 4096, temperature = 0.1 } = params;
+  const { settings, messages, tools, maxTokens = 4096, temperature = 0.1, signal } = params;
 
   if (!settings.apiBaseUrl || !settings.apiKey) {
     throw new Error('尚未配置大模型 Base URL 或 API Key，请先在右上角「设置」中填写。');
@@ -1134,8 +1135,14 @@ export async function callHarnessStep(params: {
       temperature,
     };
 
+    if (signal?.aborted) {
+      throw new Error('USER_ABORTED');
+    }
+
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 110_000);
+    const onExternalAbort = () => controller.abort();
+    signal?.addEventListener('abort', onExternalAbort, { once: true });
 
     try {
       const resp = await fetch(endpoint, {
@@ -1203,15 +1210,23 @@ export async function callHarnessStep(params: {
         usage,
         finishReason: choice?.finish_reason,
       };
+    } catch (err) {
+      if (signal?.aborted) {
+        throw new Error('USER_ABORTED');
+      }
+      throw err;
     } finally {
       clearTimeout(timer);
+      signal?.removeEventListener('abort', onExternalAbort);
     }
   };
 
   const isTransientError = (err: unknown): boolean => {
+    if (signal?.aborted) return false;
+    const msg = err instanceof Error ? err.message : String(err);
+    if (msg === 'USER_ABORTED') return false;
     const status = (err as { status?: number })?.status;
     if (status === 429 || status === 502 || status === 503 || status === 504) return true;
-    const msg = err instanceof Error ? err.message : String(err);
     return /fetch failed|ECONNRESET|ETIMEDOUT|socket hang up|aborted|502|503|504/i.test(msg);
   };
 
