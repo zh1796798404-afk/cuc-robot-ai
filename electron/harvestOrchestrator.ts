@@ -1977,6 +1977,7 @@ export class HarvestOrchestrator {
   private async runL1DetailBatchWithEscalation(params: {
     runId: string;
     targets: Array<{ rowIndex: number; detailUrl: string }>;
+    linkFieldKey?: string;
     startProgressOffset: number;
     totalTargets: number;
     activeExtract: PluginDetailRule['extract'];
@@ -1991,6 +1992,7 @@ export class HarvestOrchestrator {
     const {
       runId,
       targets,
+      linkFieldKey,
       startProgressOffset,
       totalTargets,
       activeExtract,
@@ -2003,10 +2005,36 @@ export class HarvestOrchestrator {
       onSample,
     } = params;
 
+    const isRedirectWrapperUrl = (u: string): boolean =>
+      /(?:^https?:\/\/[^/]*(?:google\.[^/]+\/(?:goto|url)\b|news\.google\.com\/rss\/articles\/|baidu\.com\/link\b|bing\.com\/ck\/a\b))/i.test(
+        u || ''
+      );
+
+    const safeHostname = (u: string): string => {
+      try {
+        return new URL(u).hostname.toLowerCase();
+      } catch {
+        return '';
+      }
+    };
+
+    const maybeUpgradeWrapperLink = (rowIndex: number, rawUrl: string, resolvedUrl?: string) => {
+      if (!linkFieldKey || !resolvedUrl || !this.state) return;
+      if (!isRedirectWrapperUrl(rawUrl)) return;
+      if (resolvedUrl === rawUrl || isRedirectWrapperUrl(resolvedUrl)) return;
+      if (/\/(sorry|captcha|login|signin)\b/i.test(resolvedUrl)) return;
+      const nextRows = [...this.state.rows];
+      if (nextRows[rowIndex]) {
+        nextRows[rowIndex] = { ...nextRows[rowIndex], [linkFieldKey]: resolvedUrl };
+        this.state.rows = nextRows;
+      }
+    };
+
     const ua = this.browserEngine.getUserAgent();
     let completedCount = 0;
     let progressDone = startProgressOffset;
-    let consecutiveEscalations = 0;
+    let sameHostConsecutiveEscalations = 0;
+    let lastEscalatedHost = '';
     let switchedToL3 = false;
 
     for (let i = 0; i < targets.length; i += 2) {
@@ -2014,7 +2042,7 @@ export class HarvestOrchestrator {
       if (!this.state || this.state.runId !== runId) break;
 
       if (switchedToL3) {
-        // Finish all remaining items sequentially in L3 Real Browser
+        // Finish all remaining same-site items sequentially in L3 Real Browser
         for (let k = i; k < targets.length; k++) {
           if (!(await this.waitIfPaused(runId))) break;
           if (!this.state || this.state.runId !== runId) break;
@@ -2035,6 +2063,7 @@ export class HarvestOrchestrator {
               wantSummary,
             });
             if (this.isRunCancelled(runId)) break;
+            maybeUpgradeWrapperLink(item.rowIndex, item.detailUrl, this.browserEngine.getCurrentUrl());
             const updatedRow = this.commitDetailFieldsToRow(item.rowIndex, det, activeExtract);
             completedCount++;
             onSample?.(item.rowIndex, updatedRow, det);
@@ -2065,12 +2094,18 @@ export class HarvestOrchestrator {
       const l1Results = await Promise.all(
         chunk.map(async (item) => {
           const fetchRes = await fetchHtmlWithSession(item.detailUrl, 12_000, ua);
+          const resolvedUrl = fetchRes.finalUrl || item.detailUrl;
           if (!fetchRes.ok) {
-            return { item, ok: false as const, reason: fetchRes.blockedReason || '请求受阻' };
+            return {
+              item,
+              resolvedUrl,
+              ok: false as const,
+              reason: fetchRes.blockedReason || '请求受阻',
+            };
           }
           const det = extractDetailFromHtml(
             fetchRes.html,
-            fetchRes.finalUrl,
+            resolvedUrl,
             activeExtract,
             wantSummary
           );
@@ -2079,11 +2114,12 @@ export class HarvestOrchestrator {
           if (!contentOk || (!summaryOk && !det.paywallHint)) {
             return {
               item,
+              resolvedUrl,
               ok: false as const,
               reason: !summaryOk ? 'L1 摘要未展开' : `L1 正文过短 (${det.plainLength} 字)`,
             };
           }
-          return { item, ok: true as const, det, latencyMs: fetchRes.latencyMs };
+          return { item, resolvedUrl, ok: true as const, det, latencyMs: fetchRes.latencyMs };
         })
       );
 
@@ -2095,7 +2131,9 @@ export class HarvestOrchestrator {
         onProgress?.(progressDone, totalTargets, this.state.rows[r.item.rowIndex]?.title);
 
         if (r.ok) {
-          consecutiveEscalations = 0;
+          sameHostConsecutiveEscalations = 0;
+          lastEscalatedHost = '';
+          maybeUpgradeWrapperLink(r.item.rowIndex, r.item.detailUrl, r.resolvedUrl);
           const updatedRow = this.commitDetailFieldsToRow(r.item.rowIndex, r.det, activeExtract);
           completedCount++;
           onSample?.(r.item.rowIndex, updatedRow, r.det);
@@ -2106,27 +2144,61 @@ export class HarvestOrchestrator {
             `${r.det.summary ? `摘要 ${r.det.summary.length} 字 · ` : ''}正文 ${r.det.content.length} 字`
           );
         } else if (autoEscalate) {
-          consecutiveEscalations++;
+          // Always escalate to the resolved destination URL (avoids re-hitting google.com/goto CAPTCHA!)
+          const navTargetUrl = r.resolvedUrl || r.item.detailUrl;
+          const navHost = safeHostname(navTargetUrl);
+          const isWrapper = isRedirectWrapperUrl(r.item.detailUrl);
+          if (!isWrapper && navHost && navHost === lastEscalatedHost) {
+            sameHostConsecutiveEscalations++;
+          } else {
+            sameHostConsecutiveEscalations = isWrapper ? 0 : 1;
+            lastEscalatedHost = isWrapper ? '' : navHost;
+          }
+
           this.pushStep(
             runId,
             'warning',
-            `第 ${progressDone}/${totalTargets} 篇 L1 受限（${r.reason}），单篇升档至 L3 浏览器补抓...`
+            `第 ${progressDone}/${totalTargets} 篇 L1 受限（${r.reason}），单篇升档至 L3 浏览器补抓...`,
+            navTargetUrl !== r.item.detailUrl ? navTargetUrl : undefined
           );
           try {
-            await this.browserEngine.navigate(r.item.detailUrl, 20_000);
+            await this.browserEngine.navigate(navTargetUrl, 20_000);
             if (this.isRunCancelled(runId)) break;
-            const det = await this.browserEngine.extractDetailArticle(activeExtract, {
+            let det = await this.browserEngine.extractDetailArticle(activeExtract, {
               preActions: activePreActions,
               wantSummary,
             });
             if (this.isRunCancelled(runId)) break;
+            // SPA hydration retry: client-rendered pages (e.g. React/Vue articles) may still be fetching JSON right after interactive
+            if ((det.content || '').replace(/\s+/g, '').length < 40 && !det.paywallHint) {
+              await sleep(1800);
+              if (this.isRunCancelled(runId)) break;
+              await this.browserEngine.smoothScroll(1, true).catch(() => {});
+              await sleep(500);
+              if (this.isRunCancelled(runId)) break;
+              const retryDet = await this.browserEngine.extractDetailArticle(activeExtract, {
+                preActions: activePreActions,
+                wantSummary,
+              });
+              if ((retryDet.content || '').length > (det.content || '').length) {
+                det = retryDet;
+              }
+            }
+            maybeUpgradeWrapperLink(
+              r.item.rowIndex,
+              r.item.detailUrl,
+              this.browserEngine.getCurrentUrl() || navTargetUrl
+            );
             const updatedRow = this.commitDetailFieldsToRow(r.item.rowIndex, det, activeExtract);
-            completedCount++;
+            const hasRealContent = (det.content || '').trim().length > 0;
+            if (hasRealContent) completedCount++;
             onSample?.(r.item.rowIndex, updatedRow, det);
             this.pushStep(
               runId,
-              det.paywallHint ? 'warning' : 'success',
-              `详情 ${progressDone}/${totalTargets} 补抓完成（L3 浏览器 · 0 Token）`,
+              !hasRealContent || det.paywallHint ? 'warning' : 'success',
+              hasRealContent
+                ? `详情 ${progressDone}/${totalTargets} 补抓完成（L3 浏览器 · 0 Token）`
+                : `第 ${progressDone}/${totalTargets} 篇 L3 补抓未提取到正文`,
               `${det.summary ? `摘要 ${det.summary.length} 字 · ` : ''}正文 ${det.content.length} 字`
             );
           } catch (err) {
@@ -2138,13 +2210,15 @@ export class HarvestOrchestrator {
             );
           }
 
-          if (consecutiveEscalations >= 2) {
+          // Only switch all remaining items permanently to L3 when consecutive failures hit the SAME site domain
+          // (never penalize unrelated domains on multi-domain search/news aggregators like Google/Baidu News!)
+          if (sameHostConsecutiveEscalations >= 2) {
             switchedToL3 = true;
             this.state.activeTier = 'browser_real';
             this.pushStep(
               runId,
               'warning',
-              '连续 2 篇详情在 L1 受限，剩余篇章自动切换至 L3 真实浏览器'
+              `同站点（${lastEscalatedHost}）连续 2 篇详情在 L1 受限，剩余篇章自动切换至 L3 真实浏览器`
             );
           }
         } else {
@@ -2283,6 +2357,7 @@ export class HarvestOrchestrator {
       await this.runL1DetailBatchWithEscalation({
         runId,
         targets,
+        linkFieldKey: resolvedLinkKey,
         startProgressOffset: 0,
         totalTargets: targets.length,
         activeExtract,
@@ -3151,6 +3226,7 @@ export class HarvestOrchestrator {
       const l1Batch = await this.runL1DetailBatchWithEscalation({
         runId,
         targets: remainingTargets,
+        linkFieldKey: resolvedLinkKey,
         startProgressOffset: 1,
         totalTargets: targets.length,
         activeExtract,

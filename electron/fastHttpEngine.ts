@@ -22,9 +22,19 @@ const DEFAULT_NOISE_SELECTORS = [
   'iframe',
   'svg',
   'template',
+  'header',
   'nav',
   'footer',
   'aside',
+  '[role="banner"]',
+  '[role="navigation"]',
+  '[class*="navbar"]',
+  '[class*="topbar"]',
+  '[class*="site-header"]',
+  '[class*="page-header"]',
+  '[class*="index_header"]',
+  '[class*="headerWrap"]',
+  '[class*="header-wrap"]',
   '.ad',
   '.advertisement',
   '[class*="related"]',
@@ -232,31 +242,58 @@ export async function fetchHtmlWithSession(
   };
 
   try {
-    let resp: Response;
-    if (electronSession) {
-      resp = await electronSession.fetch(targetUrl, {
-        method: 'GET',
-        redirect: 'follow',
-        credentials: 'include',
-        signal: controller.signal,
-        headers: baseHeaders,
-      });
-    } else {
-      const cookieHeader = await getSessionCookieHeader(targetUrl);
-      resp = await fetch(targetUrl, {
-        method: 'GET',
-        redirect: 'follow',
-        signal: controller.signal,
-        headers: {
-          ...baseHeaders,
-          ...(cookieHeader ? { Cookie: cookieHeader } : {}),
-        },
-      });
+    // Follow HTTP 3xx redirects explicitly (up to 6 hops) because Electron session.fetch(..., { redirect: 'follow' })
+    // often leaves resp.url empty across cross-origin 302 redirects (e.g. google.com/goto?url=..., baidu.com/link?url=...).
+    let currentUrl = targetUrl;
+    let resp: Response | null = null;
+    for (let hop = 0; hop <= 6; hop++) {
+      if (electronSession) {
+        resp = await electronSession.fetch(currentUrl, {
+          method: 'GET',
+          redirect: 'manual',
+          credentials: 'include',
+          signal: controller.signal,
+          headers: baseHeaders,
+        });
+      } else {
+        const cookieHeader = await getSessionCookieHeader(currentUrl);
+        resp = await fetch(currentUrl, {
+          method: 'GET',
+          redirect: 'manual',
+          signal: controller.signal,
+          headers: {
+            ...baseHeaders,
+            ...(cookieHeader ? { Cookie: cookieHeader } : {}),
+          },
+        });
+      }
+
+      if (resp.status >= 300 && resp.status < 400) {
+        const loc = resp.headers.get('location');
+        if (loc && hop < 6) {
+          try {
+            resp.body?.cancel().catch(() => {});
+          } catch {
+            // Ignore body cancel errors
+          }
+          try {
+            currentUrl = new URL(loc, currentUrl).href;
+            continue;
+          } catch {
+            break;
+          }
+        }
+      }
+      break;
+    }
+
+    if (!resp) {
+      throw new Error('未收到有效 HTTP 响应');
     }
 
     const html = await resp.text();
     const latencyMs = Date.now() - started;
-    const finalUrl = resp.url || targetUrl;
+    const finalUrl = resp.url || currentUrl || targetUrl;
     const blockedReason = detectBlockedHtml(targetUrl, finalUrl, resp.status, html);
 
     return {
@@ -643,17 +680,23 @@ export function extractDetailFromHtml(
     const semanticSelectors = [
       '[itemprop="articleBody"]',
       '[class*="article-body"]',
+      '[class*="article_body"]',
       '[class*="article-content"]',
+      '[class*="article_content"]',
       '[class*="story-body"]',
       '[class*="post-content"]',
+      '[class*="post_body"]',
       '[class*="entry-content"]',
+      '[class*="detail-content"]',
+      '[class*="cententWrap"]',
+      '[class*="contentWrap"]',
+      '[class*="news_txt"]',
       '.rich_media_content',
       '.markdown-body',
       'main article',
       'article',
-      'main',
-      '[role="main"]',
     ];
+    const broadMainSelectors = ['main', '[role="main"]'];
 
     let bestRes = chosenResult;
     let bestScore = chosenResult.plainLength;
@@ -725,6 +768,21 @@ export function extractDetailFromHtml(
         const res = extractCleanMarkdown($(topNode), rule?.removeSelectors);
         if (res.plainLength > bestRes.plainLength) {
           bestRes = res;
+        }
+      }
+    }
+
+    if (bestRes.plainLength < 120) {
+      for (const sel of broadMainSelectors) {
+        try {
+          $(sel).each((_idx, el) => {
+            const res = extractCleanMarkdown($(el), rule?.removeSelectors);
+            if (res.plainLength > bestRes.plainLength) {
+              bestRes = res;
+            }
+          });
+        } catch {
+          // Ignore selector error
         }
       }
     }
