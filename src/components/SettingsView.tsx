@@ -24,7 +24,7 @@ interface SettingsViewProps {
 const DEFAULT_FORM: AppSettings = {
   apiBaseUrl: '',
   apiKey: '',
-  model: 'Deepseek-v4.1-Flash-1017',
+  model: 'deepseek-v4.1-flash',
   useVision: true,
   defaultMaxPages: 3,
   delayMsMin: 1200,
@@ -170,7 +170,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   <Input
                     value={form.model}
                     onChange={(val) => updateField('model', val)}
-                    placeholder="Deepseek-v4.1-Flash-1017"
+                    placeholder="deepseek-v4.1-flash"
                   />
                 </div>
               </div>

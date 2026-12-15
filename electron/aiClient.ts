@@ -146,7 +146,7 @@ async function callChatCompletion(
 
   const endpoint = normalizeEndpoint(settings.apiBaseUrl);
   const body = {
-    model: settings.model || 'Deepseek-v4.1-Flash-1017',
+    model: settings.model || 'deepseek-v4.1-flash',
     messages,
     max_tokens: options?.maxTokens ?? 4096,
     temperature: options?.temperature ?? 0.1,
@@ -1126,7 +1126,7 @@ export async function callHarnessStep(params: {
 
   const invokeOnce = async (payloadMessages: HarnessMessage[]): Promise<HarnessStepResult> => {
     const body = {
-      model: settings.model || 'Deepseek-v4.1-Flash-1017',
+      model: settings.model || 'deepseek-v4.1-flash',
       messages: payloadMessages,
       tools,
       tool_choice: 'auto',

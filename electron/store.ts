@@ -87,7 +87,7 @@ class LocalStore {
       model:
         process.env.DEFAULT_MODEL ||
         this.envDefaults.DEFAULT_MODEL ||
-        'Deepseek-v4.1-Flash-1017',
+        'deepseek-v4.1-flash',
       useVision: true,
       defaultMaxPages: 3,
       delayMsMin: 1200,
@@ -98,20 +98,24 @@ class LocalStore {
     };
 
     const saved = this.readJson<Partial<AppSettings>>('settings.json', {});
+    const migratedModel =
+      saved.model === 'Deepseek-v4.1-Flash-1017'
+        ? 'deepseek-v4.1-flash'
+        : saved.model || defaults.model;
     const merged: AppSettings = {
       ...defaults,
       ...saved,
       apiBaseUrl: saved.apiBaseUrl || defaults.apiBaseUrl,
       apiKey: saved.apiKey !== undefined ? saved.apiKey : defaults.apiKey,
-      model: saved.model || defaults.model,
+      model: migratedModel,
       autoChromeDomains: Array.isArray(saved.autoChromeDomains)
         ? Array.from(new Set(saved.autoChromeDomains.map((d) => String(d || '').trim().toLowerCase()).filter(Boolean)))
         : [],
     };
 
-    // Persist initial seeded config if file doesn't exist yet
+    // Persist initial seeded config or legacy model auto-migration
     const settingsPath = path.join(this.ensureDir(), 'settings.json');
-    if (!fs.existsSync(settingsPath)) {
+    if (!fs.existsSync(settingsPath) || saved.model === 'Deepseek-v4.1-Flash-1017') {
       this.writeJson('settings.json', merged);
     }
     return merged;
