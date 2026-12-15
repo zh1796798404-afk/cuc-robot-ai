@@ -1487,12 +1487,19 @@ function messagesContainImages(messages: HarnessMessage[]): boolean {
 function stripImagesFromHarnessMessages(messages: HarnessMessage[]): HarnessMessage[] {
   return messages.map((m) => {
     if (m.role !== 'user' || !Array.isArray(m.content)) return m;
+    const imgCount = m.content.filter(
+      (part) => part && typeof part === 'object' && part.type === 'image_url'
+    ).length;
     const textParts = m.content
       .filter((part) => part && typeof part === 'object' && part.type === 'text' && typeof part.text === 'string')
       .map((part) => String(part.text));
+    const fallbackNote =
+      imgCount > 0
+        ? `\n[系统提示：此消息原附带 ${imgCount} 张图片，但当前配置的模型接口不支持图片输入（已降级为纯文本）。若需要基于截图判断，请诚实告知用户你看不到截图内容，或通过工作台工具（如 inspect_result / list_results）查证事实，切勿凭空猜测！]`
+        : '';
     return {
       role: 'user',
-      content: textParts.join('\n') || '（已略去图片附件）',
+      content: `${textParts.join('\n')}${fallbackNote}`.trim() || '（图片附件因模型不支持识图已略去）',
     };
   });
 }

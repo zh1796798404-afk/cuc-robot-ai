@@ -363,10 +363,10 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           <div className="flex items-center justify-between gap-4 pt-1">
             <div>
               <div className="text-[13px] font-medium text-[#1c1f23]">
-                多模态视觉截图分析
+                自动附带网页实时截图（视觉辅助采集）
               </div>
               <div className="text-[12px] text-[rgba(28,31,35,0.52)] mt-0.5">
-                首次分析网页时附带首屏截图以提升字段与翻页识别率；纯文本模型可关闭。
+                AI 观察网页时自动截屏以提升版面与翻页识别率（纯文本模型可关闭）；你在对话中手动粘贴或上传的图片会始终自动识别。
               </div>
             </div>
             <Switch

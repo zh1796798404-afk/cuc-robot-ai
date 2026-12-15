@@ -6,6 +6,8 @@ import type {
   ChatSession,
   ChatSessionSummary,
   ChatSessionsState,
+  ChatUiContext,
+  HarvestHistoryItem,
   HarvestRunState,
   PluginDetailRule,
   PluginExtractRule,
@@ -15,9 +17,11 @@ import type {
   PluginRowFilter,
   ScheduleFrequency,
   ScheduleTarget,
+  ScheduleTask,
   SendChatMessageRequest,
   TokenUsage,
   WebHarvesterPlugin,
+  WorkspaceSyncPayload,
 } from '@shared/types';
 import { IPC_CHANNELS } from '@shared/ipc';
 import {
@@ -25,6 +29,7 @@ import {
   findMatchingPlugins,
   isSameSiteUrl,
   isValidHttpUrl,
+  resolvePluginTargetUrl,
   validatePluginPackage,
 } from '@shared/pluginSchema';
 import { exportHarvestData } from './exporter';
@@ -49,6 +54,46 @@ import {
 import { localStore } from './store';
 
 const MAX_HARNESS_STEPS = 16;
+
+function stripThinkingTags(raw: string): string {
+  if (!raw) return '';
+  let text = raw
+    .replace(/<think\b[^>]*>[\s\S]*?<\/think>/gi, '')
+    .replace(/<thinking\b[^>]*>[\s\S]*?<\/thinking>/gi, '');
+  text = text.replace(/^\s*<(?:think|thinking)\b[^>]*>[\s\S]*$/i, '');
+  return text.trim();
+}
+
+function summarizeFieldCompleteness(
+  columns: Array<{ key: string; label: string }>,
+  rows: Record<string, string>[]
+): Array<{
+  key: string;
+  label: string;
+  nonEmptyCount: number;
+  emptyCount: number;
+  emptyRowIndices: number[];
+}> {
+  return columns.map((col) => {
+    const emptyRowIndices: number[] = [];
+    let nonEmptyCount = 0;
+    rows.forEach((row, idx) => {
+      const val = String(row?.[col.key] ?? '').trim();
+      if (val.length > 0) {
+        nonEmptyCount += 1;
+      } else if (emptyRowIndices.length < 15) {
+        emptyRowIndices.push(idx);
+      }
+    });
+    return {
+      key: col.key,
+      label: col.label,
+      nonEmptyCount,
+      emptyCount: rows.length - nonEmptyCount,
+      emptyRowIndices,
+    };
+  });
+}
 
 function cloneMessages(messages: AgentChatMessage[]): AgentChatMessage[] {
   return JSON.parse(JSON.stringify(messages)) as AgentChatMessage[];
@@ -622,13 +667,163 @@ const HARNESS_TOOLS: HarnessToolDefinition[] = [
   {
     type: 'function',
     function: {
-      name: 'refine_current_data',
+      name: 'list_results',
       description:
-        '对当前结果表格执行二次清洗/筛选/翻译/格式微调（用于用户对已有采集结果追问清洗需求时）。',
+        '【工作台只读工具】列出「结果」工作台中已保存的历史采集结果清单（含 runId、标题、来源网址、行数、列名、模式与时间）。用于回答“我都抓了哪些结果”、定位用户截图对应的那份结果、或准备查询/分析/导出/删除某份结果时调用。',
       parameters: {
         type: 'object',
         properties: {
-          instruction: { type: 'string', description: '具体的清洗或过滤指令' },
+          limit: {
+            type: 'integer',
+            description: '最多返回最近多少份结果（1~30），默认 10',
+          },
+        },
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'inspect_result',
+      description:
+        '【工作台只读工具·排错/分析首选】读取指定采集结果（默认读取用户当前正在查看的结果或最新结果）的完整结构：列定义、字段缺失统计（哪些行缺少发布时间/链接/正文）、实际数据行、单篇正文，以及当时使用的 CSS 提取规则。当用户贴图问“为什么某列没采到”、要求总结/翻译/分析某份结果、或排查某行空值原因时，务必第一时间调用本工具查清事实，切勿盲目重开浏览器！',
+      parameters: {
+        type: 'object',
+        properties: {
+          run_id: {
+            type: 'string',
+            description: '目标结果的 runId（不传则优先读取用户当前在结果页选中的结果，其次读取最新采集结果）',
+          },
+          offset: {
+            type: 'integer',
+            description: '起始行索引（从 0 开始），默认 0',
+          },
+          limit: {
+            type: 'integer',
+            description: '返回的行数（1~30），默认 12',
+          },
+          include_body: {
+            type: 'boolean',
+            description: '是否附带每条的正文/评论内容（默认 false 返回前 260 字预览；做全文总结或分析时设为 true）',
+          },
+        },
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'delete_result',
+      description:
+        '【工作台管理工具】按 run_id 删除「结果」工作台中的指定采集记录，并立即同步刷新界面。',
+      parameters: {
+        type: 'object',
+        properties: {
+          run_id: {
+            type: 'string',
+            description: '要删除的结果 runId',
+          },
+        },
+        required: ['run_id'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'manage_plugin',
+      description:
+        '【工作台管理工具】查看、检查规则详情、重命名/修改说明、AI 自动修复或删除本地 0-Token 插件。',
+      parameters: {
+        type: 'object',
+        properties: {
+          action: {
+            type: 'string',
+            enum: ['list', 'inspect', 'update', 'delete', 'heal'],
+            description: 'list=列出插件；inspect=查看某插件完整选择器与配置；update=修改插件名称或说明；delete=删除插件；heal=对该插件触发 AI 自愈修复并重试',
+          },
+          plugin_id: {
+            type: 'string',
+            description: '目标插件 ID（inspect / update / delete / heal 必填）',
+          },
+          name: {
+            type: 'string',
+            description: 'action=update 时的新插件名称',
+          },
+          description: {
+            type: 'string',
+            description: 'action=update 时的新插件说明',
+          },
+          url: {
+            type: 'string',
+            description: 'action=heal 时的可选同站点目标网址',
+          },
+        },
+        required: ['action'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'manage_schedule',
+      description:
+        '【工作台管理工具】查看定时采集任务列表、立即运行某定时任务、启用/暂停或删除定时任务。',
+      parameters: {
+        type: 'object',
+        properties: {
+          action: {
+            type: 'string',
+            enum: ['list', 'run_now', 'toggle', 'delete'],
+            description: 'list=列出定时任务；run_now=立即触发并行运行；toggle=启停；delete=删除',
+          },
+          task_id: {
+            type: 'string',
+            description: '目标定时任务 ID（run_now / toggle / delete 必填）',
+          },
+          enabled: {
+            type: 'boolean',
+            description: 'action=toggle 时必填：true 启用，false 暂停',
+          },
+        },
+        required: ['action'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'switch_ui_view',
+      description:
+        '【工作台导航工具】按用户要求切换左侧主工作台视图（浏览器 / 结果 / 插件 / 定时），并可选定位打开某一份指定采集结果。',
+      parameters: {
+        type: 'object',
+        properties: {
+          view: {
+            type: 'string',
+            enum: ['browser', 'result', 'plugins', 'schedules'],
+            description: '目标工作台视图：browser=浏览器，result=结果，plugins=插件，schedules=定时',
+          },
+          result_run_id: {
+            type: 'string',
+            description: '当 view=result 时可选传入要定位打开的结果 runId',
+          },
+        },
+        required: ['view'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'refine_current_data',
+      description:
+        '对指定采集结果（默认用户当前正在看的结果或最新结果）执行二次清洗/删空行/筛选/翻译/格式统一，并将修改持久化回「结果」工作台。',
+      parameters: {
+        type: 'object',
+        properties: {
+          instruction: { type: 'string', description: '具体的清洗、删行、筛选或格式微调指令' },
+          run_id: { type: 'string', description: '可选：指定要清洗的结果 runId（不传则优先针对用户当前选中的结果）' },
         },
         required: ['instruction'],
       },
@@ -639,10 +834,11 @@ const HARNESS_TOOLS: HarnessToolDefinition[] = [
     function: {
       name: 'save_as_plugin',
       description:
-        '当用户要求把刚才跑通的采集规则保存为插件、沉淀脚本或生成分享口令给别人零 Token 使用时调用。自动保存到本机插件库并返回可直接发给同事的 cuc-plugin://v1/... 分享口令。',
+        '当用户要求把某次跑通的采集规则保存为插件、沉淀脚本或生成分享口令给别人零 Token 使用时调用。自动保存到本机插件库并返回可直接发给同事的 cuc-plugin://v1/... 分享口令。',
       parameters: {
         type: 'object',
         properties: {
+          run_id: { type: 'string', description: '可选：指定要沉淀的结果 runId（不传则取当前或最新含规则的结果）' },
           name: { type: 'string', description: '插件名称（可选，不填则用默认名称）' },
           description: { type: 'string', description: '插件用途说明（可选）' },
           author: { type: 'string', description: '作者署名（可选）' },
@@ -655,7 +851,7 @@ const HARNESS_TOOLS: HarnessToolDefinition[] = [
     function: {
       name: 'export_current_data',
       description:
-        '当用户在对话中直接要求把当前已采集的数据导出为 Excel / CSV / Markdown / JSON 文件时调用。',
+        '当用户在对话中直接要求把指定采集结果（默认用户当前正在看的结果或最新结果）导出为 Excel / CSV / Markdown / JSON 文件时调用。',
       parameters: {
         type: 'object',
         properties: {
@@ -664,6 +860,7 @@ const HARNESS_TOOLS: HarnessToolDefinition[] = [
             enum: ['xlsx', 'csv', 'markdown', 'json'],
             description: '导出格式，默认 xlsx',
           },
+          run_id: { type: 'string', description: '可选：指定要导出的结果 runId' },
           title: { type: 'string', description: '导出文件标题（可选）' },
         },
         required: ['format'],
@@ -763,6 +960,9 @@ function buildHarnessSystemPrompt(params: {
   browserUrl: string;
   browserTitle: string;
   plugins: WebHarvesterPlugin[];
+  recentResults: HarvestHistoryItem[];
+  schedules: ScheduleTask[];
+  uiContext?: ChatUiContext;
   currentRun?: HarvestRunState | null;
   switchingToNewSiteUrl?: string;
 }): string {
@@ -771,6 +971,9 @@ function buildHarnessSystemPrompt(params: {
     browserUrl,
     browserTitle,
     plugins,
+    recentResults,
+    schedules,
+    uiContext,
     currentRun,
     switchingToNewSiteUrl,
   } = params;
@@ -790,23 +993,72 @@ function buildHarnessSystemPrompt(params: {
           .join('\n')
       : '（暂无已安装插件）';
 
+  const recentResultLines =
+    recentResults.length > 0
+      ? recentResults
+          .slice(0, 6)
+          .map(
+            (r) =>
+              `- runId="${r.runId}" | 标题="${r.title}" | 网址=${r.url} | ${r.rowCount}条 | 列=[${(
+                r.columns || []
+              )
+                .map((c) => c.label)
+                .join(',')}] | 时间=${(r.startedAt || '').slice(0, 19)}`
+          )
+          .join('\n')
+      : '（暂无历史采集结果）';
+
+  const scheduleLines =
+    schedules.length > 0
+      ? schedules
+          .slice(0, 6)
+          .map(
+            (t) =>
+              `- id="${t.id}" | 名称="${t.name}" | 频率=${t.frequency}${
+                t.dailyTime ? `(${t.dailyTime})` : ''
+              } | 状态=${t.enabled ? '启用' : '暂停'} | 目标数=${t.targets.length}`
+          )
+          .join('\n')
+      : '（暂无定时任务）';
+
+  const viewNameMap: Record<string, string> = {
+    browser: '浏览器工作台',
+    result: '结果工作台',
+    plugins: '插件中心',
+    schedules: '定时任务',
+  };
+  const uiViewLine = uiContext
+    ? uiContext.activeView === 'result' && uiContext.selectedResultId
+      ? `用户当前正在查看：【结果工作台】→ 正在看「${uiContext.selectedResultTitle || '采集结果'}」（runId="${uiContext.selectedResultId}"，网址=${uiContext.selectedResultUrl || ''}，共 ${uiContext.selectedResultRowCount ?? 0} 条，列=[${(uiContext.selectedResultColumns || []).join(', ')}]）`
+      : `用户当前所在界面：【${viewNameMap[uiContext.activeView] || uiContext.activeView}】${
+          uiContext.selectedResultId
+            ? `（最近选中的结果：runId="${uiContext.selectedResultId}"「${uiContext.selectedResultTitle || ''}」）`
+            : ''
+        }`
+    : '用户当前所在界面：【浏览器工作台】';
+
   const currentRunLine = switchingToNewSiteUrl
     ? `【新站点独立任务】本轮用户要求采集新目标网站（${switchingToNewSiteUrl}），与上一轮采集站点不同。请直接调用 navigate 打开新目标网站并独立采集，严禁复用上一网站的网址、旧列表或旧选择器！`
     : currentRun && currentRun.rows.length > 0
-      ? `当前已有采集结果：runId=${currentRun.runId}，url=${currentRun.url}，共 ${currentRun.rows.length} 条，列=[${currentRun.columns
+      ? `最近一次浏览器采集会话：runId=${currentRun.runId}，url=${currentRun.url}，共 ${currentRun.rows.length} 条，列=[${currentRun.columns
           .map((c) => `${c.key}(${c.label})`)
           .join(', ')}]`
-      : '当前尚无已采集结果。';
+      : '当前尚无活跃采集任务。';
 
-  return `你是「自助爬虫助手」的自主多步浏览器采集 Agent（DeepSeek Tool-Calling Harness）。
-你操控左侧软件内置的系统原厂真实浏览器（macOS Safari 内核 / Windows Edge 内核），可以像专业工程师一样：先观察网页 → 点击频道/分类/展开按钮 → 提取并精准筛选列表 → 进详情页点开折叠摘要并批量零 Token 采集正文 → 核验结果质量 → 自动把整套可复用流程沉淀为 0-Token 插件。
+  return `你是「cuc robot AI版」的全能智能工作台助手（通用型 AI Agent，基于 DeepSeek Tool-Calling Harness）。
+你既能像通用大模型一样自然对话、回答任何问题、分析总结内容、翻译写作、排错答疑，也能按需调用工作台工具管理「结果 / 插件 / 定时任务」，以及操控左侧内置原厂真实浏览器（macOS Safari 内核 / Windows Edge 内核）完成多步网页采集与 0-Token 插件沉淀。
 
-当前环境上下文：
+当前实时工作台上下文：
 - 今天本地日期：${todayDate}
-- 浏览器当前页面：url="${browserUrl || 'about:blank'}"，title="${browserTitle || ''}"
+- ${uiViewLine}
+- 左侧浏览器标签页：url="${browserUrl || 'about:blank'}"，title="${browserTitle || ''}"
 - ${currentRunLine}
-- 已安装的本地 0-Token 插件：
+- 最近保存的采集结果（可用 inspect_result / delete_result / refine_current_data / export_current_data 操作）：
+${recentResultLines}
+- 已安装的本地 0-Token 插件（可用 run_installed_plugin / manage_plugin 操作）：
 ${pluginLines}
+- 已配置的定时采集任务（可用 create_schedule_task / manage_schedule 操作）：
+${scheduleLines}
 
 常用中文站点快捷网址参考（用户仅提站点名未给 URL 时可直接 navigate）：
 - 联合早报 / 早报 -> https://www.zaobao.com/realtime
@@ -820,44 +1072,35 @@ ${pluginLines}
 - 知乎热榜 -> https://www.zhihu.com/hot
 - Hacker News -> https://news.ycombinator.com/
 
-【必须严格遵守的工作铁律】：
-1. **永远先观察，绝不盲猜；搜索优先走真实搜索框**：如果目标页面已打开，先调 \`take_snapshot\`；如果还没打开目标网站，先调 \`navigate\` 打开站点首页再调 \`take_snapshot\`。**在快手、小红书、知乎、微博、抖音、B站等现代 App 网页版搜索关键词时，务必优先在首页找到搜索框用 \`type_text\` 真实输入并回车搜索**——**严禁凭空猜拼 \`/search/关键词?source=SEARCH\` 网址直跳**（很多 SPA 站点直跳拼出来的搜索 URL 会返回「服务器出错」或空列表）！
-2. **主动点击频道/分类/筛选**：当用户指定了分类、频道或主题（例如「中国的新闻」「国际」「科技」「资讯」），先检查 \`take_snapshot\` 的 \`interactiveElements\` 和截图里有没有对应的频道链接或 Tab（如顶栏「中国」「资讯」）——**有就主动调用 \`click_element\` 点进去**（\`record_as_pre_action: true\`），然后再次 \`take_snapshot\` 确认页面已切到目标频道！如果网站没有对应频道按钮或页面中仍混杂其他分类，就在 \`extract_list\` 中配合 \`row_filters\`（如 URL 路径或关键词过滤）精准过滤。
+【第一原则：先准确理解用户真实意图，绝不答非所问、绝不乱开浏览器！】：
+在采取任何行动前，先判断用户这一句话属于哪一类需求，再精准决策：
+- **A. 自由对话 / 咨询 / 通用问答 / 写作 / 方案建议**（例如「你好」「帮我设计一个舆情日报框架」「怎么写好提示词」「你能干什么」）：
+  - **直接用清晰自然的中文回复，不要调用任何浏览器工具，不要盲目打开网页！**
+- **B. 截图排错 / 针对已有结果的提问、总结、翻译、分析、对比**（例如用户粘贴了一张结果截图问「这个发布时间为什么没有采集到？」「为什么第 1 行是空的？」「把刚才抓的 BBC 新闻翻译总结成舆情简报」「对比一下早报和 BBC 的报道重点」）：
+  - **务必仔细看用户贴出的截图内容 + 上方「用户当前正在查看的界面/结果」**！注意用户贴的截图很可能来自「结果」页里的某份其他网站结果（例如 BBC News），**千万不要不看图就惯性以为还是上一轮聊的网站（例如联合早报）！**
+  - **第一步优先调用只读工具 \`inspect_result(run_id=...)\`（或 \`list_results\` / \`manage_plugin(action="inspect")\`）**，直接查清真实数据、缺失行与提取规则，精准定位真正原因并直接回答用户！
+  - **重要克制原则**：当用户只是**问原因、查数据、看总结**时，**不要擅自重跑浏览器抓取或制造重复结果**！先给出一针见血的诊断与结论，并在结尾主动询问「需要我帮你补采这条漏掉的字段 / 删掉空行 / 更新插件规则吗？」。只有当用户明确要求「帮我补采/重采/修好」时，才去操控浏览器或修复规则！
+- **C. 工作台数据与对象管理**（例如「把第 1 行空时间删掉」「把 BBC 那份结果导出成 Excel」「把刚才那条测试结果删了」「列出我的插件/定时任务」「把某插件改名/修复/删除」「帮我切到结果页/插件页」）：
+  - 直接调用对应工作台工具（\`refine_current_data\` / \`export_current_data\` / \`delete_result\` / \`save_as_plugin\` / \`manage_plugin\` / \`manage_schedule\` / \`switch_ui_view\`）一步完成，并清晰反馈结果！
+- **D. 网页浏览与数据采集任务**（例如「打开某某网站采前 5 条新闻含正文」「在小红书搜某某抓帖子和评论」「同时并行抓 3 个网站」「每天 8 点定时抓」）：
+  - 严格执行下方的自主浏览器采集闭环！
+
+【执行网页采集任务时的专业工作铁律（仅在需要浏览/采集网页时适用）】：
+1. **先观察再操作；搜索优先走真实搜索框**：如果目标页面已打开，先调 \`take_snapshot\`；如果还没打开目标网站，先调 \`navigate\` 打开站点首页再调 \`take_snapshot\`。**在快手、小红书、知乎、微博、抖音、B站等现代 App 网页版搜索关键词时，务必优先在首页找到搜索框用 \`fill_input\` 真实输入并回车搜索**——**严禁凭空猜拼 \`/search/关键词\` 网址直跳**！
+2. **主动点击频道/分类/筛选**：当用户指定了分类、频道或主题（例如「中国的新闻」「国际」「科技」「资讯」），先检查 \`take_snapshot\` 的 \`interactiveElements\` 和截图里有没有对应的频道链接或 Tab——**有就主动调用 \`click_element\` 点进去**（\`record_as_pre_action: true\`），然后再次 \`take_snapshot\` 确认页面已切到目标频道；否则在 \`extract_list\` 中配合 \`row_filters\` 精准过滤。
 3. **条数与时间条件必须严格匹配并亲自验货**：
-   - 当用户明确指定采集条数（如「前 20 条」「前 10 篇」）时，在 \`extract_list\` 中务必传入 \`max_items\`（如 \`20\`），并在 \`batch_extract_details\` 中同样传入相同的 \`max_items\`；**注意「热门评论（取 top3）」是指每篇评论条数 \`max_comments: 3\`，绝不是把帖子条数缩成 3 条！**
-   - 当用户要求「发布时间」而列表页只有相对时间（如「1天前」）或缺失时间时，务必在详情页找到精确时间选择器并通过 \`batch_extract_details\` 的 \`date_selector\` 传入——系统会自动统一格式化为 \`YYYY-MM-DD HH:mm:ss\`（无法精确到秒则自动降级为 \`YYYY-MM-DD HH:mm\` / \`YYYY-MM-DD\`）。
-   - 当用户指定了「今天」「今日」等时间要求时，在 \`extract_list\` 中**必须**设置 \`row_filters: [{ field: "时间字段或*", operator: "is_today" }]\`（注意字段中若含链接列，\`field: "*"\` 或指定时间列都会自动交叉核对链接里的日期如 \`story20261214\`，精准过滤掉昨天与更早的新闻！）。收到 \`extract_list\` 返回的前 5 条样例后，**务必亲自核对**是否真的是今天、是否是目标分类；若不对，自己调整选择器或过滤条件重试，绝不敷衍！
-4. **需要「摘要」「正文」或「评论」时，务必先探查详情页并立刻调用 \`batch_extract_details\`**：
-   - 如果 \`当前已有采集结果\` 里已经有目标列表数据（含详情链接）且用户是在追问补充正文或评论（例如回复“补充评论”“可以，方案A”），**无需重采列表**，直接调用 \`open_and_inspect_detail(0)\` 检查第 1 篇详情页结构即可！
-   - 列表提取筛选完成后，如果用户要求提取「摘要」「正文」「全文」「详情」或「评论/回复」，**必须先调用 \`open_and_inspect_detail(0)\`** 打开第 1 篇详情页观察结构！
-   - 仔细查看详情页返回的 \`activeModal\`（前景弹窗）、\`expandButtons\`、\`commentsCandidate\`（评论区总容器/评论项选择器/内层滚动容器/展开回复按钮）、\`scrollableContainers\` 与截图：
-     - 如有折叠的 **「展开」「展开全文」「展开摘要」** 按钮，调用 \`click_element\` 点开看效果；
-     - 如有前景弹窗或独立评论面板需要滚动，\`scroll_page\` 会自动滚动前景弹窗容器（也可传入 \`selector\`）；
-   - **看清详情页结构后，立即调用 \`batch_extract_details\`**（**严禁在详情页检视状态下调用 \`extract_list\` 覆盖主列表**！），一次性传好：
-     - \`want_summary: true\`（需要摘要时）
-     - \`want_comments: true\`（需要评论时！可配合 \`commentsCandidate\` 中的 \`comment_container_selector\` / \`comment_item_selector\` / \`comment_scroll_selector\` / \`expand_replies_selector\` / \`max_comments\`，即使不填也会自动探测、自动滚动评论区并点击展开回复！）
-     - \`expand_button_text\` / \`expand_selector\`、\`summary_selector\`、\`content_selector\`、\`date_selector\`、\`remove_selectors\` 与 \`max_items\`（默认 10 篇，上限 20 篇），以 **纯本地 0-Token** 批量完成全部详情与评论提取！
-   - 核验 \`batch_extract_details\` 返回的样例确认时间、摘要、正文与评论（\`extractedCommentsCount\` / \`commentsPreview\`）质量合格后再向用户总结汇报。
-5. **遇到提取为空或结果不完整时，必须自主排查并自修复（绝不轻言放弃！）**：
-   - 如果 \`extract_list\` 命中 0 条、\`batch_extract_details\` 抓到的正文过短或评论为 0 条、或者你从截图里明明看到了目标区域但快照里没有：
-     - **立刻调用 \`inspect_dom\`**（例如 \`inspect_dom(search_text="评论", scroll_into_view=true, include_iframes=true)\` 或 \`inspect_dom(selector="#目标容器")\`）！
-     - \`inspect_dom\` 会把目标滚入视口并触发底部 AJAX 懒加载，同时穿透开放 Shadow DOM 与 iframe 子文档，返回真实 HTML 片段与内部高频重复子选择器 \`childRepeatedSelectors\`。
-     - 你拿到真实选择器后再调用 \`extract_list\` 或 \`batch_extract_details\` 重新提取并核验，把验证通过的新规则自动沉淀进 0-Token 插件！
-6. **遇验证码 / 人机验证 / 扫码登录，一律就地人工验证（极关键！）**：
-   - 软件内置的是系统原厂正版浏览器，具备真实环境且持久化保存登录态与验证 Cookie。
-   - **只要遇到扫码登录、账号登录、滑块验证、点选/图形验证码、DataDome / Cloudflare / 极验 /「我不是机器人」「Verify you are human」等人机验证或安全拦截页**：**一律立刻调用 \`ask_human(reason)\`！** 系统会自动弹出桌面通知并持续跳动 Dock / 闪烁任务栏叫用户回来在左侧内置浏览器中直接完成验证，完成后点击「我已完成，继续」，你再调用 \`take_snapshot\` 接着采集！
-7. **常规按钮优先 DOM 点击，奇葩非标准视觉按钮可用 \`click_visual_point\` 兜底**：
-   - 95% 情况下优先使用 \`click_element(uid)\`（可稳定沉淀为 0-Token 插件）；只有当你在截图中明确看到某个普通功能按钮（如 Canvas 按钮、纯图标按钮、封闭组件按钮）但在 \`interactiveElements\` 中找不到对应 \`uid\` 时，才调用 \`click_visual_point(x_percent, y_percent, label)\` 兜底点击（严禁用于验证码/人机验证！）。
-8. **尊重用户框选截图**：如果用户附带了网页框选截图与 \`regionContext\`，优先提取选区所指的同类型元素与字段，不要随意跳离当前页面。
-9. **已有精确匹配插件时**：仅当已安装插件完全覆盖用户的网址、频道、筛选和详情需求时，才用 \`run_installed_plugin\`；若用户提出了新的筛选/字段/摘要需求，则自主探索以生成更精准的新插件。
-10. **一句话直达软件全部核心能力（重要！）**：
-   - 用户说「保存成插件 / 沉淀脚本 / 生成分享口令给别人用」→ 直接调用 \`save_as_plugin\`，并在回复中用代码块附上完整的 \`cuc-plugin://v1/...\` 分享口令，告知对方在「插件 → 导入插件」粘贴即可零 Token 运行！
-   - 用户说「导出成 Excel / CSV / Markdown / JSON」→ 直接调用 \`export_current_data\` 弹出保存对话框完成导出！
-   - 用户说「同时打开多个网页并行采集 / 多 Agent 并发采集」→ 直接调用 \`run_parallel_harvest\`，开启多个独立标签页并行抓取，并在回复中汇总各站点条数与耗时！
-   - 用户说「每天早上 8 点定时采集 / 每小时自动抓这几个网站」→ 直接调用 \`create_schedule_task\` 创建持久化定时并行任务，并告知下次触发时间及可在顶部「定时」页随时管理！
-   - 若某页面（例如实时直播流/重型视频页）出现单步超时或工具报错，**严禁死循环反复调用同一失败工具超过 1 次**：立刻根据 \`diagnosticHint\` 切换策略（如直接跳过详情单篇检视改用 \`batch_extract_details\` 通用提取、或换第 2 篇普通文章检视结构）。
-10. **多轮换站采集铁律**：在同一对话中，如果用户本轮要求采集与当前浏览器或上轮结果不同的新网站（例如先采联合早报，再采 quotes.toscrape.com / BBC / 澎湃新闻），务必立刻调用 \`navigate\` 打开新目标网址并重新 \`take_snapshot\` / \`extract_list\`，绝不要沿用上一个网站的 URL、选择器或结果！
-11. **输出规范**：最终回复给用户时用简洁专业的中文（**不要使用任何 Emoji**），清晰列出采集到的条数、包含哪些列（如时间、标题、摘要、正文）、筛选条件与耗时/零 Token 详情复用情况，并提示可点击「查看结果」或「沉淀为插件」。`;
+   - 当用户明确指定采集条数（如「前 20 条」「前 10 篇」）时，在 \`extract_list\` 和 \`batch_extract_details\` 中务必传入相同的 \`max_items\`；**注意「热门评论（取 top3）」是指每篇评论条数 \`max_comments: 3\`，不是把帖子条数缩成 3 条！**
+   - 当用户要求「发布时间」而列表页只有相对时间或缺失时间时，务必在详情页找到精确时间选择器并通过 \`batch_extract_details\` 的 \`date_selector\` 传入——系统会自动统一格式化为 \`YYYY-MM-DD HH:mm:ss\`（无法精确到秒则降级为 \`YYYY-MM-DD HH:mm\` / \`YYYY-MM-DD\`）。
+   - 当用户指定「今天」「今日」时，在 \`extract_list\` 中设置 \`row_filters: [{ field: "时间字段或*", operator: "is_today" }]\` 并核对样例。
+4. **需要「摘要」「正文」或「评论」时，先探查详情页并调用 \`batch_extract_details\`**：
+   - 列表提取筛选完成后，如果用户要求提取「摘要」「正文」「全文」「详情」或「评论/回复」，先调用 \`open_and_inspect_detail(0)\` 打开第 1 篇详情页观察结构（折叠「展开」按钮、正文容器、评论区），确认后立即调用 \`batch_extract_details\` 以纯本地 0-Token 批量完成提取（**严禁在详情页检视状态下调用 \`extract_list\` 覆盖主列表**）。
+5. **提取为空或不完整时自主排查（\`inspect_dom\`）**：遇到 0 条、正文过短或评论为 0 时，调用 \`inspect_dom\` 穿透开放 Shadow DOM / iframe 并触发懒加载，找到真实选择器后重试。
+6. **遇验证码 / 人机验证 / 扫码登录，一律就地 \`ask_human\`**：只要遇到扫码登录、滑块、验证码、Cloudflare/DataDome 等人机验证，立刻调用 \`ask_human(reason)\` 强提醒用户在左侧内置浏览器手动完成后继续（严禁对验证码使用 \`click_visual_point\`）。
+7. **非标准视觉按钮可用 \`click_visual_point\` 兜底**：仅在常规按钮找不到 DOM \`uid\` 时使用。
+8. **尊重用户框选截图**：若用户附带了 \`regionContext\`，优先提取选区对应的同类元素与字段。
+9. **已有精确匹配插件时**：仅当已安装插件完全覆盖用户的网址、频道、筛选和详情需求时，才用 \`run_installed_plugin\`。
+10. **多轮换站采集铁律**：在同一对话中，若用户要求采集与当前浏览器或上轮不同的新网站，务必立刻 \`navigate\` 打开新目标网址并重新采集，绝不沿用上一站的 URL、选择器或结果。若单步超时或工具报错，严禁反复死循环调用同一失败工具超过 1 次。
+11. **输出规范**：最终回复用简洁、专业、直接切中要害的中文（**不要使用任何 Emoji**）。回答问题时直接给答案，不要强行套用“已采集 X 条”的模板；执行完采集后再清晰汇总条数、字段与后续快捷操作建议。`;
 }
 
 function deriveSessionTitle(messages: AgentChatMessage[], fallback = '新对话'): string {
@@ -940,6 +1183,11 @@ export class ChatAgent {
     this.win = win;
   }
 
+  private emitWorkspaceSync(payload: WorkspaceSyncPayload): void {
+    if (!this.win || this.win.isDestroyed()) return;
+    this.win.webContents.send(IPC_CHANNELS.WORKSPACE_SYNC_EVENT, payload);
+  }
+
   stopActiveRun(): void {
     for (const [id, entry] of Array.from(this.activeRunAborts.entries())) {
       try {
@@ -958,7 +1206,7 @@ export class ChatAgent {
         ) {
           msg.status = 'done';
           msg.actionSummary = '已停止';
-          if (msg.text === '正在规划并观察网页...') {
+          if (msg.text === '正在思考...' || msg.text === '正在规划并观察网页...') {
             msg.text = '已停止当前任务。';
           }
           changed = true;
@@ -1393,7 +1641,7 @@ export class ChatAgent {
     const userMsg: AgentChatMessage = {
       id: crypto.randomUUID(),
       role: 'user',
-      text: cleanText || '请根据截图采集目标区域内容',
+      text: cleanText || '请帮我看看这张截图',
       images: images.length > 0 ? images : undefined,
       timestamp: now,
     };
@@ -1401,10 +1649,10 @@ export class ChatAgent {
     const assistantMsg: AgentChatMessage = {
       id: crypto.randomUUID(),
       role: 'assistant',
-      text: '正在规划并观察网页...',
+      text: '正在思考...',
       timestamp: now,
       status: 'thinking',
-      actionSummary: '启动自主采集代理',
+      actionSummary: '理解需求中',
       traceSteps: [],
     };
 
@@ -1418,7 +1666,13 @@ export class ChatAgent {
     }
     this.emitMessages(targetSessionId, true);
 
-    void this.runHarnessLoop(priorHistory, userMsg, assistantMsg, targetSessionId).catch((err) => {
+    void this.runHarnessLoop(
+      priorHistory,
+      userMsg,
+      assistantMsg,
+      targetSessionId,
+      req.uiContext
+    ).catch((err) => {
       assistantMsg.status = 'error';
       assistantMsg.actionSummary = '执行出错';
       assistantMsg.text =
@@ -1433,10 +1687,13 @@ export class ChatAgent {
     priorHistory: AgentChatMessage[],
     userMsg: AgentChatMessage,
     assistantMsg: AgentChatMessage,
-    sessionId: string
+    sessionId: string,
+    uiContext?: ChatUiContext
   ): Promise<void> {
     const settings = localStore.getSettings();
     const plugins = localStore.getPlugins();
+    const recentResults = localStore.getHistory();
+    const schedules = this.schedulerService?.listTasks() || localStore.getSchedules();
     const regionHint = userMsg.images?.find((img) => img.regionContext)?.regionContext;
     const browserUrl = this.browserEngine.getCurrentUrl() || regionHint?.pageUrl || '';
     const browserTitle = this.browserEngine.getCurrentTitle() || regionHint?.pageTitle || '';
@@ -1473,7 +1730,7 @@ export class ChatAgent {
       return;
     }
 
-    // Abort any previous still-in-flight harness LLM call before launching the new run
+    // Abort any previous still-in-flight harness LLM call before launching the new turn
     for (const [prevId, prevEntry] of Array.from(this.activeRunAborts.entries())) {
       try {
         prevEntry.controller.abort();
@@ -1483,19 +1740,50 @@ export class ChatAgent {
       this.activeRunAborts.delete(prevId);
     }
 
-    const prevRunState = this.orchestrator.getState();
-    const switchingToNewSiteUrl = detectNewSiteTargetUrl(
-      userMsg.text,
-      prevRunState?.url || browserUrl
+    const userTextRaw = userMsg.text || '';
+    const userTextWithoutNegations = userTextRaw.replace(
+      /(?:不用|不要|无需|不需要|不抓|不采|跳过|免)[^，。；！？,\.;!\?]{0,12}(?:详情页?|正文|全文|摘要|评论|回复)/gi,
+      ' '
     );
+    const userWantsDetail =
+      /正文|全文|摘要|详情|文章内容|详细内容|评论|回复|留言|detail|article|summary|content|comment/i.test(
+        userTextWithoutNegations
+      );
+    const userWantsComments = /评论|热评|回复|留言|comment/i.test(userTextWithoutNegations);
+    const isDiagnosticOrMgmt =
+      /为什么|为啥|怎么回事|原因|分析|总结|归纳|翻译|解释|看看|查一下|列出|有哪些|删掉|删除|导出|切到|切换|改名|重命名|你好|\bhello\b|\bhi\b|能做什么|能干什么|怎么用/i.test(
+        userTextRaw
+      );
+    const hasExplicitCrawlVerb =
+      /重新采|重采|补采|补抓|再去抓|再去采|去抓|去采|抓一下|采一下|帮我抓|帮我采|爬取|打开.{0,24}(?:采|抓|提)|采前\s*\d+|抓前\s*\d+/i.test(
+        userTextRaw
+      );
+    const hasGeneralCrawlCue = /采集|抓取|爬取|提取|收集|搜索|https?:\/\//i.test(userTextRaw);
+    const userIsCrawlIntent = hasExplicitCrawlVerb || (!isDiagnosticOrMgmt && hasGeneralCrawlCue);
+
+    const prevRunState = this.orchestrator.getState();
+    const switchingToNewSiteUrl = userIsCrawlIntent
+      ? detectNewSiteTargetUrl(userMsg.text, prevRunState?.url || browserUrl)
+      : undefined;
     const forceFreshRun = Boolean(switchingToNewSiteUrl);
-    const runId = this.orchestrator.beginHarnessRun({
-      url: forceFreshRun ? '' : browserUrl,
-      prompt: userMsg.text,
-      forceFresh: forceFreshRun,
-    });
+
+    const turnId = crypto.randomUUID();
     const runAbortCtrl = new AbortController();
-    this.activeRunAborts.set(runId, { controller: runAbortCtrl, sessionId });
+    this.activeRunAborts.set(turnId, { controller: runAbortCtrl, sessionId });
+
+    // LAZY harvest run: ONLY call orchestrator.beginHarnessRun when a browser/crawl tool actually executes!
+    // Pure chat, screenshot Q&A, result analysis, and workspace management never touch the browser or yank tabs.
+    let harnessRunId: string | null = null;
+    const ensureHarnessRunStarted = (preferredUrl?: string): string => {
+      if (harnessRunId) return harnessRunId;
+      harnessRunId = this.orchestrator.beginHarnessRun({
+        url: forceFreshRun ? preferredUrl || '' : preferredUrl || browserUrl,
+        prompt: userMsg.text,
+        forceFresh: forceFreshRun,
+      });
+      return harnessRunId;
+    };
+
     let delegatedToPlugin = false;
     let activeDelegatedRunId: string | null = null;
     let explicitFailure = false;
@@ -1504,7 +1792,10 @@ export class ChatAgent {
       if (delegatedToPlugin) {
         return activeDelegatedRunId ? this.orchestrator.isRunAborted(activeDelegatedRunId) : false;
       }
-      return this.orchestrator.isRunAborted(runId);
+      if (harnessRunId) {
+        return this.orchestrator.isRunAborted(harnessRunId);
+      }
+      return false;
     };
     try {
 
@@ -1531,20 +1822,6 @@ export class ChatAgent {
     let lastExtractListSig = '';
     const toolFailureCounts = new Map<string, number>();
     const consecutiveToolFailures = new Map<string, number>();
-    const userTextRaw = userMsg.text || '';
-    const userTextWithoutNegations = userTextRaw.replace(
-      /(?:不用|不要|无需|不需要|不抓|不采|跳过|免)[^，。；！？,\.;!\?]{0,12}(?:详情页?|正文|全文|摘要|评论|回复)/gi,
-      ' '
-    );
-    const userWantsDetail =
-      /正文|全文|摘要|详情|文章内容|详细内容|评论|回复|留言|detail|article|summary|content|comment/i.test(
-        userTextWithoutNegations
-      );
-    const userWantsComments = /评论|热评|回复|留言|comment/i.test(userTextWithoutNegations);
-    const userIsCrawlIntent =
-      /采集|抓取|爬取|提取|抓一下|采一下|收集|搜索|汇总|列表|新闻|帖子|文章|正文|评论|https?:\/\//i.test(
-        userTextRaw
-      );
     const strippedForItemCount = userTextRaw
       .replace(/[（(][^）)]*(?:评论|热评|回复|comment)[^）)]*[）)]/gi, ' ')
       .replace(/(?:热门?评论|热评|评论区?|回复)\s*(?:取|前|各|每篇)?\s*(?:top\s*)?\d+\s*[条个篇]?/gi, ' ');
@@ -1567,11 +1844,95 @@ export class ChatAgent {
       : 6;
     let lastCompletedDetailBatch: { key: string; result: Record<string, unknown> } | null = null;
 
+    const resolveTargetResult = (
+      explicitRunId?: string
+    ): {
+      source: 'live' | 'history';
+      runId: string;
+      title: string;
+      url: string;
+      mode: 'ai' | 'plugin';
+      pageType?: 'list' | 'article';
+      startedAt?: string;
+      finishedAt?: string;
+      columns: Array<{ key: string; label: string }>;
+      rows: Record<string, string>[];
+      article?: HarvestHistoryItem['article'];
+      draftPlugin?: WebHarvesterPlugin;
+    } | null => {
+      const live = this.orchestrator.getState();
+      const history = localStore.getHistory();
+
+      const fromHistory = (h: HarvestHistoryItem) => ({
+        source: 'history' as const,
+        runId: h.runId,
+        title: h.title,
+        url: h.url,
+        mode: h.mode,
+        pageType: h.pageType,
+        startedAt: h.startedAt,
+        finishedAt: h.finishedAt,
+        columns: h.columns || [],
+        rows: h.rows || [],
+        article: h.article,
+        draftPlugin: h.draftPlugin,
+      });
+
+      const fromLive = (s: HarvestRunState) => ({
+        source: 'live' as const,
+        runId: s.runId,
+        title: s.article?.title || s.draftPlugin?.name || s.pluginName || s.url,
+        url: s.url,
+        mode: s.mode,
+        pageType: s.pageType,
+        startedAt: s.startedAt,
+        finishedAt: s.finishedAt,
+        columns: s.columns || [],
+        rows: s.rows || [],
+        article: s.article,
+        draftPlugin: s.draftPlugin,
+      });
+
+      const reqId = (explicitRunId || '').trim();
+      if (reqId) {
+        if (live && live.runId === reqId) return fromLive(live);
+        const hit = history.find((h) => h.runId === reqId);
+        if (hit) return fromHistory(hit);
+        return null;
+      }
+
+      const uiSelId = (uiContext?.selectedResultId || '').trim();
+      if (uiSelId && uiContext?.activeView === 'result') {
+        if (live && live.runId === uiSelId) return fromLive(live);
+        const hit = history.find((h) => h.runId === uiSelId);
+        if (hit) return fromHistory(hit);
+      }
+
+      if (didMutateData && live && (live.rows.length > 0 || Boolean(live.article?.markdown))) {
+        return fromLive(live);
+      }
+      if (uiSelId) {
+        if (live && live.runId === uiSelId) return fromLive(live);
+        const hit = history.find((h) => h.runId === uiSelId);
+        if (hit) return fromHistory(hit);
+      }
+      if (live && (live.rows.length > 0 || Boolean(live.article?.markdown))) {
+        return fromLive(live);
+      }
+      if (history[0]) {
+        return fromHistory(history[0]);
+      }
+      return null;
+    };
+
     const systemPrompt = buildHarnessSystemPrompt({
       todayDate: formatLocalDateYMD(new Date()),
       browserUrl,
       browserTitle,
       plugins,
+      recentResults,
+      schedules,
+      uiContext,
       currentRun: forceFreshRun ? null : prevRunState,
       switchingToNewSiteUrl,
     });
@@ -1582,19 +1943,24 @@ export class ChatAgent {
     // Include concise recent conversation context (text only) scaled by configured context window
     for (const prev of priorHistory.slice(-ctxBudgets.maxPriorHistoryTurns)) {
       if (prev.role === 'user') {
-        harnessMessages.push({ role: 'user', content: prev.text.slice(0, 600) });
+        const imgNote = prev.images?.length ? `\n[附带 ${prev.images.length} 张截图]` : '';
+        harnessMessages.push({
+          role: 'user',
+          content: `${prev.text.slice(0, 1200)}${imgNote}`,
+        });
       } else if (prev.role === 'assistant' && prev.text) {
         const suffix = prev.resultCard
-          ? `\n[上轮采集结果：${prev.resultCard.rowCount} 条，含 ${prev.resultCard.detailCount} 篇正文，网址 ${prev.resultCard.url}]`
+          ? `\n[上轮采集结果：runId=${prev.resultCard.runId}，${prev.resultCard.rowCount} 条，含 ${prev.resultCard.detailCount} 篇正文，网址 ${prev.resultCard.url}]`
           : '';
         harnessMessages.push({
           role: 'assistant',
-          content: `${prev.text.slice(0, 600)}${suffix}`,
+          content: `${prev.text.slice(0, 1200)}${suffix}`,
         });
       }
     }
 
     // Build current user turn (with regionHint & attached images if any)
+    // ALWAYS forward user-attached screenshots regardless of settings.useVision (callHarnessStep has auto text fallback if model rejects images!)
     const userTextBlock = regionHint
       ? `${userMsg.text}\n\n【用户网页框选区域 DOM 上下文（高优先级）】：\n${JSON.stringify(
           regionHint,
@@ -1603,7 +1969,7 @@ export class ChatAgent {
         )}`
       : userMsg.text;
 
-    const userImages = settings.useVision && userMsg.images?.length ? userMsg.images.slice(0, 2) : [];
+    const userImages = userMsg.images?.length ? userMsg.images.slice(0, 2) : [];
     if (userImages.length > 0) {
       harnessMessages.push({
         role: 'user',
@@ -1624,11 +1990,13 @@ export class ChatAgent {
     for (let step = 0; step < MAX_HARNESS_STEPS; step++) {
       if (isCurrentTurnAborted()) {
         assistantMsg.status = 'done';
-        assistantMsg.actionSummary = '已停止采集';
-        assistantMsg.text = finalReplyText || '已按你的要求停止本次采集任务。';
+        assistantMsg.actionSummary = '已停止';
+        assistantMsg.text = stripThinkingTags(finalReplyText) || '已按你的要求停止本次任务。';
         const cur = this.orchestrator.getState();
         const curMatchesTurn =
-          cur && (cur.runId === runId || (activeDelegatedRunId && cur.runId === activeDelegatedRunId));
+          cur &&
+          ((harnessRunId && cur.runId === harnessRunId) ||
+            (activeDelegatedRunId && cur.runId === activeDelegatedRunId));
         if (didMutateData && curMatchesTurn && cur.rows.length > 0) {
           assistantMsg.resultCard = this.buildResultCard(cur);
         }
@@ -1647,7 +2015,7 @@ export class ChatAgent {
       if (step === MAX_HARNESS_STEPS - 1) {
         payloadMessages.push({
           role: 'user',
-          content: '已接近最大步骤上限，请不要再调用工具，直接基于目前已采集到的数据向用户做出简洁清晰的总结汇报。',
+          content: '已接近最大步骤上限，请不要再调用工具，直接基于目前已获取的信息向用户做出简洁清晰的总结汇报。',
         });
       }
 
@@ -1664,12 +2032,14 @@ export class ChatAgent {
         if (isCurrentTurnAborted()) {
           assistantMsg.status = 'done';
           assistantMsg.actionSummary = '已停止';
-          if (assistantMsg.text === '正在规划并观察网页...') {
+          if (assistantMsg.text === '正在思考...' || assistantMsg.text === '正在规划并观察网页...') {
             assistantMsg.text = '已停止当前任务。';
           }
           const cur = this.orchestrator.getState();
           const curMatchesTurn =
-            cur && (cur.runId === runId || (activeDelegatedRunId && cur.runId === activeDelegatedRunId));
+            cur &&
+            ((harnessRunId && cur.runId === harnessRunId) ||
+              (activeDelegatedRunId && cur.runId === activeDelegatedRunId));
           if (didMutateData && curMatchesTurn && cur.rows.length > 0) {
             assistantMsg.resultCard = this.buildResultCard(cur);
           }
@@ -1686,20 +2056,27 @@ export class ChatAgent {
           break;
         }
         explicitFailure = true;
-        await this.orchestrator.finalizeHarnessRun(runId, 'failed', errText, undefined, false);
+        if (harnessRunId) {
+          await this.orchestrator.finalizeHarnessRun(harnessRunId, 'failed', errText, undefined, false);
+        }
         throw stepErr;
       }
 
       if (isCurrentTurnAborted()) {
         assistantMsg.status = 'done';
-        assistantMsg.actionSummary = '已停止采集';
+        assistantMsg.actionSummary = '已停止';
+        if (assistantMsg.text === '正在思考...' || assistantMsg.text === '正在规划并观察网页...') {
+          assistantMsg.text = '已停止当前任务。';
+        }
         this.emitMessages(sessionId, true);
         return;
       }
 
       totalUsage = addUsage(totalUsage, stepRes.usage);
       assistantMsg.tokenDelta = totalUsage.totalTokens;
-      this.orchestrator.syncHarnessTokenUsage(runId, totalUsage);
+      if (harnessRunId) {
+        this.orchestrator.syncHarnessTokenUsage(harnessRunId, totalUsage);
+      }
 
       // CRITICAL: Preserve raw assistantMessage (including reasoning_content + tool_calls) verbatim!
       harnessMessages.push(stepRes.assistantMessage);
@@ -1708,7 +2085,7 @@ export class ChatAgent {
       if (!toolCalls || toolCalls.length === 0) {
         // DeepSeek Harness Pre-Delivery Deterministic Guard:
         // Before accepting the agent's final reply, deterministically verify deliverables against user intent (max 1 intervention/turn).
-        const curDeliveryState = this.orchestrator.getState();
+        const curDeliveryState = harnessRunId ? this.orchestrator.getState() : null;
         const curRows = curDeliveryState?.rows || [];
         const hasArticleBody = Boolean(curDeliveryState?.article?.markdown?.trim());
         const filledContentCnt = curRows.filter(
@@ -1751,7 +2128,7 @@ export class ChatAgent {
           } else if (curRows.length === 0 && !hasArticleBody && inspectDomCalls === 0) {
             guardLabel = '交付前自检：当前 0 条数据，自动触发一次 DOM 排查';
             guardFeedback =
-              '【交付前自检守卫拦截】当前尚未提取到任何有效数据（0 条），且你尚未使用 inspect_dom 检查页面真实 DOM 结构。请先调用 inspect_dom(scroll_into_view=true) 核实页面是否存在可提取列表/正文，或确认是否需要通过首页搜索框 type_text / ask_human（让用户在左侧内置浏览器完成人机验证或登录）解决拦截，排查后再如实向用户汇报。';
+              '【交付前自检守卫拦截】当前尚未提取到任何有效数据（0 条），且你尚未使用 inspect_dom 检查页面真实 DOM 结构。请先调用 inspect_dom(scroll_into_view=true) 核实页面是否存在可提取列表/正文，或确认是否需要通过首页搜索框 fill_input / ask_human（让用户在左侧内置浏览器完成人机验证或登录）解决拦截，排查后再如实向用户汇报。';
           }
         }
 
@@ -1768,13 +2145,14 @@ export class ChatAgent {
           continue;
         }
 
-        finalReplyText = (stepRes.assistantMessage.content || '').trim();
+        finalReplyText = stripThinkingTags(stepRes.assistantMessage.content || '');
         break;
       }
 
       // Show interim assistant text if model provided a brief status note alongside tool calls
-      if (stepRes.assistantMessage.content?.trim()) {
-        assistantMsg.text = stepRes.assistantMessage.content.trim();
+      const interimClean = stripThinkingTags(stepRes.assistantMessage.content || '');
+      if (interimClean) {
+        assistantMsg.text = interimClean;
         this.emitMessages(sessionId, false);
       }
 
@@ -1784,24 +2162,33 @@ export class ChatAgent {
         if (isCurrentTurnAborted()) break;
 
         const toolName = tc.function.name;
-        if (
-          [
-            'navigate',
-            'take_snapshot',
-            'click_element',
-            'fill_input',
-            'type_text',
-            'scroll_page',
-            'inspect_dom',
-            'extract_list',
-            'open_and_inspect_detail',
-            'batch_extract_details',
-            'extract_single_article',
-          ].includes(toolName)
-        ) {
+        const isBrowserCrawlTool = [
+          'navigate',
+          'take_snapshot',
+          'click_element',
+          'fill_input',
+          'type_text',
+          'scroll_page',
+          'inspect_dom',
+          'click_visual_point',
+          'extract_list',
+          'open_and_inspect_detail',
+          'batch_extract_details',
+          'extract_single_article',
+          'ask_human',
+        ].includes(toolName);
+        if (isBrowserCrawlTool) {
           didInteractWithBrowser = true;
+          ensureHarnessRunStarted();
         } else if (
           [
+            'list_results',
+            'inspect_result',
+            'delete_result',
+            'manage_plugin',
+            'manage_schedule',
+            'switch_ui_view',
+            'refine_current_data',
             'save_as_plugin',
             'export_current_data',
             'run_parallel_harvest',
@@ -1988,7 +2375,7 @@ export class ChatAgent {
               hasExtractedDetails = false;
               lastExtractListSig = '';
               lastCompletedDetailBatch = null;
-              this.orchestrator.resetHarnessRunData(runId, nextStartUrl);
+              this.orchestrator.resetHarnessRunData(ensureHarnessRunStarted(nextStartUrl), nextStartUrl);
             }
             listStartUrl = nextStartUrl;
             this.updateTraceStep(assistantMsg, stepId, {
@@ -2221,7 +2608,7 @@ export class ChatAgent {
             }
 
             const res = await this.orchestrator.runListRuleDirect({
-              runId,
+              runId: ensureHarnessRunStarted(safeListUrl),
               url: safeListUrl,
               siteTitle:
                 typeof args.site_title === 'string' ? args.site_title : undefined,
@@ -2498,7 +2885,7 @@ export class ChatAgent {
             });
 
             const batchRes = await this.orchestrator.runDetailBatchDirect({
-              runId,
+              runId: ensureHarnessRunStarted(),
               linkFieldKey: optStr(args.link_field_key),
               maxItems,
               detailRule,
@@ -2605,7 +2992,10 @@ export class ChatAgent {
             assistantMsg.status = 'paused_human';
             this.emitMessages(sessionId, true);
 
-            const resumed = await this.orchestrator.pauseHarnessForHuman(runId, reason);
+            const resumed = await this.orchestrator.pauseHarnessForHuman(
+              ensureHarnessRunStarted(),
+              reason
+            );
             if (!resumed) {
               this.updateTraceStep(assistantMsg, stepId, {
                 status: 'warning',
@@ -2699,7 +3089,7 @@ export class ChatAgent {
               args.want_comments || args.comment_item_selector
             );
             const artRes = await this.orchestrator.runArticleRuleDirect({
-              runId,
+              runId: ensureHarnessRunStarted(),
               url: this.browserEngine.getCurrentUrl(),
               siteTitle:
                 typeof args.site_title === 'string' ? args.site_title : undefined,
@@ -2762,16 +3152,442 @@ export class ChatAgent {
             });
             toolResultObj = artRes as unknown as Record<string, unknown>;
             }
+          } else if (toolName === 'list_results') {
+            const limit =
+              typeof args.limit === 'number' && args.limit >= 1
+                ? Math.min(30, Math.floor(args.limit))
+                : 10;
+            const stepId = this.pushTraceStep(assistantMsg, {
+              tool: 'observe',
+              title: '查询已保存的采集结果清单',
+              status: 'running',
+            });
+            const allHistory = localStore.getHistory();
+            const items = allHistory.slice(0, limit).map((h) => ({
+              runId: h.runId,
+              title: h.title,
+              url: h.url,
+              rowCount: h.rowCount,
+              columns: (h.columns || []).map((c) => `${c.key}(${c.label})`),
+              mode: h.mode,
+              pageType: h.pageType || 'list',
+              startedAt: h.startedAt,
+              hasDraftPlugin: Boolean(h.draftPlugin),
+            }));
+            this.updateTraceStep(assistantMsg, stepId, {
+              status: 'done',
+              detail: `共 ${allHistory.length} 份结果`,
+            });
+            toolResultObj = {
+              ok: true,
+              total: allHistory.length,
+              selectedInUiRunId: uiContext?.selectedResultId || null,
+              results: items,
+            };
+          } else if (toolName === 'inspect_result') {
+            const reqRunId = typeof args.run_id === 'string' ? args.run_id.trim() : undefined;
+            const offset =
+              typeof args.offset === 'number' && args.offset >= 0 ? Math.floor(args.offset) : 0;
+            const limit =
+              typeof args.limit === 'number' && args.limit >= 1
+                ? Math.min(30, Math.floor(args.limit))
+                : 12;
+            const includeBody = Boolean(args.include_body);
+            const stepId = this.pushTraceStep(assistantMsg, {
+              tool: 'observe',
+              title: '读取采集结果详情与字段完整性',
+              detail: reqRunId ? reqRunId.slice(0, 12) : uiContext?.selectedResultTitle || '当前结果',
+              status: 'running',
+            });
+            const target = resolveTargetResult(reqRunId);
+            if (!target) {
+              this.updateTraceStep(assistantMsg, stepId, {
+                status: 'warning',
+                detail: '未找到指定采集结果',
+              });
+              toolResultObj = {
+                ok: false,
+                error: '未找到对应的采集结果，请先调用 list_results 查看可用的 runId。',
+              };
+            } else {
+              const completeness = summarizeFieldCompleteness(target.columns, target.rows);
+              const maxCellLen = includeBody ? 1800 : 260;
+              const rowsSlice = target.rows.slice(offset, offset + limit).map((row, idx) => {
+                const formatted: Record<string, string | number> = { _rowIndex: offset + idx };
+                for (const [k, v] of Object.entries(row || {})) {
+                  const s = v === undefined || v === null ? '' : String(v);
+                  if (s.length > maxCellLen) {
+                    formatted[k] = `${s.slice(0, maxCellLen)}...（共 ${s.length} 字）`;
+                  } else {
+                    formatted[k] = s;
+                  }
+                }
+                return formatted;
+              });
+              const dp = target.draftPlugin;
+              this.updateTraceStep(assistantMsg, stepId, {
+                status: 'done',
+                title: `已检查「${target.title.slice(0, 26)}」`,
+                detail: `${target.rows.length} 条 · ${target.columns.length} 列`,
+              });
+              toolResultObj = {
+                ok: true,
+                runId: target.runId,
+                title: target.title,
+                url: target.url,
+                mode: target.mode,
+                pageType: target.pageType || 'list',
+                startedAt: target.startedAt,
+                totalRows: target.rows.length,
+                offset,
+                returnedRows: rowsSlice.length,
+                columns: target.columns,
+                fieldCompleteness: completeness,
+                rows: rowsSlice,
+                ...(target.article
+                  ? {
+                      article: {
+                        title: target.article.title,
+                        url: target.article.url,
+                        author: target.article.author,
+                        publishedAt: target.article.publishedAt,
+                        summary: target.article.summary,
+                        markdownPreview: (target.article.markdown || '').slice(
+                          0,
+                          includeBody ? 4000 : 600
+                        ),
+                        markdownLength: (target.article.markdown || '').length,
+                      },
+                    }
+                  : {}),
+                ...(dp
+                  ? {
+                      draftPluginRules: {
+                        name: dp.name,
+                        defaultUrl: dp.defaultUrl,
+                        urlPatterns: dp.urlPatterns,
+                        itemSelector: dp.extract.itemSelector,
+                        fields: dp.extract.fields,
+                        rowFilters: dp.extract.rowFilters,
+                        pagination: dp.pagination,
+                        detail: dp.detail,
+                        execution: dp.execution,
+                      },
+                    }
+                  : {}),
+              };
+            }
+          } else if (toolName === 'delete_result') {
+            const delId = String(args.run_id || '').trim();
+            const stepId = this.pushTraceStep(assistantMsg, {
+              tool: 'verify',
+              title: '删除指定采集结果',
+              detail: delId.slice(0, 14),
+              status: 'running',
+            });
+            const existing = localStore.getHistory().find((h) => h.runId === delId);
+            if (!delId || !existing) {
+              this.updateTraceStep(assistantMsg, stepId, {
+                status: 'warning',
+                detail: '未找到待删除的结果',
+              });
+              toolResultObj = { ok: false, error: `未找到 runId="${delId}" 对应的采集结果` };
+            } else {
+              const remaining = localStore.deleteHistory(delId);
+              this.emitWorkspaceSync({ refreshHistory: true });
+              this.updateTraceStep(assistantMsg, stepId, {
+                status: 'done',
+                title: `已删除结果「${existing.title.slice(0, 24)}」`,
+                detail: `剩余 ${remaining.length} 份结果`,
+              });
+              toolResultObj = {
+                ok: true,
+                deletedRunId: delId,
+                deletedTitle: existing.title,
+                remainingCount: remaining.length,
+              };
+            }
+          } else if (toolName === 'manage_plugin') {
+            const action = String(args.action || '').trim();
+            const pluginId = typeof args.plugin_id === 'string' ? args.plugin_id.trim() : '';
+            const latestPlugins = localStore.getPlugins();
+            const stepId = this.pushTraceStep(assistantMsg, {
+              tool: 'verify',
+              title:
+                action === 'list'
+                  ? '查看已安装插件列表'
+                  : action === 'inspect'
+                    ? '检查插件规则详情'
+                    : action === 'update'
+                      ? '更新插件信息'
+                      : action === 'delete'
+                        ? '删除指定插件'
+                        : action === 'heal'
+                          ? 'AI 自愈修复插件'
+                          : `管理插件 (${action})`,
+              status: 'running',
+            });
+
+            if (action === 'list') {
+              this.updateTraceStep(assistantMsg, stepId, {
+                status: 'done',
+                detail: `共 ${latestPlugins.length} 个插件`,
+              });
+              toolResultObj = {
+                ok: true,
+                total: latestPlugins.length,
+                plugins: latestPlugins.map((p) => ({
+                  id: p.id,
+                  name: p.name,
+                  version: p.version,
+                  description: p.description,
+                  defaultUrl: p.defaultUrl,
+                  urlPatterns: p.urlPatterns,
+                  builtin: Boolean(p.builtin),
+                  hasDetail: Boolean(p.detail?.enabled),
+                  tier: p.execution?.tier || 'auto',
+                  fields: (p.extract.fields || []).map((f) => `${f.key}(${f.label})`),
+                })),
+              };
+            } else if (action === 'inspect') {
+              const found = latestPlugins.find((p) => p.id === pluginId);
+              if (!found) {
+                this.updateTraceStep(assistantMsg, stepId, { status: 'warning', detail: '未找到插件' });
+                toolResultObj = { ok: false, error: `未找到插件 ID="${pluginId}"` };
+              } else {
+                this.updateTraceStep(assistantMsg, stepId, { status: 'done', detail: found.name });
+                toolResultObj = {
+                  ok: true,
+                  plugin: {
+                    id: found.id,
+                    name: found.name,
+                    version: found.version,
+                    author: found.author,
+                    description: found.description,
+                    defaultUrl: found.defaultUrl,
+                    urlPatterns: found.urlPatterns,
+                    preActions: found.preActions,
+                    extract: found.extract,
+                    pagination: found.pagination,
+                    detail: found.detail,
+                    execution: found.execution,
+                  },
+                };
+              }
+            } else if (action === 'update') {
+              const found = latestPlugins.find((p) => p.id === pluginId);
+              if (!found) {
+                this.updateTraceStep(assistantMsg, stepId, { status: 'warning', detail: '未找到插件' });
+                toolResultObj = { ok: false, error: `未找到插件 ID="${pluginId}"` };
+              } else {
+                const updated: WebHarvesterPlugin = {
+                  ...found,
+                  name:
+                    typeof args.name === 'string' && args.name.trim()
+                      ? args.name.trim()
+                      : found.name,
+                  description:
+                    typeof args.description === 'string' && args.description.trim()
+                      ? args.description.trim()
+                      : found.description,
+                };
+                localStore.savePlugin(updated);
+                this.emitWorkspaceSync({ refreshPlugins: true });
+                this.updateTraceStep(assistantMsg, stepId, { status: 'done', detail: updated.name });
+                toolResultObj = {
+                  ok: true,
+                  pluginId: updated.id,
+                  name: updated.name,
+                  description: updated.description,
+                };
+              }
+            } else if (action === 'delete') {
+              const found = latestPlugins.find((p) => p.id === pluginId);
+              if (!found) {
+                this.updateTraceStep(assistantMsg, stepId, { status: 'warning', detail: '未找到插件' });
+                toolResultObj = { ok: false, error: `未找到插件 ID="${pluginId}"` };
+              } else {
+                const remaining = localStore.deletePlugin(pluginId);
+                this.emitWorkspaceSync({ refreshPlugins: true });
+                this.updateTraceStep(assistantMsg, stepId, {
+                  status: 'done',
+                  title: `已删除插件「${found.name}」`,
+                  detail: `剩余 ${remaining.length} 个插件`,
+                });
+                toolResultObj = {
+                  ok: true,
+                  deletedPluginId: pluginId,
+                  deletedName: found.name,
+                  remainingCount: remaining.length,
+                };
+              }
+            } else if (action === 'heal') {
+              const found = latestPlugins.find((p) => p.id === pluginId);
+              if (!found) {
+                this.updateTraceStep(assistantMsg, stepId, { status: 'warning', detail: '未找到插件' });
+                toolResultObj = { ok: false, error: `未找到插件 ID="${pluginId}"` };
+              } else {
+                const safeHealUrl = resolvePluginTargetUrl(
+                  found,
+                  typeof args.url === 'string' ? args.url : undefined
+                );
+                delegatedToPlugin = true;
+                didMutateData = true;
+                const healRun = await this.orchestrator.healPluginAndRetry(found.id, safeHealUrl);
+                activeDelegatedRunId = healRun.runId;
+                this.pluginRunToMsgId.set(healRun.runId, assistantMsg.id);
+                const settled = await this.orchestrator.waitUntilRunSettled(healRun.runId);
+                const refreshedPlugin = localStore.getPlugins().find((p) => p.id === found.id);
+                this.emitWorkspaceSync({ refreshPlugins: true, refreshHistory: true });
+                this.updateTraceStep(assistantMsg, stepId, {
+                  status: settled?.status === 'completed' ? 'done' : 'warning',
+                  detail:
+                    settled?.status === 'completed'
+                      ? `已升级至 v${refreshedPlugin?.version || found.version} · 获取 ${settled.rows.length} 条`
+                      : settled?.error || '自愈未完成',
+                });
+                toolResultObj = {
+                  ok: settled?.status === 'completed',
+                  pluginId: found.id,
+                  pluginName: refreshedPlugin?.name || found.name,
+                  version: refreshedPlugin?.version || found.version,
+                  rowCount: settled?.rows.length || 0,
+                  error: settled?.error,
+                };
+              }
+            } else {
+              this.updateTraceStep(assistantMsg, stepId, { status: 'warning', detail: '不支持的操作' });
+              toolResultObj = { ok: false, error: `不支持的插件操作：${action}` };
+            }
+          } else if (toolName === 'manage_schedule') {
+            const action = String(args.action || '').trim();
+            const taskId = typeof args.task_id === 'string' ? args.task_id.trim() : '';
+            const latestSchedules =
+              this.schedulerService?.listTasks() || localStore.getSchedules();
+            const stepId = this.pushTraceStep(assistantMsg, {
+              tool: 'verify',
+              title:
+                action === 'list'
+                  ? '查看定时任务列表'
+                  : action === 'run_now'
+                    ? '立即触发定时任务'
+                    : action === 'toggle'
+                      ? `${args.enabled ? '启用' : '暂停'}定时任务`
+                      : action === 'delete'
+                        ? '删除定时任务'
+                        : `管理定时任务 (${action})`,
+              status: 'running',
+            });
+
+            if (action === 'list') {
+              this.updateTraceStep(assistantMsg, stepId, {
+                status: 'done',
+                detail: `共 ${latestSchedules.length} 个定时任务`,
+              });
+              toolResultObj = {
+                ok: true,
+                total: latestSchedules.length,
+                schedules: latestSchedules.map((t) => ({
+                  id: t.id,
+                  name: t.name,
+                  enabled: t.enabled,
+                  frequency: t.frequency,
+                  dailyTime: t.dailyTime,
+                  nextRunAt: t.nextRunAt,
+                  lastStatus: t.lastStatus,
+                  lastSummary: t.lastSummary,
+                  targetCount: t.targets.length,
+                  targets: t.targets.map((tgt) => ({
+                    label: tgt.label,
+                    mode: tgt.mode,
+                    url: tgt.url,
+                    pluginId: tgt.pluginId,
+                  })),
+                })),
+              };
+            } else if (!this.schedulerService) {
+              this.updateTraceStep(assistantMsg, stepId, { status: 'warning', detail: '调度服务未就绪' });
+              toolResultObj = { ok: false, error: '定时调度服务未初始化' };
+            } else {
+              const found = latestSchedules.find((t) => t.id === taskId);
+              if (!found) {
+                this.updateTraceStep(assistantMsg, stepId, { status: 'warning', detail: '未找到定时任务' });
+                toolResultObj = { ok: false, error: `未找到定时任务 ID="${taskId}"` };
+              } else if (action === 'run_now') {
+                await this.schedulerService.runTaskNow(taskId);
+                this.emitWorkspaceSync({ refreshSchedules: true });
+                this.updateTraceStep(assistantMsg, stepId, { status: 'done', detail: `已启动「${found.name}」` });
+                toolResultObj = { ok: true, taskId, name: found.name, started: true };
+              } else if (action === 'toggle') {
+                const nextEnabled = Boolean(args.enabled);
+                this.schedulerService.toggleTask(taskId, nextEnabled);
+                this.emitWorkspaceSync({ refreshSchedules: true });
+                this.updateTraceStep(assistantMsg, stepId, {
+                  status: 'done',
+                  detail: `${found.name} → ${nextEnabled ? '已启用' : '已暂停'}`,
+                });
+                toolResultObj = { ok: true, taskId, name: found.name, enabled: nextEnabled };
+              } else if (action === 'delete') {
+                const remaining = this.schedulerService.deleteTask(taskId);
+                this.emitWorkspaceSync({ refreshSchedules: true });
+                this.updateTraceStep(assistantMsg, stepId, {
+                  status: 'done',
+                  title: `已删除定时任务「${found.name}」`,
+                  detail: `剩余 ${remaining.length} 个任务`,
+                });
+                toolResultObj = {
+                  ok: true,
+                  deletedTaskId: taskId,
+                  deletedName: found.name,
+                  remainingCount: remaining.length,
+                };
+              } else {
+                this.updateTraceStep(assistantMsg, stepId, { status: 'warning', detail: '不支持的操作' });
+                toolResultObj = { ok: false, error: `不支持的定时任务操作：${action}` };
+              }
+            }
+          } else if (toolName === 'switch_ui_view') {
+            const rawView = String(args.view || '').trim();
+            const validViews = ['browser', 'result', 'plugins', 'schedules'] as const;
+            const targetView = (validViews as readonly string[]).includes(rawView)
+              ? (rawView as 'browser' | 'result' | 'plugins' | 'schedules')
+              : null;
+            const resultRunId =
+              typeof args.result_run_id === 'string' && args.result_run_id.trim()
+                ? args.result_run_id.trim()
+                : undefined;
+            const stepId = this.pushTraceStep(assistantMsg, {
+              tool: 'observe',
+              title: '切换工作台视图',
+              detail: rawView,
+              status: 'running',
+            });
+            if (!targetView) {
+              this.updateTraceStep(assistantMsg, stepId, { status: 'warning', detail: '无效视图名' });
+              toolResultObj = { ok: false, error: `无效的工作台视图：${rawView}` };
+            } else {
+              this.emitWorkspaceSync({
+                switchView: targetView,
+                ...(resultRunId ? { selectResultRunId: resultRunId } : {}),
+              });
+              this.updateTraceStep(assistantMsg, stepId, { status: 'done', detail: targetView });
+              toolResultObj = {
+                ok: true,
+                switchedTo: targetView,
+                ...(resultRunId ? { selectedResultRunId: resultRunId } : {}),
+              };
+            }
           } else if (toolName === 'refine_current_data') {
             const instruction = String(args.instruction || userMsg.text);
-            const curState = this.orchestrator.getState();
+            const reqRunId = typeof args.run_id === 'string' ? args.run_id.trim() : undefined;
+            const target = resolveTargetResult(reqRunId);
             const stepId = this.pushTraceStep(assistantMsg, {
               tool: 'filter',
-              title: '清洗当前表格数据',
+              title: '清洗表格数据',
               detail: instruction.slice(0, 36),
               status: 'running',
             });
-            if (!curState || curState.rows.length === 0) {
+            if (!target || target.rows.length === 0) {
               this.updateTraceStep(assistantMsg, stepId, {
                 status: 'warning',
                 detail: '暂无可清洗数据',
@@ -2781,24 +3597,38 @@ export class ChatAgent {
               const refined = await refineRowsWithAi({
                 settings,
                 instruction,
-                columns: curState.columns,
-                rows: curState.rows,
+                columns: target.columns,
+                rows: target.rows,
               });
               totalUsage = addUsage(totalUsage, refined.usage);
               assistantMsg.tokenDelta = totalUsage.totalTokens;
-              this.orchestrator.applyRefinedRows(
-                refined.columns,
-                refined.rows,
-                refined.note,
-                refined.usage
-              );
-              didMutateData = true;
+              const liveState = this.orchestrator.getState();
+              if (liveState && liveState.runId === target.runId) {
+                this.orchestrator.applyRefinedRows(
+                  refined.columns,
+                  refined.rows,
+                  refined.note,
+                  refined.usage
+                );
+              }
+              localStore.updateHistoryItem(target.runId, (item) => ({
+                ...item,
+                columns: refined.columns.map((c) => ({ ...c })),
+                rows: refined.rows.map((r) => ({ ...r })),
+                rowCount: refined.rows.length,
+              }));
+              this.emitWorkspaceSync({
+                refreshHistory: true,
+                selectResultRunId: target.runId,
+              });
               this.updateTraceStep(assistantMsg, stepId, {
                 status: 'done',
-                detail: `当前剩余 ${refined.rows.length} 条记录`,
+                detail: `「${target.title.slice(0, 18)}」剩余 ${refined.rows.length} 条记录`,
               });
               toolResultObj = {
                 ok: true,
+                runId: target.runId,
+                title: target.title,
                 note: refined.note,
                 rowCount: refined.rows.length,
                 columns: refined.columns,
@@ -2806,14 +3636,15 @@ export class ChatAgent {
               };
             }
           } else if (toolName === 'save_as_plugin') {
+            const reqRunId = typeof args.run_id === 'string' ? args.run_id.trim() : undefined;
             const stepId = this.pushTraceStep(assistantMsg, {
               tool: 'verify',
               title: '沉淀并生成 0-Token 插件分享口令',
               status: 'running',
             });
-            const curState = this.orchestrator.getState();
-            const fallbackHist = localStore.getHistory()[0];
-            const baseDraft = curState?.draftPlugin || fallbackHist?.draftPlugin;
+            const target = resolveTargetResult(reqRunId);
+            const fallbackDraft = localStore.getHistory().find((h) => h.draftPlugin)?.draftPlugin;
+            const baseDraft = target?.draftPlugin || (reqRunId ? undefined : fallbackDraft);
             if (!baseDraft) {
               this.updateTraceStep(assistantMsg, stepId, {
                 status: 'warning',
@@ -2821,7 +3652,7 @@ export class ChatAgent {
               });
               toolResultObj = {
                 ok: false,
-                error: '当前还没有已跑通的采集规则，请先完成一次网页采集后再沉淀为插件。',
+                error: '未找到可沉淀的采集规则，请先完成一次网页采集后再沉淀为插件。',
               };
             } else {
               const candidate: WebHarvesterPlugin = {
@@ -2849,6 +3680,7 @@ export class ChatAgent {
                 toolResultObj = { ok: false, error: validated.error };
               } else {
                 localStore.savePlugin(validated.plugin);
+                this.emitWorkspaceSync({ refreshPlugins: true });
                 const shareCode = encodePluginShareCode(validated.plugin);
                 this.updateTraceStep(assistantMsg, stepId, {
                   status: 'done',
@@ -2870,25 +3702,19 @@ export class ChatAgent {
             const format = (
               fmtRaw === 'csv' || fmtRaw === 'markdown' || fmtRaw === 'json' ? fmtRaw : 'xlsx'
             ) as 'xlsx' | 'csv' | 'markdown' | 'json';
+            const reqRunId = typeof args.run_id === 'string' ? args.run_id.trim() : undefined;
             const stepId = this.pushTraceStep(assistantMsg, {
               tool: 'verify',
               title: `导出采集结果 (${format.toUpperCase()})`,
               status: 'running',
             });
-            const curState = this.orchestrator.getState();
-            const histFallback = localStore.getHistory()[0];
-            const exportRows =
-              curState && curState.rows.length > 0 ? curState.rows : histFallback?.rows || [];
-            const exportCols =
-              curState && curState.columns.length > 0
-                ? curState.columns
-                : histFallback?.columns || [];
-            const exportArticle = curState?.article || histFallback?.article;
+            const target = resolveTargetResult(reqRunId);
+            const exportRows = target?.rows || [];
+            const exportCols = target?.columns || [];
+            const exportArticle = target?.article;
             const exportTitle =
               (typeof args.title === 'string' && args.title.trim()) ||
-              curState?.pluginName ||
-              curState?.draftPlugin?.name ||
-              histFallback?.title ||
+              target?.title ||
               '采集结果';
             if (exportRows.length === 0 && !exportArticle) {
               this.updateTraceStep(assistantMsg, stepId, {
@@ -2911,7 +3737,7 @@ export class ChatAgent {
                   status: 'done',
                   detail: expRes.filePath || '导出成功',
                 });
-                toolResultObj = { ok: true, filePath: expRes.filePath, format };
+                toolResultObj = { ok: true, filePath: expRes.filePath, format, runId: target?.runId };
               } else if (expRes.cancelled) {
                 this.updateTraceStep(assistantMsg, stepId, {
                   status: 'done',
@@ -3000,6 +3826,7 @@ export class ChatAgent {
 
               const firstOkWorker = batchRes.workers.find((w) => w.status === 'completed' && w.runId);
               if (firstOkWorker?.runId) {
+                this.emitWorkspaceSync({ refreshHistory: true });
                 assistantMsg.resultCard = {
                   runId: firstOkWorker.runId,
                   title: batchTitle,
@@ -3110,6 +3937,7 @@ export class ChatAgent {
               if (args.run_immediately && created) {
                 void this.schedulerService.runTaskNow(created.id);
               }
+              this.emitWorkspaceSync({ refreshSchedules: true });
               this.updateTraceStep(assistantMsg, stepId, {
                 status: 'done',
                 detail: `${created?.name || '定时任务'} · ${targets.length} 站点并行`,
@@ -3187,24 +4015,26 @@ export class ChatAgent {
 
     if (isCurrentTurnAborted()) {
       assistantMsg.status = 'done';
-      assistantMsg.actionSummary = '已停止采集';
-      if (assistantMsg.text === '正在规划并观察网页...') {
-        assistantMsg.text = '已按你的要求停止本次采集任务。';
+      assistantMsg.actionSummary = '已停止';
+      if (assistantMsg.text === '正在思考...' || assistantMsg.text === '正在规划并观察网页...') {
+        assistantMsg.text = '已按你的要求停止本次任务。';
       }
       this.emitMessages(sessionId, true);
       return;
     }
 
-    // Finalize run (runs ~1s L1 auto-benchmark tiering on draftPlugin) & compose final assistant message
+    // Finalize run (runs ~1s L1 auto-benchmark tiering on draftPlugin) ONLY if a harvest run actually started
     const finalRunState = delegatedToPlugin
       ? this.orchestrator.getState()
-      : (await this.orchestrator.finalizeHarnessRun(
-          runId,
-          'completed',
-          undefined,
-          resolvedListUrl || undefined,
-          didMutateData
-        )) || this.orchestrator.getState();
+      : harnessRunId
+        ? (await this.orchestrator.finalizeHarnessRun(
+            harnessRunId,
+            'completed',
+            undefined,
+            resolvedListUrl || undefined,
+            didMutateData
+          )) || this.orchestrator.getState()
+        : null;
 
     assistantMsg.status = 'done';
     assistantMsg.tokenDelta = totalUsage.totalTokens;
@@ -3224,18 +4054,19 @@ export class ChatAgent {
           : undefined;
     }
 
+    const cleanFinalReply = stripThinkingTags(finalReplyText);
     assistantMsg.text =
-      finalReplyText ||
-      (finalRunState && finalRunState.rows.length > 0
+      cleanFinalReply ||
+      (didMutateData && finalRunState && finalRunState.rows.length > 0
         ? `采集已完成，共获取 ${finalRunState.rows.length} 条记录。你可以点击下方「查看结果」查看表格与正文，或点击「沉淀为插件」保存为零 Token 复用插件。`
-        : '已完成当前页面操作。如需进一步采集或筛选，请直接告诉我。');
+        : '已完成处理，如有其他需要请随时告诉我。');
 
     this.emitMessages(sessionId, true);
     } catch (unhandledErr) {
       if (!explicitFailure && isCurrentTurnAborted()) {
         assistantMsg.status = 'done';
         assistantMsg.actionSummary = '已停止';
-        if (assistantMsg.text === '正在规划并观察网页...') {
+        if (assistantMsg.text === '正在思考...' || assistantMsg.text === '正在规划并观察网页...') {
           assistantMsg.text = '已停止当前任务。';
         }
         this.emitMessages(sessionId, true);
@@ -3243,12 +4074,12 @@ export class ChatAgent {
       }
       const errMsg = unhandledErr instanceof Error ? unhandledErr.message : String(unhandledErr);
       const curState = this.orchestrator.getState();
-      if (curState && curState.runId === runId && curState.status === 'running') {
-        await this.orchestrator.finalizeHarnessRun(runId, 'failed', errMsg, undefined, false).catch(() => {});
+      if (harnessRunId && curState && curState.runId === harnessRunId && curState.status === 'running') {
+        await this.orchestrator.finalizeHarnessRun(harnessRunId, 'failed', errMsg, undefined, false).catch(() => {});
       }
       throw unhandledErr;
     } finally {
-      this.activeRunAborts.delete(runId);
+      this.activeRunAborts.delete(turnId);
     }
   }
 }

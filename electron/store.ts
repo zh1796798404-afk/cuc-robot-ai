@@ -264,6 +264,19 @@ class LocalStore {
     return history;
   }
 
+  updateHistoryItem(
+    runId: string,
+    updater: (item: HarvestHistoryItem) => HarvestHistoryItem
+  ): HarvestHistoryItem | null {
+    const history = this.getHistory();
+    const idx = history.findIndex((h) => h.runId === runId);
+    if (idx < 0) return null;
+    const updated = updater(history[idx]);
+    history[idx] = updated;
+    this.writeJson('history.json', history);
+    return updated;
+  }
+
   getChatSessions(): ChatSession[] {
     const raw = this.readJson<ChatSession[]>('chat-sessions.json', []);
     return Array.isArray(raw) ? raw : [];

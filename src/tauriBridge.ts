@@ -227,6 +227,8 @@ export async function initTauriBridgeIfNeeded(): Promise<void> {
       addListener(IPC_CHANNELS.CHAT_MESSAGES_EVENT, cb as (p: unknown) => void),
     onChatSessions: (cb) =>
       addListener(IPC_CHANNELS.CHAT_SESSIONS_EVENT, cb as (p: unknown) => void),
+    onWorkspaceSync: (cb) =>
+      addListener(IPC_CHANNELS.WORKSPACE_SYNC_EVENT, cb as (p: unknown) => void),
 
     // Harvest
     startHarvest: (req) => callRpc('startHarvest', req),

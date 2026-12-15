@@ -7,6 +7,7 @@ import type {
   BrowserState,
   ChatImageAttachment,
   ChatSessionSummary,
+  ChatUiContext,
   ColumnDef,
   EnrichDetailRequest,
   ExportDataRequest,
@@ -167,6 +168,7 @@ export const App: React.FC = () => {
   const prevStatusRef = useRef<HarvestRunState['status']>('idle');
   const prevRunIdRef = useRef<string | null>(null);
   const activeChatSessionIdRef = useRef<string>('');
+  const uiContextRef = useRef<ChatUiContext>({ activeView: 'browser' });
   const prevBrowserUrlRef = useRef<string>('');
   const lastLiveRunIdRef = useRef<string | null>(null);
   const pausedScheduleWorkersRef = useRef<Set<string>>(new Set());
@@ -354,6 +356,26 @@ export const App: React.FC = () => {
       pushToast('success', '已框选网页区域', '已绑定 DOM 结构并加入右侧对话附件');
     });
 
+    const unsubWorkspaceSync = api.onWorkspaceSync?.((payload) => {
+      if (payload.refreshHistory) {
+        void refreshHistory();
+      }
+      if (payload.refreshPlugins) {
+        void refreshPlugins();
+      }
+      if (payload.refreshSchedules) {
+        api.listSchedules().then(setSchedules).catch(() => {});
+      }
+      if (payload.selectResultRunId) {
+        setReadingDetail(null);
+        setSelectedResultRunId(payload.selectResultRunId);
+      }
+      if (payload.switchView) {
+        setShowSettingsSheet(false);
+        setActiveView(payload.switchView);
+      }
+    });
+
     return () => {
       mounted = false;
       unsubHarvest();
@@ -362,6 +384,7 @@ export const App: React.FC = () => {
       unsubChatSessions();
       unsubSchedules();
       unsubRegion();
+      unsubWorkspaceSync?.();
       api.setBrowserVisible(false).catch(() => {});
     };
   }, [pushToast, refreshHistory, refreshPlugins]);
@@ -556,7 +579,11 @@ export const App: React.FC = () => {
       setIsSendingChat(true);
       setPendingImages([]);
       try {
-        const nextMessages = await api.sendChatMessage({ text, images });
+        const nextMessages = await api.sendChatMessage({
+          text,
+          images,
+          uiContext: uiContextRef.current,
+        });
         setChatMessages(nextMessages);
         return true;
       } catch (err) {
@@ -1370,6 +1397,30 @@ export const App: React.FC = () => {
       return (b.startedAt || '').localeCompare(a.startedAt || '');
     });
   }, [history, harvestState, browserState.title, browserState.url]);
+
+  const activeSelectedResult = useMemo(() => {
+    if (resultItems.length === 0) return null;
+    if (selectedResultRunId) {
+      const hit = resultItems.find((it) => it.runId === selectedResultRunId);
+      if (hit) return hit;
+    }
+    return resultItems[0] || null;
+  }, [resultItems, selectedResultRunId]);
+
+  uiContextRef.current = {
+    activeView,
+    ...(activeSelectedResult
+      ? {
+          selectedResultId: activeSelectedResult.runId,
+          selectedResultTitle: activeSelectedResult.title,
+          selectedResultUrl: activeSelectedResult.url,
+          selectedResultRowCount: activeSelectedResult.rows.length,
+          selectedResultColumns: activeSelectedResult.columns.map(
+            (c) => `${c.key}(${c.label})`
+          ),
+        }
+      : {}),
+  };
 
   const handleSelectResult = useCallback((runId: string) => {
     setReadingDetail(null);

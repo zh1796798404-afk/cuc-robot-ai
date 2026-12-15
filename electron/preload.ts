@@ -16,6 +16,7 @@ import type {
   SendChatMessageRequest,
   StartHarvestRequest,
   WebHarvesterPlugin,
+  WorkspaceSyncPayload,
 } from '@shared/types';
 
 const api: HarvesterAPI = {
@@ -107,6 +108,16 @@ const api: HarvesterAPI = {
     ipcRenderer.on(IPC_CHANNELS.CHAT_SESSIONS_EVENT, listener);
     return () => {
       ipcRenderer.removeListener(IPC_CHANNELS.CHAT_SESSIONS_EVENT, listener);
+    };
+  },
+  onWorkspaceSync: (cb: (payload: WorkspaceSyncPayload) => void) => {
+    const listener = (
+      _event: Electron.IpcRendererEvent,
+      payload: WorkspaceSyncPayload
+    ) => cb(payload);
+    ipcRenderer.on(IPC_CHANNELS.WORKSPACE_SYNC_EVENT, listener);
+    return () => {
+      ipcRenderer.removeListener(IPC_CHANNELS.WORKSPACE_SYNC_EVENT, listener);
     };
   },
 

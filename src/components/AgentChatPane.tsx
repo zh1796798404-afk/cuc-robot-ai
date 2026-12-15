@@ -1474,7 +1474,7 @@ export const AgentChatPane: React.FC<AgentChatPaneProps> = ({
                 想采集什么？直接告诉我
               </div>
               <div className="text-[12.5px] text-[rgba(28,31,35,0.56)] leading-[1.6]">
-                支持中英文任意网页、框选指定区域、抓正文与评论，完成后一键沉淀为 0-Token 插件。
+                支持自由对话、截图排错、分析/清洗已采结果、管理插件与定时任务，以及自主浏览采集任意中英文网页。
               </div>
             </div>
 
@@ -1878,14 +1878,14 @@ export const AgentChatPane: React.FC<AgentChatPaneProps> = ({
             compositionEndAtRef.current = Date.now();
           }}
           onKeyDown={handleKeyDown}
-          placeholder={`输入采集需求，支持 ${
+          placeholder={`问问题、分析结果、管理插件，或输入采集需求（${
             typeof window !== 'undefined' &&
             (window.__CUC_ENGINE_BOOTSTRAP__?.platform
               ? window.__CUC_ENGINE_BOOTSTRAP__.platform === 'macos'
               : /Mac/i.test(navigator.platform || ''))
               ? 'Cmd'
               : 'Ctrl'
-          }+V 粘贴截图（Enter 发送）`}
+          }+V 粘贴截图，Enter 发送）`}
           className="w-full resize-none rounded-[7px] border border-[rgba(28,31,35,0.12)] bg-[#f9fafb] px-2.5 py-2 text-[13px] leading-[1.5] text-[#1c1f23] placeholder:text-[rgba(28,31,35,0.42)] focus:border-[#0064fa] focus:bg-white focus:outline-none transition-colors"
         />
 

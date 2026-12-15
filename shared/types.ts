@@ -293,9 +293,27 @@ export interface AgentChatMessage {
   };
 }
 
+export interface ChatUiContext {
+  activeView: 'browser' | 'result' | 'plugins' | 'schedules';
+  selectedResultId?: string;
+  selectedResultTitle?: string;
+  selectedResultUrl?: string;
+  selectedResultRowCount?: number;
+  selectedResultColumns?: string[];
+}
+
+export interface WorkspaceSyncPayload {
+  refreshHistory?: boolean;
+  refreshPlugins?: boolean;
+  refreshSchedules?: boolean;
+  switchView?: 'browser' | 'result' | 'plugins' | 'schedules';
+  selectResultRunId?: string;
+}
+
 export interface SendChatMessageRequest {
   text: string;
   images?: ChatImageAttachment[];
+  uiContext?: ChatUiContext;
 }
 
 export interface ChatSessionSummary {

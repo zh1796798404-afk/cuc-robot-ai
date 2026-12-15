@@ -15,6 +15,7 @@ import type {
   SendChatMessageRequest,
   StartHarvestRequest,
   WebHarvesterPlugin,
+  WorkspaceSyncPayload,
 } from './types';
 
 export const IPC_CHANNELS = {
@@ -54,6 +55,7 @@ export const IPC_CHANNELS = {
   CHAT_DELETE_SESSION: 'chat:deleteSession',
   CHAT_MESSAGES_EVENT: 'chat:messagesEvent',
   CHAT_SESSIONS_EVENT: 'chat:sessionsEvent',
+  WORKSPACE_SYNC_EVENT: 'workspace:syncEvent',
 
   // Harvest orchestration
   HARVEST_START: 'harvest:start',
@@ -139,6 +141,7 @@ export interface HarvesterAPI {
   deleteChatSession: (sessionId: string) => Promise<ChatSessionsState>;
   onChatMessages: (cb: (messages: AgentChatMessage[]) => void) => () => void;
   onChatSessions: (cb: (state: ChatSessionsState) => void) => () => void;
+  onWorkspaceSync: (cb: (payload: WorkspaceSyncPayload) => void) => () => void;
 
   // Harvest
   startHarvest: (req: StartHarvestRequest) => Promise<HarvestRunState>;
