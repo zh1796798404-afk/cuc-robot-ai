@@ -243,6 +243,8 @@ fn main() {
                 LogicalPosition::new(0.0, 0.0),
                 LogicalSize::new(1360.0, 860.0),
             )?;
+            let _ = main_win.show();
+            let _ = main_win.set_focus();
 
             // Keep UI child webview locked to 100% of main window logical bounds on resize
             let ui_for_resize = ui_wv.clone();
