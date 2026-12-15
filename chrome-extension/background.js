@@ -976,6 +976,20 @@ async function dispatchRpc(method, params = {}) {
       return { ok: true };
     }
 
+    case 'focus_tab': {
+      const targetTabId = Number(params.tabId);
+      if (Number.isFinite(targetTabId)) {
+        const tab = await chrome.tabs.get(targetTabId).catch(() => null);
+        if (tab) {
+          await chrome.tabs.update(targetTabId, { active: true }).catch(() => {});
+          if (typeof tab.windowId === 'number') {
+            await chrome.windows.update(tab.windowId, { focused: true }).catch(() => {});
+          }
+        }
+      }
+      return { ok: true };
+    }
+
     case 'navigate': {
       const targetUrl = normalizeTargetUrl(params.url);
       if (!targetUrl) {
@@ -1103,7 +1117,7 @@ async function dispatchRpc(method, params = {}) {
     }
 
     case 'click_by_uid': {
-      const tab = await resolveTargetTab();
+      const tab = await resolveTargetTab({ tabId: params.tabId });
       const urlBefore = tab.url || '';
       const navTracker = createNavTracker(tab.id);
       let clickInfo;
@@ -1146,7 +1160,7 @@ async function dispatchRpc(method, params = {}) {
     }
 
     case 'click_by_text': {
-      const tab = await resolveTargetTab();
+      const tab = await resolveTargetTab({ tabId: params.tabId });
       const urlBefore = tab.url || '';
       const navTracker = createNavTracker(tab.id);
       let clickInfo;
@@ -1192,7 +1206,7 @@ async function dispatchRpc(method, params = {}) {
     }
 
     case 'fill_by_uid': {
-      const tab = await resolveTargetTab();
+      const tab = await resolveTargetTab({ tabId: params.tabId });
       const urlBefore = tab.url || '';
       const navTracker = createNavTracker(tab.id);
       let fillInfo;
@@ -1275,14 +1289,14 @@ async function dispatchRpc(method, params = {}) {
     }
 
     case 'run_pre_actions': {
-      const tab = await resolveTargetTab();
+      const tab = await resolveTargetTab({ tabId: params.tabId });
       const preActions = params.preActions || params.actions || [];
       await runPreActionsOnTab(tab.id, preActions);
       return { ok: true };
     }
 
     case 'execute_pagination_step': {
-      const tab = await resolveTargetTab();
+      const tab = await resolveTargetTab({ tabId: params.tabId });
       const pagination = params.pagination || params;
       const prevCount = Number(params.prevCount) || 0;
       return await executePaginationStepOnTab(tab.id, pagination, prevCount);

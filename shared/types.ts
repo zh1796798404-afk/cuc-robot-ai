@@ -413,6 +413,7 @@ export interface ScheduleWorkerProgress {
   humanReason?: string;
   hasWindow?: boolean;
   windowVisible?: boolean;
+  logs?: string[];
   rowCount: number;
   detailCount: number;
   tokenUsed: number;

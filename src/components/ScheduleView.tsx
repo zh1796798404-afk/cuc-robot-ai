@@ -124,6 +124,11 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({
 }) => {
   const [draft, setDraft] = useState<ScheduleTask>(createEmptyTask);
   const [isSaving, setIsSaving] = useState(false);
+  const [expandedLogIds, setExpandedLogIds] = useState<Record<string, boolean>>({});
+
+  const toggleWorkerLogs = (workerKey: string) => {
+    setExpandedLogIds((prev) => ({ ...prev, [workerKey]: !prev[workerKey] }));
+  };
 
   const openCreateModal = () => {
     setDraft(createEmptyTask());
@@ -565,6 +570,34 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({
                                 )}
                               </div>
                             </div>
+
+                            {w.logs && w.logs.length > 0 && (
+                              <div onClick={(e) => e.stopPropagation()}>
+                                <button
+                                  type="button"
+                                  onClick={() => toggleWorkerLogs(`${task.id}:${w.targetId}`)}
+                                  className="text-[11px] text-[rgba(28,31,35,0.52)] hover:text-[#0064fa] transition-colors cursor-pointer bg-transparent border-0 p-0"
+                                >
+                                  {expandedLogIds[`${task.id}:${w.targetId}`]
+                                    ? `收起步骤 (${w.logs.length})`
+                                    : `查看执行步骤 (${w.logs.length})`}
+                                </button>
+                                {expandedLogIds[`${task.id}:${w.targetId}`] && (
+                                  <div
+                                    className="mt-1.5 rounded-[5px] bg-white px-2.5 py-1.5 max-h-[140px] overflow-y-auto space-y-0.5 font-mono-code text-[11px] text-[rgba(28,31,35,0.68)]"
+                                    style={{
+                                      border: '1px solid var(--semi-color-border, rgba(28,31,35,0.08))',
+                                    }}
+                                  >
+                                    {w.logs.map((line, lIdx) => (
+                                      <div key={lIdx} className="leading-[1.45] break-all">
+                                        {line}
+                                      </div>
+                                    ))}
+                                  </div>
+                                )}
+                              </div>
+                            )}
 
                             {isPaused && (
                               <div

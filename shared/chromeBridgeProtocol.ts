@@ -5,6 +5,7 @@ export type BridgeRpcMethod =
   | 'get_active_tab'
   | 'create_tab'
   | 'close_tab'
+  | 'focus_tab'
   | 'navigate'
   | 'go_back'
   | 'go_forward'

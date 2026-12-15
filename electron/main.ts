@@ -385,6 +385,7 @@ function setupApplicationMenu(): void {
 }
 
 app.setName('cuc robot AI版');
+app.commandLine.appendSwitch('lang', 'zh-CN');
 
 app.whenReady().then(() => {
   setupApplicationMenu();

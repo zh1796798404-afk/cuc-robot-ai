@@ -590,13 +590,13 @@ export const BrowserStagePane: React.FC<BrowserStagePaneProps> = ({
                   </span>
                 )}
                 {engineStatus.extensionVersion &&
-                  engineStatus.extensionVersion !== '1.0.4' && (
+                  engineStatus.extensionVersion !== '1.0.5' && (
                     <Tooltip
-                      content="已在本地更新至 v1.0.4（彻底修复重型直播/新闻页超时），前往 chrome://extensions 点刷新图标即可生效"
+                      content="已在本地更新至 v1.0.5（修复重型网页超时并支持多标签页并行交互），前往 chrome://extensions 点刷新图标即可生效"
                       position="top"
                     >
                       <Tag size="small" color="amber" type="light">
-                        可刷新至 v1.0.4
+                        可刷新至 v1.0.5
                       </Tag>
                     </Tooltip>
                   )}

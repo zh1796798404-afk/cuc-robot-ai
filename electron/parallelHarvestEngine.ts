@@ -1,4 +1,5 @@
 import { BrowserWindow, Notification } from 'electron';
+import { execFile } from 'node:child_process';
 import crypto from 'node:crypto';
 import type {
   AppSettings,
@@ -42,6 +43,8 @@ import { localStore } from './store';
 const DATE_COL_RE = /时间|日期|发布|date|time|publish/i;
 const AUTHOR_COL_RE = /作者|来源|发布者|author|byline|source/i;
 const LOGIN_URL_RE = /(?:newlogin|passport\.weibo|visitor\.passport|\/login\b|\/signin\b|\/passport\b|captcha|verify)/i;
+const ANTIBOT_TEXT_RE =
+  /(?:错误码\s*40362|40362|请求存在异常|暂时限制本次访问|访问暂时受限|access\s*denied|just\s*a\s*moment|verify\s+you\s+are\s+human|please\s+enable\s+js|datadome|cloudflare|unusual\s+traffic|请完成安全验证)/i;
 
 function addUsage(a: TokenUsage, b: TokenUsage): TokenUsage {
   return {
@@ -62,12 +65,44 @@ function safeJsonParse(raw: string): Record<string, unknown> {
   }
 }
 
+/**
+ * Extracts explicit POST/ITEM count from prompt while IGNORING comment sub-limits like "热门评论（取top3）"!
+ */
 function extractRequestedCountFromPrompt(prompt?: string): number | undefined {
   if (!prompt) return undefined;
-  const m = prompt.match(/(?:前|采集|抓取|获取|最多|共|条数|top\s*)[约大概]?\s*(\d{1,3})\s*(?:条|篇|个|项|则|条微博|条帖子)?/i);
+  // Strip comment/reply count clauses (without eating post-count verbs like "采集30条")
+  const cleaned = prompt
+    .replace(
+      /(?:热门|精选)?(?:评论|热评|回复)(?:[（(][^）)]*[）)]|[^，。,；;\n采抓获]{0,12}?(?:top\s*\d+|前\s*\d+\s*条?|\d+\s*条))/gi,
+      ' '
+    )
+    .replace(/[（(]\s*(?:取|选|保留)?\s*top\s*\d+\s*[）)]/gi, ' ');
+  const m = cleaned.match(
+    /(?:前|采集|抓取|获取|最多|共|条数)[约大概]?\s*(\d{1,3})\s*(?:条|篇|个|项|则|条微博|条帖子|条新闻|条回答)/i
+  );
   if (m?.[1]) {
     const n = Number(m[1]);
     if (Number.isFinite(n) && n >= 1 && n <= 200) return Math.floor(n);
+  }
+  return undefined;
+}
+
+/**
+ * Extracts explicit comment limit such as "热门评论（取top3）" -> 3 or "前5条评论" -> 5.
+ */
+function extractRequestedCommentLimitFromPrompt(prompt?: string): number | undefined {
+  if (!prompt) return undefined;
+  const m1 = prompt.match(
+    /(?:热门|精选)?(?:评论|热评|回复)[^，。,；;\n]{0,18}?(?:top\s*|前\s*|取\s*)(\d{1,2})/i
+  );
+  if (m1?.[1]) {
+    const n = Number(m1[1]);
+    if (Number.isFinite(n) && n >= 1 && n <= 50) return Math.floor(n);
+  }
+  const m2 = prompt.match(/(?:前|取)\s*(\d{1,2})\s*条?(?:热门|精选)?(?:评论|热评)/i);
+  if (m2?.[1]) {
+    const n = Number(m2[1]);
+    if (Number.isFinite(n) && n >= 1 && n <= 50) return Math.floor(n);
   }
   return undefined;
 }
@@ -263,6 +298,196 @@ function destroyIsolatedWorkerTab(tab: IsolatedWorkerTab | null): void {
   } catch {
     // Ignore teardown errors
   }
+}
+
+function detectAntiBotBlock(
+  url: string,
+  snap: {
+    candidateLists?: unknown[];
+    interactiveElements?: unknown[];
+    bodyTextSample?: string;
+    obstacleSignals?: {
+      hasCaptchaSignal?: boolean;
+      visibleTextLength?: number;
+    };
+  }
+): string | null {
+  const listCount = snap.candidateLists?.length || 0;
+  const body = (snap.bodyTextSample || '').slice(0, 1200);
+  const visibleLen = snap.obstacleSignals?.visibleTextLength ?? body.length;
+  const hasRealContent = listCount >= 1 && visibleLen >= 450;
+  if (hasRealContent) return null;
+
+  if (ANTIBOT_TEXT_RE.test(body)) {
+    const match = body.match(ANTIBOT_TEXT_RE);
+    return `触发站点风控拦截（${match?.[0] || '反爬验证'}）`;
+  }
+  if (snap.obstacleSignals?.hasCaptchaSignal) {
+    return '触发人机验证拦截';
+  }
+  if (
+    /^https?:\/\//i.test(url) &&
+    (snap.interactiveElements?.length || 0) === 0 &&
+    listCount === 0 &&
+    visibleLen < 120
+  ) {
+    return '页面返回空白或受限风控页';
+  }
+  return null;
+}
+
+interface WorkerTabDriver {
+  kind: 'electron' | 'chrome';
+  getCurrentUrl: () => string;
+  getCurrentTitle: () => string;
+  navigate: (url: string, timeoutMs?: number) => Promise<void>;
+  smoothScroll: (times?: number, returnToTop?: boolean) => Promise<void>;
+  takeInteractiveSnapshot: () => Promise<Awaited<ReturnType<BrowserEngine['takeInteractiveSnapshot']>>>;
+  captureScreenshotBase64: () => Promise<string | undefined>;
+  clickByUid: (uid: string) => Promise<Awaited<ReturnType<BrowserEngine['clickByUid']>>>;
+  clickByText: (text: string, selector?: string) => Promise<Awaited<ReturnType<BrowserEngine['clickByText']>>>;
+  fillByUid: (uid: string, text: string, submit?: boolean) => Promise<Awaited<ReturnType<BrowserEngine['fillByUid']>>>;
+  scrollPage: (
+    direction: 'down' | 'up',
+    times?: number,
+    selector?: string,
+    toBottom?: boolean
+  ) => Promise<Awaited<ReturnType<BrowserEngine['scrollPage']>>>;
+  inspectDom: (opts: {
+    selector?: string;
+    searchText?: string;
+    scrollIntoView?: boolean;
+  }) => Promise<Awaited<ReturnType<BrowserEngine['inspectDom']>>>;
+  executePluginExtract: (
+    rule: PluginExtractRule
+  ) => Promise<Awaited<ReturnType<BrowserEngine['executePluginExtract']>>>;
+  executePaginationStep: (
+    pag: PluginPaginationRule,
+    prevCount: number
+  ) => Promise<Awaited<ReturnType<BrowserEngine['executePaginationStep']>>>;
+  extractDetailArticle: (
+    rule?: PluginDetailRule['extract'],
+    opts?: { wantSummary?: boolean; wantComments?: boolean }
+  ) => Promise<Awaited<ReturnType<BrowserEngine['extractDetailArticle']>>>;
+}
+
+function createElectronTabDriver(tab: IsolatedWorkerTab): WorkerTabDriver {
+  return {
+    kind: 'electron',
+    getCurrentUrl: () => tab.engine.getCurrentUrl(),
+    getCurrentTitle: () => tab.engine.getCurrentTitle(),
+    navigate: (url, timeoutMs = 16_000) => tab.engine.navigate(url, timeoutMs),
+    smoothScroll: (times = 1, returnToTop = true) => tab.engine.smoothScroll(times, returnToTop),
+    takeInteractiveSnapshot: () => tab.engine.takeInteractiveSnapshot(),
+    captureScreenshotBase64: () => tab.engine.captureScreenshotBase64(),
+    clickByUid: (uid) => tab.engine.clickByUid(uid),
+    clickByText: (text, selector) => tab.engine.clickByText(text, selector),
+    fillByUid: (uid, text, submit = true) => tab.engine.fillByUid(uid, text, submit),
+    scrollPage: (dir, times = 2, selector, toBottom = false) =>
+      tab.engine.scrollPage(dir, times, selector, toBottom),
+    inspectDom: (opts) => tab.engine.inspectDom(opts),
+    executePluginExtract: (rule) => tab.engine.executePluginExtract(rule),
+    executePaginationStep: (pag, prevCount) => tab.engine.executePaginationStep(pag, prevCount),
+    extractDetailArticle: (rule, opts) => tab.engine.extractDetailArticle(rule, opts),
+  };
+}
+
+function createChromeTabDriver(
+  bridge: ChromeBridgeServer,
+  tabId: number,
+  initialUrl: string,
+  initialTitle: string
+): WorkerTabDriver {
+  let curUrl = initialUrl;
+  let curTitle = initialTitle;
+  return {
+    kind: 'chrome',
+    getCurrentUrl: () => curUrl,
+    getCurrentTitle: () => curTitle,
+    navigate: async (url, timeoutMs = 15_000) => {
+      const info = await bridge.call<{ url?: string; title?: string }>(
+        'navigate',
+        { tabId, url, timeoutMs },
+        timeoutMs + 5000
+      );
+      if (info?.url) curUrl = info.url;
+      if (info?.title) curTitle = info.title;
+    },
+    smoothScroll: async (times = 1, returnToTop = true) => {
+      await bridge
+        .call('scroll_page', { tabId, direction: 'down', times, returnToTop }, 12_000)
+        .catch(() => {});
+    },
+    takeInteractiveSnapshot: async () => {
+      const snap = await bridge.call<Awaited<ReturnType<BrowserEngine['takeInteractiveSnapshot']>>>(
+        'take_interactive_snapshot',
+        { tabId },
+        18_000
+      );
+      if (snap?.url) curUrl = snap.url;
+      if (snap?.title) curTitle = snap.title;
+      return snap;
+    },
+    // Background Chrome worker tabs skip captureVisibleTab so they never steal foreground focus
+    captureScreenshotBase64: async () => undefined,
+    clickByUid: async (uid) => {
+      const res = await bridge.call<Awaited<ReturnType<BrowserEngine['clickByUid']>>>(
+        'click_by_uid',
+        { tabId, uid },
+        16_000
+      );
+      if (res?.urlAfter) curUrl = res.urlAfter;
+      return res;
+    },
+    clickByText: async (text, selector) => {
+      const res = await bridge.call<Awaited<ReturnType<BrowserEngine['clickByText']>>>(
+        'click_by_text',
+        { tabId, text, selector },
+        16_000
+      );
+      if (res?.urlAfter) curUrl = res.urlAfter;
+      return res;
+    },
+    fillByUid: async (uid, text, submit = true) => {
+      const res = await bridge.call<Awaited<ReturnType<BrowserEngine['fillByUid']>>>(
+        'fill_by_uid',
+        { tabId, uid, text, submit },
+        16_000
+      );
+      if (res?.urlAfter) curUrl = res.urlAfter;
+      return res;
+    },
+    scrollPage: async (direction, times = 2, selector, toBottom = false) =>
+      bridge.call<Awaited<ReturnType<BrowserEngine['scrollPage']>>>(
+        'scroll_page',
+        { tabId, direction, times, selector, toBottom },
+        15_000
+      ),
+    inspectDom: async (opts) =>
+      bridge.call<Awaited<ReturnType<BrowserEngine['inspectDom']>>>(
+        'inspect_dom',
+        { tabId, ...opts },
+        16_000
+      ),
+    executePluginExtract: async (rule) =>
+      bridge.call<Awaited<ReturnType<BrowserEngine['executePluginExtract']>>>(
+        'execute_plugin_extract',
+        { tabId, rule },
+        18_000
+      ),
+    executePaginationStep: async (pagination, prevCount) =>
+      bridge.call<Awaited<ReturnType<BrowserEngine['executePaginationStep']>>>(
+        'execute_pagination_step',
+        { tabId, pagination, prevCount },
+        18_000
+      ),
+    extractDetailArticle: async (rule, opts) =>
+      bridge.call<Awaited<ReturnType<BrowserEngine['extractDetailArticle']>>>(
+        'extract_detail_article',
+        { tabId, rule, options: opts },
+        20_000
+      ),
+  };
 }
 
 function detectLoginOrCaptchaObstacle(
@@ -555,15 +780,18 @@ function pruneOldWorkerScreenshots(messages: HarnessMessage[], maxImages = 2): H
 }
 
 async function runWorkerAiAgentLoop(params: {
-  workerTab: IsolatedWorkerTab;
+  initialDriver: WorkerTabDriver;
   target: ScheduleTarget;
   targetUrl: string;
   maxItemsLimit: number;
+  commentLimit?: number;
   wantDetail: boolean;
   settings: AppSettings;
   checkAborted: () => boolean;
   updateStage: (stage: string, extra?: Partial<ScheduleWorkerProgress>) => void;
+  pushLog: (entry: string) => void;
   pauseForHuman: (reason: string) => Promise<boolean>;
+  escalateToChromeTab?: (url: string, reason: string) => Promise<WorkerTabDriver | null>;
 }): Promise<{
   title: string;
   pageType: 'list' | 'article';
@@ -576,16 +804,22 @@ async function runWorkerAiAgentLoop(params: {
   aiSummaryNote: string;
 }> {
   const {
-    workerTab,
     target,
     targetUrl,
     maxItemsLimit,
+    commentLimit,
     wantDetail,
     settings,
     checkAborted,
     updateStage,
+    pushLog,
     pauseForHuman,
+    escalateToChromeTab,
   } = params;
+
+  let driver: WorkerTabDriver = params.initialDriver;
+  let escalatedToChrome = driver.kind === 'chrome';
+  let chromeEscalationAttempted = escalatedToChrome;
 
   let title = target.label || targetUrl;
   let pageType: 'list' | 'article' = 'list';
@@ -606,11 +840,31 @@ async function runWorkerAiAgentLoop(params: {
     aiCalls: 0,
   };
 
-  // Immediate obstacle check right after initial page load (pops window immediately for Weibo/QR walls!)
-  updateStage('观察页面结构与登录状态...');
-  let initialSnap = await workerTab.engine.takeInteractiveSnapshot();
+  const countFilledDetails = () =>
+    rows.filter((r) => String(r.content || '').trim().length > 0).length;
+
+  // Immediate anti-bot & obstacle check right after initial page load
+  updateStage('观察页面结构与风控状态...');
+  let initialSnap = await driver.takeInteractiveSnapshot();
+
+  // Auto-escalate strong anti-bot walls (e.g. Zhihu 40362, Cloudflare, DataDome) directly to a real Chrome tab!
+  const antiBotReason = detectAntiBotBlock(initialSnap.url || targetUrl, initialSnap);
+  if (antiBotReason && !chromeEscalationAttempted && escalateToChromeTab && !checkAborted()) {
+    chromeEscalationAttempted = true;
+    pushLog(`${antiBotReason}，尝试切换本机 Chrome 独立标签页`);
+    const chromeDriver = await escalateToChromeTab(targetUrl, antiBotReason);
+    if (chromeDriver) {
+      driver = chromeDriver;
+      escalatedToChrome = true;
+      pushLog('已切换至本机 Chrome 独立标签页，重新观察页面');
+      updateStage('已切换本机 Chrome 标签页，观察页面...');
+      initialSnap = await driver.takeInteractiveSnapshot();
+    }
+  }
+
   const initialObstacle = detectLoginOrCaptchaObstacle(initialSnap.url || targetUrl, initialSnap);
   if (initialObstacle && !checkAborted()) {
+    pushLog(`触发登录/验证拦截：${initialObstacle.slice(0, 40)}`);
     const resumed = await pauseForHuman(initialObstacle);
     if (!resumed || checkAborted()) {
       return {
@@ -623,33 +877,40 @@ async function runWorkerAiAgentLoop(params: {
         aiSummaryNote: '等待扫码/验证时已停止',
       };
     }
+    pushLog('用户已完成协助，继续采集');
     updateStage('已继续，重新观察登录后页面...');
-    initialSnap = await workerTab.engine.takeInteractiveSnapshot();
+    initialSnap = await driver.takeInteractiveSnapshot();
   }
 
   const promptText =
     (target.prompt || '').trim() ||
     `采集当前页面的核心列表或正文内容，最多 ${maxItemsLimit} 条`;
   const wantCommentsInPrompt = /评论|热评|回复|comment/i.test(promptText);
+  const effectiveCommentLimit = commentLimit || 10;
 
   const systemPrompt = `你是运行在独立并发标签页中的自主浏览器采集 Agent（DeepSeek Multi-Step Harness）。
 今天本地日期：${formatLocalDateYMD(new Date())}
+当前引擎：${driver.kind === 'chrome' ? '本机真实 Chrome 独立标签页（已带日常登录态）' : '独立隔离浏览器标签页'}
 目标网址：${targetUrl}
 用户采集需求：${promptText}
-期望条数上限：${maxItemsLimit} 条${wantDetail ? '（用户勾选了含正文/详情）' : ''}${wantCommentsInPrompt ? '（用户要求采集评论/热评）' : ''}
+期望帖子/新闻条数：${maxItemsLimit} 条${wantDetail ? '（用户已勾选「正文」，列表拿到后必须调用 batch_extract_details 补齐正文！）' : ''}${
+    wantCommentsInPrompt ? `（用户要求采集热门评论，每篇取前 ${effectiveCommentLimit} 条，调用 batch_extract_details 时务必传 want_comments: true, max_comments: ${effectiveCommentLimit}）` : ''
+  }
 
 核心工作法则：
-1. **遇到任何登录页、扫码弹窗、微博访客验证页、人机滑块/验证码**：立刻调用 \`ask_human(reason)\`！系统会自动把这个独立标签页弹到前台通知用户扫码，用户完成后再调用 \`take_snapshot\` 接着干，**绝不要面对登录页直接放弃返回 0 条**！
-2. **需要搜索关键词/切频道/点展开时**：像真人一样用 \`type_text\` 输入关键词并提交、用 \`click_element\` 点按钮，然后 \`take_snapshot\` 确认进入目标结果页再提取。
-3. **提取列表**：调用 \`extract_list\` 时务必传 \`max_items: ${maxItemsLimit}\`；如果首页条数不够（如用户要 30 条但一页只有 15 条），设置 \`pagination_type: "click"\`（传 \`next_selector\`）或 \`"scroll"\` 且 \`max_pages: 3\`！
-4. **需要正文、详情精确时间或热门评论时**：列表拿到后调用 \`batch_extract_details\`（传 \`want_comments: true\` / \`want_summary: true\` / \`max_items\`）批量补齐。
-5. 同一失败调用不要重复超过 1 次，拿到合格数据后用简洁中文总结即可（禁用 Emoji）。`;
+1. **遇到任何登录页、扫码弹窗、访客验证页、人机滑块/验证码**：立刻调用 \`ask_human(reason)\` 弹窗让用户操作，完成后再 \`take_snapshot\` 继续，**绝不空手返回 0 条**！
+2. **需要搜索关键词/切频道/点「资讯」等 Tab 时**：用 \`type_text\` 输入关键词并提交、用 \`click_element\` 点按钮，然后 \`take_snapshot\` 确认进入目标结果页再提取。
+3. **严格遵守条数与防覆盖铁律**：
+   - 调用 \`extract_list\` 时传 \`max_items: ${maxItemsLimit}\`（注意「热门评论取 top3」是评论条数，**不是**帖子条数！帖子条数必须按 ${maxItemsLimit} 条采集！）。
+   - 若用户要求采集多条列表并已调用 \`extract_list\`，**严禁再调用 \`extract_single_article\`**（会覆盖列表！）；需要正文或评论请一律调用 \`batch_extract_details\`！
+   - 调用 \`batch_extract_details\` 成功补齐正文/评论后，**严禁再重新调用 \`extract_list\`**（会清空正文！），直接向用户总结汇报即可！
+4. 同一失败调用不要重复超过 1 次，拿到合格数据后用简洁中文总结（禁用 Emoji）。`;
 
   const harnessMessages: HarnessMessage[] = [
     { role: 'system', content: systemPrompt },
     {
       role: 'user',
-      content: `我已在当前独立标签页打开 ${initialSnap.url || targetUrl}（标题：${initialSnap.title || '无'}）。请根据页面快照直接开始执行任务：${promptText}\n\n初始页面快照摘要：\n${JSON.stringify(
+      content: `我已在当前独立标签页打开 ${initialSnap.url || targetUrl}（标题：${initialSnap.title || '无'}）。请直接开始执行任务：${promptText}\n\n初始页面快照摘要：\n${JSON.stringify(
         {
           url: initialSnap.url,
           title: initialSnap.title,
@@ -664,7 +925,7 @@ async function runWorkerAiAgentLoop(params: {
   ];
 
   if (settings.useVision) {
-    const shot = await workerTab.engine.captureScreenshotBase64();
+    const shot = await driver.captureScreenshotBase64();
     if (shot) {
       harnessMessages.push({
         role: 'user',
@@ -725,9 +986,20 @@ async function runWorkerAiAgentLoop(params: {
       try {
         if (toolName === 'take_snapshot') {
           updateStage('观察独立标签页最新结构...');
-          const snap = await workerTab.engine.takeInteractiveSnapshot();
+          let snap = await driver.takeInteractiveSnapshot();
+          const midAntiBot = detectAntiBotBlock(snap.url || targetUrl, snap);
+          if (midAntiBot && !chromeEscalationAttempted && escalateToChromeTab && !checkAborted()) {
+            chromeEscalationAttempted = true;
+            pushLog(`${midAntiBot}，自动切换至本机 Chrome 标签页`);
+            const chromeDriver = await escalateToChromeTab(snap.url || targetUrl, midAntiBot);
+            if (chromeDriver) {
+              driver = chromeDriver;
+              escalatedToChrome = true;
+              snap = await driver.takeInteractiveSnapshot();
+            }
+          }
           if (args.include_screenshot !== false && settings.useVision) {
-            const b64 = await workerTab.engine.captureScreenshotBase64();
+            const b64 = await driver.captureScreenshotBase64();
             if (b64) pendingShot = { label: `页面截图 (${snap.title || snap.url})：`, base64: b64 };
           }
           toolOut = {
@@ -745,21 +1017,26 @@ async function runWorkerAiAgentLoop(params: {
           };
         } else if (toolName === 'navigate') {
           const u = normalizeTargetUrl(String(args.url || ''));
+          pushLog(`打开网页 ${u.slice(0, 48)}`);
           updateStage(`跳转网页 ${u.slice(0, 40)}...`);
-          await workerTab.engine.navigate(u, 16_000);
+          await driver.navigate(u, 16_000);
           toolOut = {
             ok: true,
-            url: workerTab.engine.getCurrentUrl(),
-            title: workerTab.engine.getCurrentTitle(),
+            url: driver.getCurrentUrl(),
+            title: driver.getCurrentTitle(),
           };
         } else if (toolName === 'click_element') {
-          updateStage(`点击控件 ${String(args.text || args.uid || args.selector || '').slice(0, 24)}...`);
+          const desc = String(args.text || args.uid || args.selector || '').slice(0, 24);
+          updateStage(`点击控件 ${desc}...`);
           const res = args.uid
-            ? await workerTab.engine.clickByUid(String(args.uid))
-            : await workerTab.engine.clickByText(
+            ? await driver.clickByUid(String(args.uid))
+            : await driver.clickByText(
                 String(args.text || ''),
                 args.selector ? String(args.selector) : undefined
               );
+          if (res.ok) {
+            pushLog(`点击「${res.clickedText || desc}」`);
+          }
           if (res.ok && (res.selector || res.clickedText)) {
             recordedPreActions.push(
               res.clickedText
@@ -770,9 +1047,10 @@ async function runWorkerAiAgentLoop(params: {
           toolOut = res as unknown as Record<string, unknown>;
         } else if (toolName === 'type_text') {
           const val = String(args.text || '');
+          pushLog(`输入「${val.slice(0, 24)}」${args.submit !== false ? '并搜索' : ''}`);
           updateStage(`输入搜索词「${val.slice(0, 20)}」...`);
           const submit = args.submit !== false;
-          const res = await workerTab.engine.fillByUid(String(args.uid || ''), val, submit);
+          const res = await driver.fillByUid(String(args.uid || ''), val, submit);
           if (res.ok && res.selector) {
             recordedPreActions.push({
               type: 'type',
@@ -785,7 +1063,7 @@ async function runWorkerAiAgentLoop(params: {
           toolOut = res as unknown as Record<string, unknown>;
         } else if (toolName === 'scroll_page') {
           updateStage('滚动加载更多内容...');
-          const res = await workerTab.engine.scrollPage(
+          const res = await driver.scrollPage(
             args.direction === 'up' ? 'up' : 'down',
             typeof args.times === 'number' ? args.times : 2,
             typeof args.selector === 'string' ? args.selector : undefined,
@@ -794,7 +1072,7 @@ async function runWorkerAiAgentLoop(params: {
           toolOut = res as unknown as Record<string, unknown>;
         } else if (toolName === 'inspect_dom') {
           updateStage('放大镜检查 DOM 结构...');
-          const res = await workerTab.engine.inspectDom({
+          const res = await driver.inspectDom({
             selector: typeof args.selector === 'string' ? args.selector : undefined,
             searchText: typeof args.search_text === 'string' ? args.search_text : undefined,
             scrollIntoView: Boolean(args.scroll_into_view),
@@ -804,125 +1082,144 @@ async function runWorkerAiAgentLoop(params: {
           const reason =
             String(args.reason || '').trim() ||
             '页面需要扫码登录或安全验证，请在弹出窗口中操作后点击「我已完成，继续」';
+          pushLog(`请求人工协助：${reason.slice(0, 36)}`);
           const resumed = await pauseForHuman(reason);
           if (!resumed || checkAborted()) {
             toolOut = { ok: false, error: '用户中止了当前并行任务' };
           } else {
+            pushLog('用户已点击继续');
             updateStage('用户已完成协助，重新观察页面...');
-            const curUrl = workerTab.engine.getCurrentUrl();
-            const curTitle = workerTab.engine.getCurrentTitle();
+            const curUrl = driver.getCurrentUrl();
+            const curTitle = driver.getCurrentTitle();
             toolOut = {
               ok: true,
               resumed: true,
               url: curUrl,
               title: curTitle,
-              note: '用户已在弹出窗口中完成登录/验证并点击继续，请立即调用 take_snapshot 观察最新页面并继续完成采集！',
+              note: '用户已完成登录/验证并点击继续，请立即调用 take_snapshot 观察最新页面并继续完成采集！',
             };
           }
         } else if (toolName === 'extract_list') {
-          const itemSelector = String(args.item_selector || '').trim();
-          const rawFields = Array.isArray(args.fields) ? args.fields : [];
-          const fields: PluginFieldRule[] = rawFields
-            .filter((f): f is Record<string, unknown> => Boolean(f && typeof f === 'object'))
-            .map((f) => ({
-              key: String(f.key || 'field'),
-              label: String(f.label || f.key || '字段'),
-              selector: String(f.selector || ''),
-              attr: (['text', 'href', 'src', 'title', 'datetime'].includes(String(f.attr))
-                ? String(f.attr)
-                : 'text') as PluginFieldRule['attr'],
-              transform: (['trim', 'number', 'absolute_url', 'clean_whitespace'].includes(
-                String(f.transform)
+          // OVERWRITE GUARD #1: Never wipe already-fetched detail articles/comments by re-running extract_list!
+          const existingDetails = countFilledDetails();
+          if (rows.length > 0 && existingDetails > 0) {
+            pushLog(`已阻止重复 extract_list，保护已抓 ${existingDetails} 篇正文`);
+            toolOut = {
+              ok: false,
+              error: `当前结果已包含 ${rows.length} 条记录与 ${existingDetails} 篇已抓详情正文，禁止再次调 extract_list 覆盖清空正文！若采集已完成请直接总结汇报。`,
+            };
+          } else {
+            const itemSelector = String(args.item_selector || '').trim();
+            const rawFields = Array.isArray(args.fields) ? args.fields : [];
+            const fields: PluginFieldRule[] = rawFields
+              .filter((f): f is Record<string, unknown> => Boolean(f && typeof f === 'object'))
+              .map((f) => ({
+                key: String(f.key || 'field'),
+                label: String(f.label || f.key || '字段'),
+                selector: String(f.selector || ''),
+                attr: (['text', 'href', 'src', 'title', 'datetime'].includes(String(f.attr))
+                  ? String(f.attr)
+                  : 'text') as PluginFieldRule['attr'],
+                transform: (['trim', 'number', 'absolute_url', 'clean_whitespace'].includes(
+                  String(f.transform)
+                )
+                  ? String(f.transform)
+                  : 'trim') as PluginFieldRule['transform'],
+              }));
+            const rowFilters = Array.isArray(args.row_filters)
+              ? (args.row_filters as PluginRowFilter[])
+              : undefined;
+            const reqMaxItems =
+              typeof args.max_items === 'number' && args.max_items >= 1
+                ? Math.min(200, Math.floor(args.max_items))
+                : maxItemsLimit;
+            const pagType =
+              args.pagination_type === 'click' || args.pagination_type === 'scroll'
+                ? args.pagination_type
+                : 'none';
+            const maxPages = Math.max(
+              1,
+              Math.min(
+                5,
+                typeof args.max_pages === 'number'
+                  ? Math.floor(args.max_pages)
+                  : pagType === 'none'
+                    ? 1
+                    : 3
               )
-                ? String(f.transform)
-                : 'trim') as PluginFieldRule['transform'],
-            }));
-          const rowFilters = Array.isArray(args.row_filters)
-            ? (args.row_filters as PluginRowFilter[])
-            : undefined;
-          const reqMaxItems =
-            typeof args.max_items === 'number' && args.max_items >= 1
-              ? Math.min(200, Math.floor(args.max_items))
-              : maxItemsLimit;
-          const pagType =
-            args.pagination_type === 'click' || args.pagination_type === 'scroll'
-              ? args.pagination_type
-              : 'none';
-          const maxPages = Math.max(
-            1,
-            Math.min(5, typeof args.max_pages === 'number' ? Math.floor(args.max_pages) : pagType === 'none' ? 1 : 3)
-          );
-          const nextSelector =
-            typeof args.next_selector === 'string' ? args.next_selector.trim() : undefined;
-
-          if (typeof args.site_title === 'string' && args.site_title.trim()) {
-            title = args.site_title.trim();
-          }
-
-          const rule: PluginExtractRule = {
-            pageType: 'list',
-            itemSelector,
-            fields,
-            rowFilters,
-            maxItems: reqMaxItems,
-          };
-          const pagRule: PluginPaginationRule = {
-            type: pagType,
-            nextSelector,
-            maxPages,
-            delayMsMin: 900,
-            delayMsMax: 1600,
-          };
-          lastExtractRule = rule;
-          lastPaginationRule = pagRule;
-          resolvedListUrl = workerTab.engine.getCurrentUrl() || resolvedListUrl;
-
-          const dedup = new Set<string>();
-          let collectedCols: ColumnDef[] = fields.map((f) => ({ key: f.key, label: f.label }));
-          const collectedRows: Record<string, string>[] = [];
-
-          for (let page = 1; page <= maxPages; page += 1) {
-            if (checkAborted()) break;
-            updateStage(`提取列表第 ${page}/${maxPages} 页...`, { rowCount: collectedRows.length });
-            const pageRes = await workerTab.engine.executePluginExtract(rule);
-            if (pageRes.columns.length > 0) collectedCols = pageRes.columns;
-            const filtered = rowFilters?.length
-              ? applyRowFilters(pageRes.rows, rowFilters)
-              : pageRes.rows;
-            for (const r of filtered) {
-              const key = JSON.stringify(r);
-              if (!dedup.has(key)) {
-                dedup.add(key);
-                collectedRows.push(r);
-              }
-              if (collectedRows.length >= reqMaxItems) break;
-            }
-            if (collectedRows.length >= reqMaxItems || page >= maxPages || pagType === 'none') {
-              break;
-            }
-            const moved = await workerTab.engine.executePaginationStep(
-              pagRule,
-              collectedRows.length
             );
-            if (!moved.moved) break;
-          }
+            const nextSelector =
+              typeof args.next_selector === 'string' ? args.next_selector.trim() : undefined;
 
-          columns = collectedCols;
-          rows = collectedRows.slice(0, reqMaxItems);
-          pageType = 'list';
-          updateStage(`已提取列表 ${rows.length} 条`, { rowCount: rows.length });
-          toolOut = {
-            ok: rows.length > 0,
-            rowCount: rows.length,
-            columns: columns.map((c) => `${c.key}(${c.label})`),
-            sampleRows: rows.slice(0, 4),
-            ...(rows.length === 0
-              ? {
-                  error:
-                    '当前 item_selector 未提取到数据，请重新观察 candidateLists 或用 inspect_dom 确认选择器（如遇登录拦截请调 ask_human）。',
+            if (typeof args.site_title === 'string' && args.site_title.trim()) {
+              title = args.site_title.trim();
+            }
+
+            const rule: PluginExtractRule = {
+              pageType: 'list',
+              itemSelector,
+              fields,
+              rowFilters,
+              maxItems: reqMaxItems,
+            };
+            const pagRule: PluginPaginationRule = {
+              type: pagType,
+              nextSelector,
+              maxPages,
+              delayMsMin: 900,
+              delayMsMax: 1600,
+            };
+            lastExtractRule = rule;
+            lastPaginationRule = pagRule;
+            resolvedListUrl = driver.getCurrentUrl() || resolvedListUrl;
+
+            const dedup = new Set<string>();
+            let collectedCols: ColumnDef[] = fields.map((f) => ({ key: f.key, label: f.label }));
+            const collectedRows: Record<string, string>[] = [];
+
+            for (let page = 1; page <= maxPages; page += 1) {
+              if (checkAborted()) break;
+              updateStage(`提取列表第 ${page}/${maxPages} 页...`, {
+                rowCount: collectedRows.length,
+              });
+              const pageRes = await driver.executePluginExtract(rule);
+              if (pageRes.columns.length > 0) collectedCols = pageRes.columns;
+              const filtered = rowFilters?.length
+                ? applyRowFilters(pageRes.rows, rowFilters)
+                : pageRes.rows;
+              for (const r of filtered) {
+                const key = JSON.stringify(r);
+                if (!dedup.has(key)) {
+                  dedup.add(key);
+                  collectedRows.push(r);
                 }
-              : {}),
-          };
+                if (collectedRows.length >= reqMaxItems) break;
+              }
+              if (collectedRows.length >= reqMaxItems || page >= maxPages || pagType === 'none') {
+                break;
+              }
+              const moved = await driver.executePaginationStep(pagRule, collectedRows.length);
+              if (!moved.moved) break;
+            }
+
+            columns = collectedCols;
+            rows = collectedRows.slice(0, reqMaxItems);
+            pageType = 'list';
+            pushLog(`提取列表 ${rows.length} 条（${columns.map((c) => c.label).join('、')}）`);
+            updateStage(`已提取列表 ${rows.length} 条`, { rowCount: rows.length });
+            toolOut = {
+              ok: rows.length > 0,
+              rowCount: rows.length,
+              columns: columns.map((c) => `${c.key}(${c.label})`),
+              sampleRows: rows.slice(0, 4),
+              ...(rows.length === 0
+                ? {
+                    error:
+                      '当前 item_selector 未提取到数据，请重新观察 candidateLists 或用 inspect_dom 确认选择器（如遇登录拦截请调 ask_human）。',
+                  }
+                : {}),
+            };
+          }
         } else if (toolName === 'batch_extract_details') {
           if (rows.length === 0) {
             toolOut = { ok: false, error: '尚无已提取的列表数据，请先调 extract_list' };
@@ -946,6 +1243,10 @@ async function runWorkerAiAgentLoop(params: {
               const wantCom = Boolean(
                 args.want_comments || args.comment_item_selector || wantCommentsInPrompt
               );
+              const maxCom =
+                typeof args.max_comments === 'number' && args.max_comments >= 1
+                  ? Math.min(50, Math.floor(args.max_comments))
+                  : effectiveCommentLimit;
               const detailExtract: PluginDetailRule['extract'] = {
                 contentSelector:
                   typeof args.content_selector === 'string' ? args.content_selector : undefined,
@@ -975,10 +1276,7 @@ async function runWorkerAiAgentLoop(params: {
                           typeof args.expand_replies_selector === 'string'
                             ? args.expand_replies_selector
                             : undefined,
-                        maxComments:
-                          typeof args.max_comments === 'number' && args.max_comments >= 1
-                            ? Math.min(50, Math.floor(args.max_comments))
-                            : 15,
+                        maxComments: maxCom,
                       },
                     }
                   : {}),
@@ -1000,12 +1298,12 @@ async function runWorkerAiAgentLoop(params: {
                 const row = rows[i];
                 const dUrl = normalizeTargetUrl(row[linkKey] || '');
                 if (!dUrl) continue;
-                updateStage(`独立标签页抓取详情 ${i + 1}/${limit}...`, {
+                updateStage(`批量抓取详情 ${i + 1}/${limit}...`, {
                   rowCount: rows.length,
                   detailCount: doneCnt,
                 });
-                await workerTab.engine.navigate(dUrl, 14_000).catch(() => {});
-                const dRes = await workerTab.engine.extractDetailArticle(detailExtract, {
+                await driver.navigate(dUrl, 14_000).catch(() => {});
+                const dRes = await driver.extractDetailArticle(detailExtract, {
                   wantSummary: wantSum,
                   wantComments: wantCom,
                 });
@@ -1027,68 +1325,87 @@ async function runWorkerAiAgentLoop(params: {
                 if (dRes.markdown) doneCnt += 1;
                 if (dRes.commentsText) commentsCnt += 1;
               }
-              detailCount = doneCnt;
-              updateStage(`详情提取完成 (${doneCnt}/${limit})`, { detailCount: doneCnt });
+              detailCount = countFilledDetails();
+              pushLog(
+                `批量详情完成：正文 ${detailCount}/${limit} 篇${
+                  wantCom ? ` · 含评论 ${commentsCnt}/${limit} 篇` : ''
+                }`
+              );
+              updateStage(`详情提取完成 (${detailCount}/${limit})`, { detailCount });
               toolOut = {
                 ok: true,
-                extractedDetails: doneCnt,
+                extractedDetails: detailCount,
                 extractedCommentPosts: commentsCnt,
                 totalAttempted: limit,
                 columns: columns.map((c) => `${c.key}(${c.label})`),
+                note: '列表正文/评论已合并入结果表，请勿再调 extract_list 或 extract_single_article 覆盖！',
               };
             }
           }
         } else if (toolName === 'extract_single_article') {
-          updateStage('提取单篇正文与评论...');
-          const wantCom = Boolean(args.want_comments || wantCommentsInPrompt);
-          const artRes = await workerTab.engine.extractDetailArticle(
-            {
-              contentSelector:
-                typeof args.content_selector === 'string' ? args.content_selector : undefined,
-              dateSelector:
-                typeof args.date_selector === 'string' ? args.date_selector : undefined,
-              ...(wantCom
-                ? {
-                    comments: {
-                      enabled: true,
-                      maxComments:
-                        typeof args.max_comments === 'number'
-                          ? Math.min(50, Math.floor(args.max_comments))
-                          : 20,
-                    },
-                  }
-                : {}),
-            },
-            { wantSummary: Boolean(args.want_summary), wantComments: wantCom }
-          );
-          const curUrl = workerTab.engine.getCurrentUrl() || targetUrl;
-          article = { ...artRes, url: curUrl };
-          title = (typeof args.site_title === 'string' && args.site_title.trim()) || artRes.title || title;
-          pageType = 'article';
-          columns = [
-            { key: 'title', label: '标题' },
-            { key: 'publishedAt', label: '发布时间' },
-            { key: 'summary', label: '摘要' },
-            { key: 'content', label: '正文内容' },
-            ...(artRes.commentsText ? [{ key: 'comments', label: '评论内容' }] : []),
-            { key: 'url', label: '原文链接' },
-          ];
-          rows = [
-            {
-              title: artRes.title || title,
-              publishedAt: artRes.publishedAt || '',
-              summary: artRes.summary || '',
-              content: artRes.markdown || '',
-              ...(artRes.commentsText ? { comments: artRes.commentsText } : {}),
-              url: curUrl,
-            },
-          ];
-          detailCount = artRes.markdown ? 1 : 0;
-          toolOut = {
-            ok: Boolean(artRes.markdown || artRes.commentsText),
-            contentLength: artRes.markdown?.length || 0,
-            hasComments: Boolean(artRes.commentsText),
-          };
+          // OVERWRITE GUARD #2: NEVER allow extract_single_article to wipe an already-collected multi-row list!
+          if (rows.length >= 2) {
+            pushLog(`已阻止 extract_single_article 覆盖现有 ${rows.length} 条列表`);
+            toolOut = {
+              ok: false,
+              error: `当前已采集 ${rows.length} 条列表数据，严禁调用 extract_single_article 将其覆盖为单条记录！请调用 batch_extract_details 为列表批量补齐正文与评论。`,
+            };
+          } else {
+            updateStage('提取单篇正文与评论...');
+            const wantCom = Boolean(args.want_comments || wantCommentsInPrompt);
+            const artRes = await driver.extractDetailArticle(
+              {
+                contentSelector:
+                  typeof args.content_selector === 'string' ? args.content_selector : undefined,
+                dateSelector:
+                  typeof args.date_selector === 'string' ? args.date_selector : undefined,
+                ...(wantCom
+                  ? {
+                      comments: {
+                        enabled: true,
+                        maxComments:
+                          typeof args.max_comments === 'number'
+                            ? Math.min(50, Math.floor(args.max_comments))
+                            : effectiveCommentLimit,
+                      },
+                    }
+                  : {}),
+              },
+              { wantSummary: Boolean(args.want_summary), wantComments: wantCom }
+            );
+            const curUrl = driver.getCurrentUrl() || targetUrl;
+            article = { ...artRes, url: curUrl };
+            title =
+              (typeof args.site_title === 'string' && args.site_title.trim()) ||
+              artRes.title ||
+              title;
+            pageType = 'article';
+            columns = [
+              { key: 'title', label: '标题' },
+              { key: 'publishedAt', label: '发布时间' },
+              { key: 'summary', label: '摘要' },
+              { key: 'content', label: '正文内容' },
+              ...(artRes.commentsText ? [{ key: 'comments', label: '评论内容' }] : []),
+              { key: 'url', label: '原文链接' },
+            ];
+            rows = [
+              {
+                title: artRes.title || title,
+                publishedAt: artRes.publishedAt || '',
+                summary: artRes.summary || '',
+                content: artRes.markdown || '',
+                ...(artRes.commentsText ? { comments: artRes.commentsText } : {}),
+                url: curUrl,
+              },
+            ];
+            detailCount = artRes.markdown ? 1 : 0;
+            pushLog(`提取单篇正文 (${artRes.markdown?.length || 0} 字)`);
+            toolOut = {
+              ok: Boolean(artRes.markdown || artRes.commentsText),
+              contentLength: artRes.markdown?.length || 0,
+              hasComments: Boolean(artRes.commentsText),
+            };
+          }
         } else {
           toolOut = { ok: false, error: `未知工具：${toolName}` };
         }
@@ -1120,6 +1437,58 @@ async function runWorkerAiAgentLoop(params: {
     }
   }
 
+  // AUTOMATIC FALLBACK DETAIL ENRICHMENT:
+  // If user checked 「正文」 (or asked for comments) and AI extracted a list with links but didn't fetch details yet,
+  // run a clean 0-Token fallback detail extraction pass automatically!
+  if (
+    !checkAborted() &&
+    (wantDetail || wantCommentsInPrompt) &&
+    rows.length > 0 &&
+    countFilledDetails() === 0
+  ) {
+    const linkKey = detectLinkFieldKey(columns, rows, undefined, resolvedListUrl);
+    if (linkKey) {
+      const limit = Math.min(rows.length, maxItemsLimit, 10);
+      pushLog(`自动兜底补齐前 ${limit} 篇正文${wantCommentsInPrompt ? '与热门评论' : ''}`);
+      let doneCnt = 0;
+      for (let i = 0; i < limit; i += 1) {
+        if (checkAborted()) break;
+        const row = rows[i];
+        const dUrl = normalizeTargetUrl(row[linkKey] || '');
+        if (!dUrl) continue;
+        updateStage(`自动补齐正文 ${i + 1}/${limit}...`, {
+          rowCount: rows.length,
+          detailCount: doneCnt,
+        });
+        await driver.navigate(dUrl, 14_000).catch(() => {});
+        const dRes = await driver.extractDetailArticle(
+          wantCommentsInPrompt
+            ? { comments: { enabled: true, maxComments: effectiveCommentLimit } }
+            : undefined,
+          { wantSummary: true, wantComments: wantCommentsInPrompt }
+        );
+        mergeDetailIntoRow(
+          columns,
+          row,
+          {
+            publishedAt: dRes.publishedAt,
+            author: dRes.author,
+            summary: dRes.summary,
+            markdown: dRes.markdown,
+            commentsText: dRes.commentsText,
+          },
+          true,
+          wantCommentsInPrompt
+        );
+        if (dRes.markdown) doneCnt += 1;
+      }
+      detailCount = countFilledDetails();
+    }
+  }
+
+  // Always compute exact truthful detailCount from final rows!
+  detailCount = countFilledDetails();
+
   let draftPlugin: WebHarvesterPlugin | undefined;
   if (rows.length > 0 && lastExtractRule) {
     const nowIso = new Date().toISOString();
@@ -1145,6 +1514,11 @@ async function runWorkerAiAgentLoop(params: {
         delayMsMax: 1800,
       },
       detail: lastDetailRule,
+      execution: {
+        tier: 'browser_real',
+        preferredEngine: driver.kind === 'chrome' ? 'chrome_extension' : 'embedded',
+        autoEscalateToBrowser: true,
+      },
       policy: {
         zeroTokenMode: true,
         allowAiSelfHeal: true,
@@ -1200,6 +1574,7 @@ export async function runParallelHarvestBatch(
       stage: '等待调度...',
       hasWindow: false,
       windowVisible: false,
+      logs: [],
       rowCount: 0,
       detailCount: 0,
       tokenUsed: 0,
@@ -1235,13 +1610,31 @@ export async function runParallelHarvestBatch(
     let chromeTabId: number | null = null;
     let resumeResolver: ((resumed: boolean) => void) | null = null;
 
-    const registerLiveTab = (tab: IsolatedWorkerTab) => {
-      progress.hasWindow = true;
-      progress.windowVisible = tab.isVisible();
+    const bringChromeToFront = () => {
+      if (chromeTabId !== null && options.chromeBridge?.isConnected()) {
+        options.chromeBridge.call('focus_tab', { tabId: chromeTabId }, 3000).catch(() => {});
+      }
+      if (process.platform === 'darwin') {
+        execFile('open', ['-a', 'Google Chrome'], () => {});
+      }
+    };
+
+    const syncRuntimeHandle = () => {
+      const hasInteractiveWindow = Boolean(workerTab || chromeTabId !== null);
+      progress.hasWindow = hasInteractiveWindow;
+      progress.windowVisible = workerTab ? workerTab.isVisible() : false;
       options.onRegisterHandle?.(progress.targetId, {
-        showWindow: () => tab.showWindow(),
-        hideWindow: () => tab.hideWindow(),
-        isVisible: () => tab.isVisible(),
+        showWindow: () => {
+          if (workerTab) {
+            workerTab.showWindow();
+          } else if (chromeTabId !== null) {
+            bringChromeToFront();
+          }
+        },
+        hideWindow: () => {
+          workerTab?.hideWindow();
+        },
+        isVisible: () => Boolean(workerTab?.isVisible()),
         resumeHuman: () => {
           if (resumeResolver) {
             const fn = resumeResolver;
@@ -1253,10 +1646,17 @@ export async function runParallelHarvestBatch(
       emitProgress();
     };
 
+    const registerLiveTab = (_tab: IsolatedWorkerTab) => {
+      syncRuntimeHandle();
+    };
+
     const pauseWorkerForHuman = async (reason: string): Promise<boolean> => {
       if (checkAborted()) return false;
+      syncRuntimeHandle();
       if (workerTab) {
         workerTab.showWindow(`需要协助：${progress.label}（完成后回主界面点「继续」）`);
+      } else if (chromeTabId !== null) {
+        bringChromeToFront();
       }
       progress.status = 'paused_human';
       progress.humanReason = reason;
@@ -1272,7 +1672,11 @@ export async function runParallelHarvestBatch(
             body: reason,
           });
           n.on('click', () => {
-            workerTab?.showWindow();
+            if (workerTab) {
+              workerTab.showWindow();
+            } else if (chromeTabId !== null) {
+              bringChromeToFront();
+            }
           });
           n.show();
         } catch {
@@ -1661,11 +2065,18 @@ export async function runParallelHarvestBatch(
         }
       } else {
         // ---------------------------------------------------------------------
-        // PATH B: True Multi-Step Multi-Agent AI Loop on Isolated Live Window Tab
+        // PATH B: True Multi-Step Multi-Agent AI Loop (Electron Tab + Auto Chrome Escalation!)
         // ---------------------------------------------------------------------
         mode = 'ai';
         progress.tabLabel = `AI Agent 标签页 #${index + 1}`;
         progress.stage = '启动独立标签页并加载网页...';
+        const pushWorkerLog = (entry: string) => {
+          if (!progress.logs) progress.logs = [];
+          const ts = new Date().toTimeString().slice(0, 8);
+          progress.logs = [...progress.logs.slice(-24), `${ts} ${entry}`];
+          emitProgress();
+        };
+        pushWorkerLog(`打开目标网页 ${targetUrl}`);
         emitProgress();
 
         if (!settings.apiBaseUrl || !settings.apiKey) {
@@ -1675,12 +2086,57 @@ export async function runParallelHarvestBatch(
         const tab = ensureIsolatedTab();
         await tab.engine.navigate(targetUrl, 16_000);
         await tab.engine.smoothScroll(1, true).catch(() => {});
+        const commentLimit = extractRequestedCommentLimitFromPrompt(target.prompt);
+
+        const escalateToChromeTab = async (
+          escalateUrl: string,
+          reason: string
+        ): Promise<WorkerTabDriver | null> => {
+          if (!options.chromeBridge?.isConnected()) return null;
+          try {
+            progress.stage = `${reason}，正切换至本机 Chrome 独立标签页...`;
+            emitProgress();
+            const created = await options.chromeBridge.call<{
+              tabId: number;
+              url: string;
+              title: string;
+            }>(
+              'create_tab',
+              { url: escalateUrl, active: false, timeoutMs: 15_000 },
+              20_000
+            );
+            chromeTabId = created.tabId;
+            // Tear down blocked Electron window cleanly once Chrome tab is live,
+            // while keeping resumeHuman + showWindow handle active for the Chrome tab!
+            destroyIsolatedWorkerTab(workerTab);
+            workerTab = null;
+            progress.tabLabel = `AI Chrome 标签页 #${index + 1}`;
+            syncRuntimeHandle();
+            return createChromeTabDriver(
+              options.chromeBridge,
+              created.tabId,
+              created.url || escalateUrl,
+              created.title || ''
+            );
+          } catch (escErr) {
+            const msg = escErr instanceof Error ? escErr.message : String(escErr);
+            if (/不支持的桥接\s*RPC\s*方法|create_tab/i.test(msg)) {
+              pushWorkerLog(
+                '本机 Chrome 扩展尚未刷新至 v1.0.5（暂不支持并行新建标签页），请前往 chrome://extensions 点刷新扩展；当前改用内置窗口人工协助'
+              );
+            } else {
+              pushWorkerLog(`切换本机 Chrome 失败：${msg}`);
+            }
+            return null;
+          }
+        };
 
         const aiResult = await runWorkerAiAgentLoop({
-          workerTab: tab,
+          initialDriver: createElectronTabDriver(tab),
           target,
           targetUrl,
           maxItemsLimit,
+          commentLimit,
           wantDetail,
           settings,
           checkAborted,
@@ -1689,7 +2145,9 @@ export async function runParallelHarvestBatch(
             if (extra) Object.assign(progress, extra);
             emitProgress();
           },
+          pushLog: pushWorkerLog,
           pauseForHuman: pauseWorkerForHuman,
+          escalateToChromeTab,
         });
 
         title = aiResult.title;
@@ -1702,6 +2160,11 @@ export async function runParallelHarvestBatch(
         progress.detailCount = aiResult.detailCount;
         aiFailHint = aiResult.aiSummaryNote;
       }
+
+      // Always recompute truthful detailCount directly from final saved rows!
+      progress.detailCount = rows.filter(
+        (r) => String(r.content || '').trim().length > 0
+      ).length;
 
       // Honest 0-row validation: NEVER mark 0 rows as green "完成" or pollute history!
       const hasValidContent = rows.length > 0 || Boolean(article?.markdown?.trim());

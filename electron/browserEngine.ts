@@ -299,7 +299,8 @@ export class BrowserEngine {
 
     const wc = this.view.webContents;
     const desktopUa = cleanUserAgent(wc.getUserAgent());
-    userSession.setUserAgent(desktopUa);
+    const acceptLang = 'zh-CN,zh;q=0.9,en;q=0.8';
+    userSession.setUserAgent(desktopUa, acceptLang);
     wc.setUserAgent(desktopUa);
 
     this.view.setBackgroundColor('#FFFFFF');
