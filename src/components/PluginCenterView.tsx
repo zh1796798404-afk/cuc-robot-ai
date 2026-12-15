@@ -378,6 +378,7 @@ export const PluginCenterView: React.FC<PluginCenterViewProps> = ({
       <SideSheet
         title={inspectingPlugin ? `声明式规则 · ${inspectingPlugin.name}` : '声明式规则'}
         visible={Boolean(inspectingPlugin)}
+        motion={false}
         onCancel={() => onInspectPlugin(null)}
         width={520}
       >

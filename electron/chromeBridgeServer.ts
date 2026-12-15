@@ -82,6 +82,7 @@ export class ChromeBridgeServer {
   private client: WebSocket | null = null;
   private connected = false;
   private extensionVersion: string | undefined;
+  private supportsMultiTab = false;
   private activeTab: BridgeTabInfo | null = null;
   private lastHeartbeat: string | undefined;
   private listenError: string | undefined;
@@ -201,6 +202,7 @@ export class ChromeBridgeServer {
     this.connected = false;
     this.activeTab = null;
     this.extensionVersion = undefined;
+    this.supportsMultiTab = false;
     this.lastHeartbeat = undefined;
 
     if (activeClient) {
@@ -281,6 +283,7 @@ export class ChromeBridgeServer {
       connected,
       port: this.port,
       extensionVersion: connected ? this.extensionVersion : undefined,
+      supportsMultiTab: connected ? this.supportsMultiTab : false,
       activeTabId: connected && this.activeTab && this.activeTab.tabId >= 0 ? this.activeTab.tabId : undefined,
       activeTabUrl: connected ? this.activeTab?.url || undefined : undefined,
       activeTabTitle: connected ? this.activeTab?.title || undefined : undefined,
@@ -439,6 +442,9 @@ export class ChromeBridgeServer {
       if (typeof hello.extensionVersion === 'string' && hello.extensionVersion.trim()) {
         this.extensionVersion = hello.extensionVersion.trim();
       }
+      this.supportsMultiTab = Array.isArray(hello.capabilities)
+        ? hello.capabilities.includes('create_tab')
+        : false;
       const tab = normalizeTabInfo(hello.activeTab);
       if (tab) {
         this.activeTab = tab;
@@ -539,6 +545,7 @@ export class ChromeBridgeServer {
     this.connected = false;
     this.activeTab = null;
     this.extensionVersion = undefined;
+    this.supportsMultiTab = false;
     this.lastHeartbeat = undefined;
     this.missedHeartbeats = 0;
 

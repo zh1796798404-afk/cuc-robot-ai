@@ -49,6 +49,9 @@ interface ResultDataPaneProps {
 
 function isDetailContentColumn(col: ColumnDef): boolean {
   const keyLower = col.key.toLowerCase();
+  if (/^(title|headline|name|subject)$/i.test(keyLower) || /标题/.test(col.label)) {
+    return false;
+  }
   return (
     keyLower === 'content' ||
     keyLower === 'detailcontent' ||
@@ -680,6 +683,7 @@ export const ResultDataPane: React.FC<ResultDataPaneProps> = ({
       {/* Full Article Reading SideSheet (680px, controlled by App to hide WebContentsView) */}
       <SideSheet
         visible={Boolean(readingDetail)}
+        motion={false}
         onCancel={() => onChangeReadingDetail(null)}
         width={680}
         title={

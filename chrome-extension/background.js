@@ -1,7 +1,9 @@
 const WS_URL = 'ws://127.0.0.1:17892';
 const STORAGE_KEY_ENABLED = 'bridgeEnabled';
 const KEEPALIVE_ALARM_NAME = 'keepalive';
-const EXTENSION_VERSION = chrome.runtime.getManifest()?.version || '1.0.0';
+// Hardcoded script build version so Chrome SW ScriptCache staleness is always detected
+// (chrome.runtime.getManifest().version can read an updated manifest.json from disk even while SW runs an older cached script)
+const EXTENSION_VERSION = '1.0.6';
 
 let ws = null;
 let bridgeEnabled = true;
@@ -200,6 +202,7 @@ function connectWebSocket() {
     sendWs({
       type: 'hello',
       extensionVersion: EXTENSION_VERSION,
+      capabilities: ['create_tab', 'close_tab', 'focus_tab', 'multi_tab_rpc'],
       activeTab: activeTab || undefined,
     });
   };

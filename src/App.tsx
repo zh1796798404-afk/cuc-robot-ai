@@ -1430,6 +1430,7 @@ export const App: React.FC = () => {
       <SideSheet
         title="设置"
         visible={showSettingsSheet}
+        motion={false}
         onCancel={() => setShowSettingsSheet(false)}
         width={560}
         bodyStyle={{ padding: '16px 20px' }}

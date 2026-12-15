@@ -850,12 +850,12 @@ async function runWorkerAiAgentLoop(params: {
   // Auto-escalate strong anti-bot walls (e.g. Zhihu 40362, Cloudflare, DataDome) directly to a real Chrome tab!
   const antiBotReason = detectAntiBotBlock(initialSnap.url || targetUrl, initialSnap);
   if (antiBotReason && !chromeEscalationAttempted && escalateToChromeTab && !checkAborted()) {
-    chromeEscalationAttempted = true;
     pushLog(`${antiBotReason}，尝试切换本机 Chrome 独立标签页`);
     const chromeDriver = await escalateToChromeTab(targetUrl, antiBotReason);
     if (chromeDriver) {
       driver = chromeDriver;
       escalatedToChrome = true;
+      chromeEscalationAttempted = true;
       pushLog('已切换至本机 Chrome 独立标签页，重新观察页面');
       updateStage('已切换本机 Chrome 标签页，观察页面...');
       initialSnap = await driver.takeInteractiveSnapshot();
@@ -989,12 +989,12 @@ async function runWorkerAiAgentLoop(params: {
           let snap = await driver.takeInteractiveSnapshot();
           const midAntiBot = detectAntiBotBlock(snap.url || targetUrl, snap);
           if (midAntiBot && !chromeEscalationAttempted && escalateToChromeTab && !checkAborted()) {
-            chromeEscalationAttempted = true;
-            pushLog(`${midAntiBot}，自动切换至本机 Chrome 标签页`);
             const chromeDriver = await escalateToChromeTab(snap.url || targetUrl, midAntiBot);
             if (chromeDriver) {
+              pushLog(`${midAntiBot}，已自动切换至本机 Chrome 独立标签页`);
               driver = chromeDriver;
               escalatedToChrome = true;
+              chromeEscalationAttempted = true;
               snap = await driver.takeInteractiveSnapshot();
             }
           }
@@ -2088,10 +2088,12 @@ export async function runParallelHarvestBatch(
         await tab.engine.smoothScroll(1, true).catch(() => {});
         const commentLimit = extractRequestedCommentLimitFromPrompt(target.prompt);
 
+        let chromeMultiTabUnsupported = false;
         const escalateToChromeTab = async (
           escalateUrl: string,
           reason: string
         ): Promise<WorkerTabDriver | null> => {
+          if (chromeMultiTabUnsupported) return null;
           if (!options.chromeBridge?.isConnected()) return null;
           try {
             progress.stage = `${reason}，正切换至本机 Chrome 独立标签页...`;
@@ -2120,9 +2122,10 @@ export async function runParallelHarvestBatch(
             );
           } catch (escErr) {
             const msg = escErr instanceof Error ? escErr.message : String(escErr);
-            if (/不支持的桥接\s*RPC\s*方法|create_tab/i.test(msg)) {
+            if (/不支持的桥接\s*RPC\s*方法/i.test(msg)) {
+              chromeMultiTabUnsupported = true;
               pushWorkerLog(
-                '本机 Chrome 扩展尚未刷新至 v1.0.5（暂不支持并行新建标签页），请前往 chrome://extensions 点刷新扩展；当前改用内置窗口人工协助'
+                '本机 Chrome 扩展脚本缓存仍是旧版（暂不支持并行新建标签页），请前往 chrome://extensions 点击扩展卡片的「刷新 ↻」图标重载至 v1.0.6；当前改用内置窗口人工协助'
               );
             } else {
               pushWorkerLog(`切换本机 Chrome 失败：${msg}`);

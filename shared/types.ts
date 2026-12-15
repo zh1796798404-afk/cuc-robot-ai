@@ -340,6 +340,7 @@ export interface ChromeBridgeStatus {
   connected: boolean;
   port: number;
   extensionVersion?: string;
+  supportsMultiTab?: boolean;
   activeTabId?: number;
   activeTabUrl?: string;
   activeTabTitle?: string;

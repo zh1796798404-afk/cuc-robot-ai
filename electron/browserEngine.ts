@@ -2603,9 +2603,19 @@ export class BrowserEngine {
         'iframe',
         'svg',
         'template',
+        'header',
         'nav',
         'footer',
         'aside',
+        '[role="banner"]',
+        '[role="navigation"]',
+        '[class*="navbar" i]',
+        '[class*="topbar" i]',
+        '[class*="site-header" i]',
+        '[class*="page-header" i]',
+        '[class*="index_header" i]',
+        '[class*="headerWrap" i]',
+        '[class*="header-wrap" i]',
         '.ad',
         '.advertisement',
         '[class*="related"]',
@@ -2948,19 +2958,25 @@ export class BrowserEngine {
         const semanticSelectors = [
           '[itemprop="articleBody"]',
           '[class*="article-body" i]',
+          '[class*="article_body" i]',
           '[class*="article-content" i]',
+          '[class*="article_content" i]',
           '[class*="story-body" i]',
           '[class*="post-content" i]',
+          '[class*="post_body" i]',
           '[class*="entry-content" i]',
           '[class*="note-content" i]',
           '[class*="detail-desc" i]',
+          '[class*="detail-content" i]',
+          '[class*="cententWrap" i]',
+          '[class*="contentWrap" i]',
+          '[class*="news_txt" i]',
           '.rich_media_content',
           '.markdown-body',
           'main article',
           'article',
-          'main',
-          '[role="main"]',
         ];
+        const broadMainSelectors = ['main', '[role="main"]'];
 
         let bestEl = chosenEl;
         let bestRes = chosenResult;
@@ -3030,6 +3046,22 @@ export class BrowserEngine {
             if (res.plainLength > bestRes.plainLength) {
               bestEl = topParent;
               bestRes = res;
+            }
+          }
+        }
+
+        // Broad <main> / [role="main"] fallback only if semantic selectors and paragraph density found < 120 chars
+        if (bestRes.plainLength < 120) {
+          for (const sel of broadMainSelectors) {
+            let nodes = [];
+            try { nodes = Array.from(detailSearchRoot.querySelectorAll(sel)); } catch {}
+            for (const node of nodes) {
+              if (!isVisible(node)) continue;
+              const res = extractCleanMarkdown(node, rule?.removeSelectors);
+              if (res.plainLength > bestRes.plainLength) {
+                bestEl = node;
+                bestRes = res;
+              }
             }
           }
         }

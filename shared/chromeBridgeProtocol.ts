@@ -51,6 +51,7 @@ export interface BridgeResponseMessage {
 export interface BridgeHelloMessage {
   type: 'hello';
   extensionVersion: string;
+  capabilities?: string[];
   activeTab?: BridgeTabInfo;
 }
 

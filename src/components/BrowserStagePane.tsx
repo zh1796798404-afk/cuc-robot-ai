@@ -590,13 +590,13 @@ export const BrowserStagePane: React.FC<BrowserStagePaneProps> = ({
                   </span>
                 )}
                 {engineStatus.extensionVersion &&
-                  engineStatus.extensionVersion !== '1.0.5' && (
+                  (engineStatus.extensionVersion !== '1.0.6' || !engineStatus.supportsMultiTab) && (
                     <Tooltip
-                      content="已在本地更新至 v1.0.5（修复重型网页超时并支持多标签页并行交互），前往 chrome://extensions 点刷新图标即可生效"
+                      content="本地扩展已更新至 v1.0.6（支持多标签页并发新建/切换），请在 chrome://extensions 点击扩展卡片的「刷新 ↻」图标重载脚本即可生效"
                       position="top"
                     >
                       <Tag size="small" color="amber" type="light">
-                        可刷新至 v1.0.5
+                        需刷新至 v1.0.6
                       </Tag>
                     </Tooltip>
                   )}
