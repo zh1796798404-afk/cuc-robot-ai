@@ -200,6 +200,8 @@ export class HarvestOrchestrator {
   private stopRequestedForRun: string | null = null;
   private pauseResolve: (() => void) | null = null;
   private pausePromise: Promise<void> | null = null;
+  private attentionReminderTimer: ReturnType<typeof setInterval> | null = null;
+  private dockBounceId: number | null = null;
   private readonly stateListeners = new Set<(state: HarvestRunState) => void>();
   private readonly resolvedListUrlByRun = new Map<string, string>();
   private readonly detailBenchHintByRun = new Map<
@@ -267,28 +269,73 @@ export class HarvestOrchestrator {
     }
   }
 
-  private showHumanTakeoverNotification(reason: string): void {
-    try {
-      if (process.platform === 'darwin' && app.dock) {
-        app.dock.bounce('informational');
-      }
-      if (!Notification.isSupported()) return;
-      const notif = new Notification({
-        title: 'cuc robot AI版 · 需要你协助',
-        body: reason,
-        silent: false,
-      });
-      notif.on('click', () => {
-        if (this.win && !this.win.isDestroyed()) {
-          if (this.win.isMinimized()) this.win.restore();
-          this.win.show();
-          this.win.focus();
-        }
-      });
-      notif.show();
-    } catch {
-      // Ignore notification errors in non-GUI/restricted environments
+  private clearHumanAttention(): void {
+    if (this.attentionReminderTimer) {
+      clearInterval(this.attentionReminderTimer);
+      this.attentionReminderTimer = null;
     }
+    try {
+      if (this.dockBounceId !== null && app.dock?.cancelBounce) {
+        app.dock.cancelBounce(this.dockBounceId);
+      }
+      this.dockBounceId = null;
+      if (this.win && !this.win.isDestroyed() && typeof this.win.flashFrame === 'function') {
+        this.win.flashFrame(false);
+      }
+    } catch {
+      // Ignore cleanup errors
+    }
+  }
+
+  private showHumanTakeoverNotification(reason: string): void {
+    this.clearHumanAttention();
+    const fireOsAttention = (withBanner: boolean) => {
+      try {
+        // Cross-platform urgent attention:
+        // - macOS: continuous Dock bounce ('critical') + Glass alert sound until user switches back to the app
+        // - Windows: continuous Taskbar icon flash (flashFrame / FlashWindowEx) until user focuses window
+        if (app.dock?.bounce) {
+          this.dockBounceId = app.dock.bounce('critical');
+        }
+        if (this.win && !this.win.isDestroyed() && typeof this.win.flashFrame === 'function') {
+          this.win.flashFrame(true);
+        }
+        if (withBanner && Notification.isSupported()) {
+          const notif = new Notification({
+            title: 'cuc robot AI版 · 需要你扫码或验证',
+            body: reason,
+            silent: false,
+          });
+          notif.on('click', () => {
+            if (this.win && !this.win.isDestroyed()) {
+              if (this.win.isMinimized()) this.win.restore();
+              this.win.show();
+              this.win.focus();
+            }
+          });
+          notif.show();
+        }
+      } catch {
+        // Ignore notification errors in non-GUI/restricted environments
+      }
+    };
+
+    fireOsAttention(true);
+
+    // Gentle follow-up reminder every 30s (up to 2 times) while still paused waiting for human verification
+    let remindersSent = 0;
+    this.attentionReminderTimer = setInterval(() => {
+      if (this.state?.status !== 'paused_human' || remindersSent >= 2) {
+        if (this.attentionReminderTimer) {
+          clearInterval(this.attentionReminderTimer);
+          this.attentionReminderTimer = null;
+        }
+        return;
+      }
+      remindersSent += 1;
+      fireOsAttention(true);
+    }, 30_000);
+    this.attentionReminderTimer.unref?.();
   }
 
   private pushStep(
@@ -307,6 +354,7 @@ export class HarvestOrchestrator {
   }
 
   private releasePauseGate(): void {
+    this.clearHumanAttention();
     if (this.pauseResolve) {
       const resolve = this.pauseResolve;
       this.pauseResolve = null;

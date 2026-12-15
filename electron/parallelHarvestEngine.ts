@@ -1,4 +1,4 @@
-import { BrowserWindow, Notification } from 'electron';
+import { app, BrowserWindow, Notification } from 'electron';
 import { execFile } from 'node:child_process';
 import crypto from 'node:crypto';
 import type {
@@ -1716,25 +1716,47 @@ export async function runParallelHarvestBatch(
       progress.stage = `待协助：${reason.slice(0, 42)}`;
       emitProgress();
 
-      // Native macOS notification so user sees QR/CAPTCHA immediately
-      if (Notification.isSupported()) {
+      // Cross-platform urgent OS attention: continuous macOS Dock bounce / Windows Taskbar flash + notification banner with sound
+      let workerBounceId: number | null = null;
+      const fireWorkerAttention = () => {
         try {
-          const n = new Notification({
-            title: `并行标签页「${progress.label}」需要你协助`,
-            body: reason,
-          });
-          n.on('click', () => {
-            if (workerTab) {
-              workerTab.showWindow();
-            } else if (chromeTabId !== null) {
-              bringChromeToFront();
-            }
-          });
-          n.show();
+          if (app.dock?.bounce) {
+            workerBounceId = app.dock.bounce('critical');
+          }
+          if (workerTab && !workerTab.win.isDestroyed() && typeof workerTab.win.flashFrame === 'function') {
+            workerTab.win.flashFrame(true);
+          }
+          if (Notification.isSupported()) {
+            const n = new Notification({
+              title: `cuc robot AI版 ·「${progress.label}」需要你扫码或验证`,
+              body: reason,
+              silent: false,
+            });
+            n.on('click', () => {
+              if (workerTab) {
+                workerTab.showWindow();
+              } else if (chromeTabId !== null) {
+                bringChromeToFront();
+              }
+            });
+            n.show();
+          }
         } catch {
           // Ignore notification permission issue
         }
-      }
+      };
+
+      fireWorkerAttention();
+      let workerReminders = 0;
+      const workerReminderTimer = setInterval(() => {
+        if (progress.status !== 'paused_human' || workerReminders >= 2 || checkAborted()) {
+          clearInterval(workerReminderTimer);
+          return;
+        }
+        workerReminders += 1;
+        fireWorkerAttention();
+      }, 30_000);
+      workerReminderTimer.unref?.();
 
       const resumed = await new Promise<boolean>((resolve) => {
         resumeResolver = resolve;
@@ -1753,6 +1775,18 @@ export async function runParallelHarvestBatch(
           }
         }
       });
+
+      clearInterval(workerReminderTimer);
+      try {
+        if (workerBounceId !== null && app.dock?.cancelBounce) {
+          app.dock.cancelBounce(workerBounceId);
+        }
+        if (workerTab && !workerTab.win.isDestroyed() && typeof workerTab.win.flashFrame === 'function') {
+          workerTab.win.flashFrame(false);
+        }
+      } catch {
+        // Ignore cleanup errors
+      }
 
       if (!resumed || checkAborted()) return false;
 

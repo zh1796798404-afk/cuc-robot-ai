@@ -256,6 +256,9 @@ fn main() {
                     let lh = (phys_size.height as f64) / scale;
                     let _ = ui_for_resize.set_position(LogicalPosition::new(0.0, 0.0));
                     let _ = ui_for_resize.set_size(LogicalSize::new(lw.max(100.0), lh.max(100.0)));
+                } else if let WindowEvent::Focused(true) = ev {
+                    // Stop Dock bounce / Taskbar flashing cleanly as soon as the user switches back to our window
+                    let _ = win_for_resize.request_user_attention(None);
                 }
             });
 

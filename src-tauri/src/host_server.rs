@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
-use tauri::{AppHandle, LogicalPosition, LogicalSize, Manager, Webview, WebviewUrl};
+use tauri::{AppHandle, LogicalPosition, LogicalSize, Manager, UserAttentionType, Webview, WebviewUrl};
 use tauri_plugin_dialog::DialogExt;
 use tauri_plugin_notification::NotificationExt;
 
@@ -159,6 +159,16 @@ struct OpenDialogReq {
 struct NotifyReq {
     title: String,
     body: String,
+    #[serde(default)]
+    silent: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AttentionReq {
+    kind: String, // "critical" | "informational" | "cancel"
+    #[serde(default)]
+    sound: bool,
 }
 
 #[derive(Deserialize)]
@@ -509,19 +519,92 @@ async fn handle_open_dialog(
     })))
 }
 
+fn play_attention_sound() {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::process::Command::new("/usr/bin/afplay")
+            .arg("/System/Library/Sounds/Glass.aiff")
+            .spawn();
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let _ = std::process::Command::new("powershell")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-WindowStyle",
+                "Hidden",
+                "-Command",
+                "[System.Media.SystemSounds]::Exclamation.Play()",
+            ])
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn();
+    }
+}
+
 async fn handle_notify(
     State(st): State<HostState>,
     headers: HeaderMap,
     Json(req): Json<NotifyReq>,
 ) -> Result<Json<OkResp>, (StatusCode, Json<Value>)> {
     st.check_auth(&headers)?;
-    let _ = st
+    let mut builder = st
         .app
         .notification()
         .builder()
         .title(&req.title)
-        .body(&req.body)
-        .show();
+        .body(&req.body);
+    if !req.silent {
+        #[cfg(target_os = "windows")]
+        {
+            builder = builder.sound("Default");
+        }
+    }
+    let plugin_res = builder.show();
+
+    #[cfg(target_os = "macos")]
+    {
+        // Reliable macOS system banner fallback (safe argv passing, zero shell interpolation)
+        if plugin_res.is_err() {
+            let script = "on run argv\ndisplay notification (item 2 of argv) with title (item 1 of argv)\nend run";
+            let _ = std::process::Command::new("/usr/bin/osascript")
+                .args(["-e", script, "--", &req.title, &req.body])
+                .spawn();
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = plugin_res;
+    }
+
+    Ok(Json(OkResp { ok: true }))
+}
+
+async fn handle_attention(
+    State(st): State<HostState>,
+    headers: HeaderMap,
+    Json(req): Json<AttentionReq>,
+) -> Result<Json<OkResp>, (StatusCode, Json<Value>)> {
+    st.check_auth(&headers)?;
+    let attention_type = match req.kind.as_str() {
+        "cancel" | "none" => None,
+        "informational" => Some(UserAttentionType::Informational),
+        _ => Some(UserAttentionType::Critical),
+    };
+
+    // Trigger native OS attention:
+    // - macOS: NSApplication.requestUserAttention(NSCriticalRequest) -> continuous Dock icon bounce!
+    // - Windows: Win32 FlashWindowEx(FLASHW_ALL | FLASHW_TIMERNOFG) -> continuous Taskbar icon flash!
+    if let Some(win) = st.app.get_window("main") {
+        let _ = win.request_user_attention(attention_type);
+    }
+
+    if req.sound && attention_type.is_some() {
+        play_attention_sound();
+    }
+
     Ok(Json(OkResp { ok: true }))
 }
 
@@ -579,6 +662,7 @@ pub async fn start_host_server(state: HostState) -> Result<u16, String> {
         .route("/os/save-dialog", post(handle_save_dialog))
         .route("/os/open-dialog", post(handle_open_dialog))
         .route("/os/notify", post(handle_notify))
+        .route("/os/attention", post(handle_attention))
         .route("/os/open-external", post(handle_open_external))
         .route("/os/open-path", post(handle_open_external))
         .route("/os/focus-main", post(handle_focus_main))

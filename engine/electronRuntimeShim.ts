@@ -667,6 +667,13 @@ export class BrowserWindow extends EventEmitter {
     this.show();
   }
 
+  flashFrame(flag: boolean): void {
+    void hostCall('/os/attention', {
+      kind: flag ? 'critical' : 'cancel',
+      sound: false,
+    }).catch(() => {});
+  }
+
   hide(): void {
     this.shown = false;
     if (!this.isMainAppWindow && this.attachedView) {
@@ -717,7 +724,16 @@ export const app = {
   },
   getAppPath: (): string => RESOURCE_DIR,
   dock: {
-    bounce: () => {},
+    bounce: (type: 'critical' | 'informational' = 'critical'): number => {
+      void hostCall('/os/attention', {
+        kind: type === 'informational' ? 'informational' : 'critical',
+        sound: type === 'critical',
+      }).catch(() => {});
+      return 1;
+    },
+    cancelBounce: (_id?: number): void => {
+      void hostCall('/os/attention', { kind: 'cancel', sound: false }).catch(() => {});
+    },
     setIcon: () => {},
   },
   commandLine: {
@@ -731,6 +747,7 @@ export const app = {
 export class Notification extends EventEmitter {
   private readonly title: string;
   private readonly body: string;
+  private readonly silent: boolean;
 
   static isSupported(): boolean {
     return true;
@@ -740,10 +757,15 @@ export class Notification extends EventEmitter {
     super();
     this.title = opts?.title || 'cuc robot AI版';
     this.body = opts?.body || '';
+    this.silent = Boolean(opts?.silent);
   }
 
   show(): void {
-    void hostCall('/os/notify', { title: this.title, body: this.body }).catch(() => {});
+    void hostCall('/os/notify', {
+      title: this.title,
+      body: this.body,
+      silent: this.silent,
+    }).catch(() => {});
   }
 }
 
