@@ -54,48 +54,17 @@ export async function initTauriBridgeIfNeeded(): Promise<void> {
     };
   };
 
-  let ws: WebSocket | null = null;
-  let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
-
-  const connectWs = () => {
-    try {
-      ws = new WebSocket(
-        `ws://127.0.0.1:${bootstrap.enginePort}/events?token=${encodeURIComponent(bootstrap.authToken)}`
-      );
-      ws.onmessage = (ev) => {
-        try {
-          const msg = JSON.parse(String(ev.data)) as { channel?: string; payload?: unknown };
-          if (!msg.channel) return;
-          const set = listeners.get(msg.channel);
-          if (!set) return;
-          for (const cb of set) {
-            try {
-              cb(msg.payload);
-            } catch {
-              // Isolate listener errors
-            }
-          }
-        } catch {
-          // Ignore malformed event
-        }
-      };
-      ws.onclose = () => {
-        if (reconnectTimer) clearTimeout(reconnectTimer);
-        reconnectTimer = setTimeout(connectWs, 600);
-      };
-      ws.onerror = () => {
-        try {
-          ws?.close();
-        } catch {
-          // Ignore
-        }
-      };
-    } catch {
-      if (reconnectTimer) clearTimeout(reconnectTimer);
-      reconnectTimer = setTimeout(connectWs, 800);
+  const dispatchEvent = (channel: string, payload: unknown) => {
+    const set = listeners.get(channel);
+    if (!set || set.size === 0) return;
+    for (const cb of set) {
+      try {
+        cb(payload);
+      } catch {
+        // Isolate listener errors
+      }
     }
   };
-  connectWs();
 
   const callRpc = async <T = unknown>(method: string, ...args: unknown[]): Promise<T> => {
     const resp = await fetch(`http://127.0.0.1:${bootstrap.enginePort}/api/${method}`, {
@@ -112,6 +81,102 @@ export async function initTauriBridgeIfNeeded(): Promise<void> {
     }
     return data.result as T;
   };
+
+  // Re-sync live snapshots after SSE reconnect so UI can never stay stuck spinning across sleep/wake
+  const resyncSnapshots = async () => {
+    try {
+      const [messages, harvest, browser, engine] = await Promise.all([
+        callRpc('getChatMessages').catch(() => null),
+        callRpc('getHarvestState').catch(() => null),
+        callRpc('getBrowserState').catch(() => null),
+        callRpc('getBrowserEngineStatus').catch(() => null),
+      ]);
+      if (messages) dispatchEvent(IPC_CHANNELS.CHAT_MESSAGES_EVENT, messages);
+      if (harvest) dispatchEvent(IPC_CHANNELS.HARVEST_UPDATE_EVENT, harvest);
+      if (browser) dispatchEvent(IPC_CHANNELS.BROWSER_STATE_EVENT, browser);
+      if (engine) dispatchEvent(IPC_CHANNELS.BROWSER_ENGINE_STATUS_EVENT, engine);
+    } catch {
+      // Ignore silent resync error
+    }
+  };
+
+  // Streaming HTTP SSE client (plain HTTP fetch over loopback — zero WebSocket upgrade quirks across WKWebView & WebView2)
+  let sseAborted = false;
+  let hasConnectedOnce = false;
+
+  const startSseLoop = async () => {
+    let retryDelayMs = 400;
+    const sseUrl = `http://127.0.0.1:${bootstrap.enginePort}/events?token=${encodeURIComponent(bootstrap.authToken)}`;
+
+    while (!sseAborted) {
+      try {
+        const resp = await fetch(sseUrl, {
+          method: 'GET',
+          cache: 'no-store',
+          headers: { Accept: 'text/event-stream' },
+        });
+        if (!resp.ok || !resp.body) {
+          throw new Error(`SSE HTTP ${resp.status}`);
+        }
+
+        const isReconnect = hasConnectedOnce;
+        hasConnectedOnce = true;
+        retryDelayMs = 400;
+        if (isReconnect) {
+          void resyncSnapshots();
+        }
+
+        const reader = resp.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = '';
+
+        while (!sseAborted) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+
+          // Process complete SSE frames separated by blank line (\n\n or \r\n\r\n)
+          let sepIdx: number;
+          while ((sepIdx = buffer.indexOf('\n\n')) !== -1) {
+            const rawFrame = buffer.slice(0, sepIdx);
+            buffer = buffer.slice(sepIdx + 2);
+            const lines = rawFrame.split(/\r?\n/);
+            const dataLines: string[] = [];
+            for (const line of lines) {
+              if (line.startsWith('data:')) {
+                dataLines.push(line.slice(5).trimStart());
+              }
+            }
+            if (dataLines.length === 0) continue;
+            try {
+              const msg = JSON.parse(dataLines.join('\n')) as {
+                channel?: string;
+                payload?: unknown;
+              };
+              if (msg.channel) {
+                dispatchEvent(msg.channel, msg.payload);
+              }
+            } catch {
+              // Ignore malformed SSE payload
+            }
+          }
+        }
+      } catch {
+        // Reconnect cleanly with capped backoff
+      }
+
+      if (!sseAborted) {
+        await new Promise((r) => setTimeout(r, retryDelayMs));
+        retryDelayMs = Math.min(2000, Math.round(retryDelayMs * 1.5));
+      }
+    }
+  };
+
+  void startSseLoop();
+
+  window.addEventListener('beforeunload', () => {
+    sseAborted = true;
+  });
 
   const api: HarvesterAPI = {
     // Settings & AI

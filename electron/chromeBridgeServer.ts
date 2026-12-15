@@ -73,13 +73,51 @@ function normalizeTabInfo(raw: unknown): BridgeTabInfo | null {
   return { tabId, url, title, isLoading };
 }
 
+interface BridgeSocketLike {
+  readonly readyState: number;
+  send(data: string, cb?: (err?: Error) => void): void;
+  close(code?: number, reason?: string): void;
+  terminate(): void;
+}
+
+interface BunServerWebSocket {
+  data: { adapter: BridgeSocketLike; remoteAddress?: string };
+  send(data: string | Uint8Array): number;
+  close(code?: number, reason?: string): void;
+}
+
+interface BunServerHandle {
+  stop(closeActiveConnections?: boolean): void;
+}
+
+interface BunGlobalLike {
+  serve?: (opts: {
+    hostname: string;
+    port: number;
+    fetch: (
+      req: Request,
+      server: {
+        upgrade: (req: Request, opts?: { data?: unknown }) => boolean;
+        requestIP?: (req: Request) => { address?: string } | null;
+      }
+    ) => Response | undefined;
+    websocket: {
+      open: (ws: BunServerWebSocket) => void;
+      message: (ws: BunServerWebSocket, message: string | Buffer | Uint8Array) => void;
+      close: (ws: BunServerWebSocket) => void;
+      pong?: (ws: BunServerWebSocket) => void;
+    };
+  }) => BunServerHandle;
+}
+
 export class ChromeBridgeServer {
   private readonly host: string;
   private readonly port: number;
   private readonly extensionDirPath: string;
 
   private wss: WebSocketServer | null = null;
-  private client: WebSocket | null = null;
+  private bunServer: BunServerHandle | null = null;
+  private client: BridgeSocketLike | null = null;
   private connected = false;
   private extensionVersion: string | undefined;
   private supportsMultiTab = false;
@@ -102,7 +140,115 @@ export class ChromeBridgeServer {
   }
 
   start(): void {
-    if (this.wss) return;
+    if (this.wss || this.bunServer) return;
+
+    // When running inside Bun-compiled Tauri sidecar, use Bun's native uWebSockets server
+    // (npm `ws` bundled via esbuild does not interoperate with Bun's node:http upgrade socket)
+    const bunGlobal = (globalThis as unknown as { Bun?: BunGlobalLike }).Bun;
+    if (bunGlobal && typeof bunGlobal.serve === 'function') {
+      try {
+        const srv = bunGlobal.serve({
+          hostname: this.host,
+          port: this.port,
+          fetch: (req, server) => {
+            const ip = server.requestIP?.(req)?.address;
+            if (!isLoopbackAddress(ip)) {
+              return new Response('Loopback connections only', { status: 403 });
+            }
+            const socketRef: { open: boolean; raw: BunServerWebSocket | null } = {
+              open: true,
+              raw: null,
+            };
+            const adapter: BridgeSocketLike = {
+              get readyState() {
+                return socketRef.open ? WebSocket.OPEN : WebSocket.CLOSED;
+              },
+              send(data: string, cb?: (err?: Error) => void) {
+                if (!socketRef.open || !socketRef.raw) {
+                  cb?.(new Error('WebSocket is closed'));
+                  return;
+                }
+                try {
+                  socketRef.raw.send(data);
+                  cb?.();
+                } catch (err) {
+                  cb?.(err instanceof Error ? err : new Error(String(err)));
+                }
+              },
+              close(code?: number, reason?: string) {
+                socketRef.open = false;
+                try {
+                  socketRef.raw?.close(code ?? 1000, reason ?? '');
+                } catch {
+                  // Ignore
+                }
+              },
+              terminate() {
+                socketRef.open = false;
+                try {
+                  socketRef.raw?.close(1000, 'terminated');
+                } catch {
+                  // Ignore
+                }
+              },
+            };
+            const upgraded = server.upgrade(req, {
+              data: { adapter, remoteAddress: ip, socketRef },
+            });
+            if (upgraded) return undefined;
+            return new Response('cuc robot AI Chrome Bridge', { status: 200 });
+          },
+          websocket: {
+            open: (ws) => {
+              const meta = ws.data as unknown as {
+                adapter: BridgeSocketLike;
+                socketRef: { open: boolean; raw: BunServerWebSocket | null };
+              };
+              meta.socketRef.raw = ws;
+              meta.socketRef.open = true;
+              this.acceptClient(meta.adapter);
+            },
+            message: (ws, data) => {
+              const adapter = ws.data.adapter;
+              const raw: RawData =
+                typeof data === 'string'
+                  ? Buffer.from(data, 'utf8')
+                  : Buffer.isBuffer(data)
+                    ? data
+                    : Buffer.from(data);
+              this.handleMessage(adapter, raw);
+            },
+            pong: (ws) => {
+              if (ws.data.adapter !== this.client) return;
+              this.missedHeartbeats = 0;
+              this.lastHeartbeat = new Date().toISOString();
+            },
+            close: (ws) => {
+              const meta = ws.data as unknown as {
+                adapter: BridgeSocketLike;
+                socketRef: { open: boolean; raw: BunServerWebSocket | null };
+              };
+              meta.socketRef.open = false;
+              if (meta.adapter !== this.client) return;
+              this.handleDisconnect('本机 Chrome 扩展连接已断开');
+            },
+          },
+        });
+        this.bunServer = srv;
+        this.listenError = undefined;
+        this.startHeartbeat();
+        return;
+      } catch (err) {
+        this.listenError = err instanceof Error ? err.message : String(err);
+        console.warn(
+          `[ChromeBridgeServer] Bun WebSocket listen error on ${this.host}:${this.port}:`,
+          this.listenError
+        );
+        this.bunServer = null;
+        this.emitStatusChange();
+        return;
+      }
+    }
 
     try {
       const wss = new WebSocketServer({
@@ -144,29 +290,7 @@ export class ChromeBridgeServer {
           return;
         }
 
-        const hasHealthyMultiTabClient = Boolean(
-          this.client &&
-            this.client !== ws &&
-            this.client.readyState === WebSocket.OPEN &&
-            this.supportsMultiTab
-        );
-
-        if (!hasHealthyMultiTabClient) {
-          const prevClient = this.client;
-          this.client = ws;
-          this.connected = true;
-          this.missedHeartbeats = 0;
-          this.lastHeartbeat = new Date().toISOString();
-
-          if (prevClient && prevClient !== ws) {
-            try {
-              prevClient.terminate();
-            } catch {
-              // Ignore stale client close errors
-            }
-          }
-          this.emitStatusChange();
-        }
+        this.acceptClient(ws);
 
         ws.on('message', (data) => {
           this.handleMessage(ws, data);
@@ -194,6 +318,32 @@ export class ChromeBridgeServer {
       this.listenError = err instanceof Error ? err.message : String(err);
       console.warn('[ChromeBridgeServer] Failed to initialize WebSocket server:', this.listenError);
       this.wss = null;
+    }
+  }
+
+  private acceptClient(ws: BridgeSocketLike): void {
+    const hasHealthyMultiTabClient = Boolean(
+      this.client &&
+        this.client !== ws &&
+        this.client.readyState === WebSocket.OPEN &&
+        this.supportsMultiTab
+    );
+
+    if (!hasHealthyMultiTabClient) {
+      const prevClient = this.client;
+      this.client = ws;
+      this.connected = true;
+      this.missedHeartbeats = 0;
+      this.lastHeartbeat = new Date().toISOString();
+
+      if (prevClient && prevClient !== ws) {
+        try {
+          prevClient.terminate();
+        } catch {
+          // Ignore stale client close errors
+        }
+      }
+      this.emitStatusChange();
     }
   }
 
@@ -226,6 +376,16 @@ export class ChromeBridgeServer {
     if (server) {
       try {
         server.close();
+      } catch {
+        // Ignore
+      }
+    }
+
+    const bunSrv = this.bunServer;
+    this.bunServer = null;
+    if (bunSrv) {
+      try {
+        bunSrv.stop(true);
       } catch {
         // Ignore
       }
@@ -419,7 +579,7 @@ export class ChromeBridgeServer {
     }
   }
 
-  private handleMessage(ws: WebSocket, raw: RawData): void {
+  private handleMessage(ws: BridgeSocketLike, raw: RawData): void {
     const text =
       typeof raw === 'string'
         ? raw

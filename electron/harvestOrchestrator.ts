@@ -916,39 +916,42 @@ export class HarvestOrchestrator {
     if (!(await this.waitIfPaused(runId))) return;
 
     let skipInitialNavigate = false;
-    let chromeSwitchDeclined = false;
+    const chromeSwitchDeclined = true;
 
+    // Native single-browser first: only auto-switch to external Chrome if the user explicitly remembered this domain in Settings.
     if (
       plugin.execution?.preferredEngine === 'chrome_extension' &&
       this.browserEngine.getEngineMode() === 'embedded'
     ) {
-      this.pushStep(
-        runId,
-        'warning',
-        '该插件建议使用本机 Chrome 浏览器运行',
-        '正在弹窗征求一键切换授权...'
-      );
-      const switchRes = await this.browserEngine.requestSwitchToChrome(
-        `插件「${plugin.name}」之前是在本机真实 Chrome 环境中生成的（目标站点可能存在强风控或需要日常登录态），建议切换至本机 Chrome 执行。`,
-        targetUrl
-      );
-      if (this.isRunCancelled(runId)) return;
+      let rememberedDomain = false;
+      try {
+        const host = new URL(targetUrl).hostname.toLowerCase().replace(/^www\./, '');
+        const remembered = localStore.getSettings().autoChromeDomains || [];
+        rememberedDomain = remembered.some((d: string) => {
+          const clean = String(d || '').toLowerCase().replace(/^www\./, '');
+          return Boolean(clean && (host === clean || host.endsWith(`.${clean}`)));
+        });
+      } catch {
+        rememberedDomain = false;
+      }
 
-      if (switchRes.approved) {
-        this.pushStep(
-          runId,
-          'success',
-          switchRes.autoApproved
-            ? '已按记住的网站策略自动切至本机 Chrome（免弹窗）'
-            : '已切换至本机 Chrome，开始零 Token 执行',
-          switchRes.currentUrl || targetUrl
+      if (rememberedDomain) {
+        const switchRes = await this.browserEngine.requestSwitchToChrome(
+          `按已记住的站点策略自动切换至本机 Chrome 执行插件「${plugin.name}」。`,
+          targetUrl
         );
-        if (switchRes.currentUrl && !switchRes.error) {
-          skipInitialNavigate = true;
+        if (this.isRunCancelled(runId)) return;
+        if (switchRes.approved) {
+          this.pushStep(
+            runId,
+            'success',
+            '已按记住的网站策略自动切至本机 Chrome（免弹窗）',
+            switchRes.currentUrl || targetUrl
+          );
+          if (switchRes.currentUrl && !switchRes.error) {
+            skipInitialNavigate = true;
+          }
         }
-      } else {
-        chromeSwitchDeclined = true;
-        this.pushStep(runId, 'info', '保留内置浏览器继续尝试运行插件');
       }
     }
 
@@ -1320,74 +1323,21 @@ export class HarvestOrchestrator {
 
       const sig = snapshot.obstacleSignals;
       const antiBot = detectAntiBotObstacle(snapshot);
-      let chromeSwitchDeclined = Boolean(options.chromeSwitchDeclined);
 
-      const shouldSuggestChrome =
-        this.browserEngine.getEngineMode() === 'embedded' &&
-        !chromeSwitchDeclined &&
-        (antiBot.blocked || (sig.hasLoginModalText && !sig.hasPasswordInput));
-
-      if (shouldSuggestChrome) {
-        const switchReason = antiBot.blocked
-          ? antiBot.reason
-          : '检测到当前页面在内置浏览器中受限或需复用日常登录态，建议切换至本机真实 Chrome 浏览器继续零 Token 采集。';
-        this.pushStep(
-          runId,
-          'warning',
-          '内置浏览器提取受限，建议切换本机 Chrome',
-          switchReason
-        );
-        const switchRes = await this.browserEngine.requestSwitchToChrome(
-          switchReason,
-          targetUrl
-        );
-        if (this.isRunCancelled(runId)) return;
-
-        if (switchRes.approved) {
-          this.pushStep(
-            runId,
-            'success',
-            '已切换至本机 Chrome，正在重新零 Token 提取...',
-            switchRes.currentUrl || targetUrl
-          );
-          if (plugin.preActions && plugin.preActions.length > 0) {
-            await this.browserEngine.runPreActions(plugin.preActions).catch(() => {});
-          } else if (plugin.extract.pageType === 'list' && plugin.extract.itemSelector) {
-            await this.browserEngine
-              .runPreActions([
-                {
-                  type: 'wait_selector',
-                  selector: plugin.extract.itemSelector,
-                  ms: 4000,
-                  optional: true,
-                },
-              ])
-              .catch(() => {});
-          }
-          if (this.isRunCancelled(runId)) return;
-          firstRes = await this.browserEngine.executePluginExtract(plugin.extract);
-          if (this.isRunCancelled(runId)) return;
-        } else {
-          chromeSwitchDeclined = true;
-          this.pushStep(runId, 'info', '保留内置浏览器，检查是否需人工协助');
-        }
-      }
-
-      const emptyAfterSwitch =
-        firstRes.pageType === 'article'
-          ? !firstRes.article?.markdown
-          : firstRes.rows.length === 0;
-
+      // Single-browser native policy: ALWAYS pause in-place inside the built-in native browser
+      // so the user can complete captcha / human verification / login directly without external Chrome popups.
       const blockedByHumanGate =
+        antiBot.blocked ||
         sig.hasCaptchaSignal ||
         sig.hasPasswordInput ||
         sig.hasLoginModalText ||
         Boolean(plugin.requiresLogin);
 
-      if (emptyAfterSwitch && blockedByHumanGate) {
-        const reason = sig.hasCaptchaSignal
-          ? '检测到目标网站出现人机/安全验证，请在左侧真实浏览器中手动完成验证后点击「我已完成，继续」。'
-          : '检测到当前页面需要登录账号才能查看内容，请在左侧真实浏览器中手动登录后点击「我已完成，继续」。';
+      if (blockedByHumanGate) {
+        const reason =
+          antiBot.blocked || sig.hasCaptchaSignal
+            ? '检测到目标网站出现人机验证或安全检查，请在左侧内置浏览器中完成验证后点击「我已完成，继续」。'
+            : '检测到当前页面需要登录账号才能查看内容，请在左侧内置浏览器中完成登录后点击「我已完成，继续」。';
 
         const resumed = await this.enterHumanPause(runId, reason);
         if (!resumed) return;

@@ -220,7 +220,8 @@ async fn handle_ensure(
             ));
         };
 
-        let mut builder = tauri::webview::WebviewBuilder::new(&id, initial_url);
+        let mut builder = tauri::webview::WebviewBuilder::new(&id, initial_url)
+            .background_color(tauri::window::Color(255, 255, 255, 255));
         if let Some(ua) = desktop_native_user_agent() {
             builder = builder.user_agent(ua);
         }

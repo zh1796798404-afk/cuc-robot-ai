@@ -6,6 +6,7 @@
   "webviews": ["ui"],
   "permissions": [
     "core:default",
+    "core:window:allow-start-dragging",
     "dialog:default",
     "notification:default"
   ]

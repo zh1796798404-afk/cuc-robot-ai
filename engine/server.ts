@@ -1,5 +1,8 @@
+import fs from 'node:fs';
 import http from 'node:http';
-import { WebSocketServer, type WebSocket } from 'ws';
+import os from 'node:os';
+import path from 'node:path';
+import { IPC_CHANNELS } from '@shared/ipc';
 import { decodePluginShareInput, validatePluginPackage } from '@shared/pluginSchema';
 import type {
   AppSettings,
@@ -29,22 +32,95 @@ import {
 
 const ENGINE_PORT = Number(process.env.CUC_ENGINE_PORT || 18931);
 const AUTH_TOKEN = process.env.CUC_AUTH_TOKEN || '';
+const USER_DATA_DIR =
+  process.env.CUC_USER_DATA_DIR ||
+  (process.platform === 'darwin'
+    ? path.join(os.homedir(), 'Library', 'Application Support', 'cuc robot AI版')
+    : process.platform === 'win32'
+      ? path.join(process.env.APPDATA || os.homedir(), 'cuc robot AI版')
+      : path.join(os.homedir(), '.config', 'cuc-robot-ai'));
 
-const wsClients = new Set<WebSocket>();
+const ENGINE_LOG_PATH = path.join(USER_DATA_DIR, 'engine.log');
+try {
+  fs.mkdirSync(USER_DATA_DIR, { recursive: true });
+  fs.writeFileSync(
+    ENGINE_LOG_PATH,
+    `[${new Date().toISOString()}] cuc-engine boot port=${ENGINE_PORT} pid=${process.pid}\n`,
+    'utf-8'
+  );
+} catch {
+  // Ignore log init failures
+}
+
+function logEngine(msg: string): void {
+  const line = `[${new Date().toISOString()}] ${msg}`;
+  console.log(`[cuc-engine] ${msg}`);
+  try {
+    fs.appendFileSync(ENGINE_LOG_PATH, `${line}\n`, 'utf-8');
+  } catch {
+    // Ignore log append failures
+  }
+}
+
+process.on('uncaughtException', (err) => {
+  logEngine(`uncaughtException: ${err instanceof Error ? err.stack || err.message : String(err)}`);
+});
+process.on('unhandledRejection', (reason) => {
+  logEngine(
+    `unhandledRejection: ${reason instanceof Error ? reason.stack || reason.message : String(reason)}`
+  );
+});
+
+// Active Server-Sent Events (SSE) clients for zero-latency Engine -> UI push
+const sseClients = new Set<http.ServerResponse>();
+
+function writeSseEvent(res: http.ServerResponse, channel: string, payload: unknown): boolean {
+  if (res.writableEnded || res.destroyed) return false;
+  try {
+    const serialized = JSON.stringify({ channel, payload });
+    res.write(`data: ${serialized}\n\n`);
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 function broadcastEvent(channel: string, payload: unknown): void {
-  if (wsClients.size === 0) return;
-  const msg = JSON.stringify({ channel, payload });
-  for (const ws of wsClients) {
-    if (ws.readyState === 1) {
+  if (sseClients.size === 0) return;
+  const frame = `data: ${JSON.stringify({ channel, payload })}\n\n`;
+  for (const res of Array.from(sseClients)) {
+    if (res.writableEnded || res.destroyed) {
+      sseClients.delete(res);
+      continue;
+    }
+    try {
+      res.write(frame);
+    } catch {
+      sseClients.delete(res);
       try {
-        ws.send(msg);
+        res.end();
       } catch {
-        // Ignore dead socket
+        // Ignore dead response
       }
     }
   }
 }
+
+const sseKeepaliveTimer = setInterval(() => {
+  if (sseClients.size === 0) return;
+  for (const res of Array.from(sseClients)) {
+    if (res.writableEnded || res.destroyed) {
+      sseClients.delete(res);
+      continue;
+    }
+    try {
+      res.write(': ping\n\n');
+    } catch {
+      sseClients.delete(res);
+    }
+  }
+}, 15_000);
+sseKeepaliveTimer.unref?.();
 
 setRendererEventBroadcaster(broadcastEvent);
 
@@ -248,6 +324,46 @@ const server = http.createServer(async (req, res) => {
     return;
   }
 
+  if (req.method === 'GET' && urlObj.pathname === '/events') {
+    const queryToken = urlObj.searchParams.get('token') || '';
+    const headerToken = typeof req.headers['x-cuc-token'] === 'string' ? req.headers['x-cuc-token'] : '';
+    if (AUTH_TOKEN && queryToken !== AUTH_TOKEN && headerToken !== AUTH_TOKEN) {
+      res.writeHead(401, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: false, error: 'Unauthorized' }));
+      return;
+    }
+
+    req.socket?.setTimeout(0);
+    req.socket?.setNoDelay?.(true);
+    res.setTimeout?.(0);
+    res.writeHead(200, {
+      'Content-Type': 'text/event-stream; charset=utf-8',
+      'Cache-Control': 'no-cache, no-transform',
+      Connection: 'keep-alive',
+      'X-Accel-Buffering': 'no',
+      'Access-Control-Allow-Origin': '*',
+    });
+    res.flushHeaders?.();
+    res.write(': connected\n\n');
+
+    sseClients.add(res);
+    logEngine(`SSE client connected (total=${sseClients.size})`);
+
+    // Push immediate state snapshots so freshly connected or reconnected UI is always in sync
+    writeSseEvent(res, IPC_CHANNELS.BROWSER_STATE_EVENT, browserEngine.getState());
+    writeSseEvent(res, IPC_CHANNELS.BROWSER_ENGINE_STATUS_EVENT, browserEngine.getEngineStatus());
+
+    const cleanup = () => {
+      if (sseClients.delete(res)) {
+        logEngine(`SSE client disconnected (total=${sseClients.size})`);
+      }
+    };
+    req.on('close', cleanup);
+    res.on('close', cleanup);
+    res.on('error', cleanup);
+    return;
+  }
+
   const token = req.headers['x-cuc-token'];
   if (AUTH_TOKEN && token !== AUTH_TOKEN) {
     res.writeHead(401, { 'Content-Type': 'application/json' });
@@ -286,21 +402,11 @@ const server = http.createServer(async (req, res) => {
   res.end(JSON.stringify({ ok: false, error: 'Not Found' }));
 });
 
-const wss = new WebSocketServer({ server, path: '/events' });
-wss.on('connection', (ws, req) => {
-  const urlObj = new URL(req.url || '/', `http://127.0.0.1:${ENGINE_PORT}`);
-  if (AUTH_TOKEN && urlObj.searchParams.get('token') !== AUTH_TOKEN) {
-    ws.close(1008, 'Unauthorized');
-    return;
-  }
-  wsClients.add(ws);
-  ws.on('close', () => {
-    wsClients.delete(ws);
-  });
-});
+// Disable HTTP idle request timeout so long-lived SSE connections remain open indefinitely
+server.requestTimeout = 0;
 
 server.listen(ENGINE_PORT, '127.0.0.1', () => {
-  console.log(`[cuc-engine] listening on http://127.0.0.1:${ENGINE_PORT}`);
+  logEngine(`listening on http://127.0.0.1:${ENGINE_PORT}`);
 });
 
 // Parent-PID watchdog: auto-exit cleanly if host Tauri process crashes or is killed
@@ -316,6 +422,16 @@ if (PARENT_PID > 1) {
 }
 
 function shutdown() {
+  logEngine('shutting down cleanly');
+  clearInterval(sseKeepaliveTimer);
+  for (const res of Array.from(sseClients)) {
+    try {
+      res.end();
+    } catch {
+      // Ignore
+    }
+  }
+  sseClients.clear();
   schedulerService.stop();
   browserEngine.destroy();
   chromeBridgeServer.stop();

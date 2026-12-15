@@ -472,14 +472,14 @@ const HARNESS_TOOLS: HarnessToolDefinition[] = [
     function: {
       name: 'request_switch_to_chrome',
       description:
-        '当当前处于内置浏览器 (embedded) 模式且遇到强风控拦截（如「访问暂时受限」「Access Denied」「我不是机器人」「DataDome」「Cloudflare」「Please enable JS」、0 交互控件空白验证页）或需要复用用户日常 Chrome 登录态时调用。会弹窗请用户一键允许切换至本机真实 Chrome；用户点击允许后自动完成切换并打开/复用目标网页，你随后立即重新 take_snapshot 继续采集。',
+        '【仅最后兜底·非必要严禁调用】绝大多数验证码、滑块、人机验证（如 DataDome / Cloudflare / 极验）、扫码或账号登录都必须优先调用 ask_human 让用户在左侧内置原生浏览器内直接完成验证！只有在以下极端情况才允许调用本工具：(1) 用户在对话中明确要求「切到本机 Chrome / 用我的 Chrome」；或 (2) 已经先调用 ask_human 让用户在内置浏览器内尝试验证/重试后，网站仍然硬性打不开且没有任何可交互验证控件。',
       parameters: {
         type: 'object',
         properties: {
           reason: {
             type: 'string',
             description:
-              '用简明通俗的中文告诉用户为什么建议切换本机 Chrome（例如「当前网站在内置浏览器中显示访问暂时受限，切换到你日常使用的本机 Chrome 可正常加载页面」）',
+              '用简明通俗的中文说明为什么内置浏览器实在无法打开，需要切换至本机 Chrome',
           },
           target_url: {
             type: 'string',
@@ -496,13 +496,13 @@ const HARNESS_TOOLS: HarnessToolDefinition[] = [
     function: {
       name: 'ask_human',
       description:
-        '当页面出现扫码登录、人机滑块验证、或用户明确要求“先让我登录后再采”时调用。会立刻暂停并弹出桌面系统通知，等用户在左侧浏览器操作完点「我已完成，继续」后再恢复执行！',
+        '【遇验证码/人机验证/登录时的首选工具】当页面出现任何扫码登录、账号登录、滑块验证、图形/点选验证码、Cloudflare/DataDome/极验等人机验证挑战、或用户要求先手动操作时，必须优先调用本工具！会立刻暂停并发出桌面通知，保持左侧内置原生浏览器可见可操作，让用户直接在软件内完成验证或登录并点「我已完成，继续」后恢复执行（Cookie 会持久保留）。',
       parameters: {
         type: 'object',
         properties: {
           reason: {
             type: 'string',
-            description: '用简明中文告诉用户需要在左侧浏览器完成什么操作',
+            description: '用简明中文告诉用户需要在左侧内置浏览器完成什么操作（如「请完成人机滑块验证后点击『我已完成，继续』」）',
           },
         },
         required: ['reason'],
@@ -785,11 +785,13 @@ ${pluginLines}
      - **立刻调用 \`inspect_dom\`**（例如 \`inspect_dom(search_text="评论", scroll_into_view=true, include_iframes=true)\` 或 \`inspect_dom(selector="#目标容器")\`）！
      - \`inspect_dom\` 会把目标滚入视口并触发底部 AJAX 懒加载，同时穿透开放 Shadow DOM 与 iframe 子文档，返回真实 HTML 片段与内部高频重复子选择器 \`childRepeatedSelectors\`。
      - 你拿到真实选择器后再调用 \`extract_list\` 或 \`batch_extract_details\` 重新提取并核验，把验证通过的新规则自动沉淀进 0-Token 插件！
-6. **内置浏览器遇风控拦截或需日常登录态时，优先一键弹窗切换本机 Chrome（极关键！）**：
-   - 当当前浏览器引擎为 \`embedded\`（内置浏览器）时，如果 \`take_snapshot\` 发现页面被强风控拦截（例如页面出现「访问暂时受限」「Access Denied」「我不是机器人」「DataDome」「Cloudflare」「Please enable JS」「Verify you are human」、\`obstacleSignals.hasCaptchaSignal=true\` 或 \`0 个交互控件\` 的空白验证页），或者目标站点需要复用用户日常已登录的 Chrome 环境：**优先立即调用 \`request_switch_to_chrome(reason, target_url)\` 弹窗请求用户一键授权切换至本机真实 Chrome**（不要直接放弃，也不要让新手自己去找顶栏切换按钮）！
-   - 当用户点击「允许」返回 \`approved: true\` 后，**立刻重新调用 \`take_snapshot\` 观察本机 Chrome 中已打开的页面并继续完成采集**！
-   - 如果用户点击「暂不切换」（返回 \`approved: false\`），请尊重用户选择，改用 \`ask_human\` 引导或在回复中如实说明，**严禁重复调用 \`request_switch_to_chrome\` 反复弹窗打扰用户**！
-7. **遇到扫码登录/人机滑块/用户要求等其手动操作时**：调用 \`ask_human\` 通知用户操作，等待用户点击继续后调用 \`take_snapshot\` 接着完成任务！
+6. **原生内置浏览器优先，遇验证码/人机验证/扫码登录一律就地人工验证（极关键！）**：
+   - 软件内置的已是系统原厂正版浏览器（macOS Safari 内核 / Windows Microsoft Edge 内核），具备真实浏览器环境且持久化保存登录态与验证 Cookie。
+   - **只要遇到扫码登录、账号登录、滑块验证、点选/图形验证码、DataDome / Cloudflare / 极验 /「我不是机器人」「Verify you are human」等人机验证或安全拦截页**：**一律优先直接调用 \`ask_human(reason)\`！** 暂停并发出系统通知，让用户在左侧内置浏览器里直接完成人机验证或扫码，完成后点击「我已完成，继续」，再调用 \`take_snapshot\` 接着采集！
+   - **严禁**因为出现验证码、人机验证或需要登录就擅自弹窗建议切换外部 Chrome！
+7. **非必要绝不切换外部浏览器（\`request_switch_to_chrome\` 仅最后兜底）**：
+   - 仅当（a）用户在对话中明确要求「切到本机 Chrome / 用外部浏览器」，或（b）你**已经先调用 \`ask_human\`** 请用户在内置浏览器完成验证/刷新重试后，网站依然返回硬性不可用/彻底打不开且页面没有任何可交互验证控件时，才允许调用 \`request_switch_to_chrome\`。
+   - 如果用户点击「暂不切换」（返回 \`approved: false\`），尊重用户选择，严禁重复弹窗打扰。
 8. **尊重用户框选截图**：如果用户附带了网页框选截图与 \`regionContext\`，优先提取选区所指的同类型元素与字段，不要随意跳离当前页面。
 9. **已有精确匹配插件时**：仅当已安装插件完全覆盖用户的网址、频道、筛选和详情需求时，才用 \`run_installed_plugin\`；若用户提出了新的筛选/字段/摘要需求，则自主探索以生成更精准的新插件。
 10. **一句话直达软件全部核心能力（重要！）**：
@@ -1386,6 +1388,9 @@ export class ChatAgent {
     let didInteractWithBrowser = false;
     let usedUtilityOnlyTool = false;
     let chromeSwitchDeclinedInRun = false;
+    let askedHumanInRun = false;
+    const userExplicitlyAskedChrome =
+      /本机\s*chrome|切换.*chrome|用\s*chrome|外部浏览器/i.test(userMsg.text || '');
     let hasExtractedDetails = false;
     let extractListCalls = 0;
     let inspectDomCalls = 0;
@@ -1593,7 +1598,7 @@ export class ChatAgent {
           } else if (curRows.length === 0 && !hasArticleBody && inspectDomCalls === 0) {
             guardLabel = '交付前自检：当前 0 条数据，自动触发一次 DOM 排查';
             guardFeedback =
-              '【交付前自检守卫拦截】当前尚未提取到任何有效数据（0 条），且你尚未使用 inspect_dom 检查页面真实 DOM 结构。请先调用 inspect_dom(scroll_into_view=true) 核实页面是否存在可提取列表/正文，或确认是否需要通过首页搜索框 type_text / request_switch_to_chrome / ask_human 解决拦截，排查后再如实向用户汇报。';
+              '【交付前自检守卫拦截】当前尚未提取到任何有效数据（0 条），且你尚未使用 inspect_dom 检查页面真实 DOM 结构。请先调用 inspect_dom(scroll_into_view=true) 核实页面是否存在可提取列表/正文，或确认是否需要通过首页搜索框 type_text / ask_human（让用户在左侧内置浏览器完成人机验证或登录）解决拦截，排查后再如实向用户汇报。';
           }
         }
 
@@ -2369,13 +2374,22 @@ export class ChatAgent {
           } else if (toolName === 'request_switch_to_chrome') {
             const reason =
               String(args.reason || '').trim() ||
-              '当前网页在内置浏览器中受限，建议切换至本机真实 Chrome 浏览器继续采集。';
+              '当前网页在内置浏览器中无法正常打开，建议切换至本机 Chrome 浏览器继续采集。';
             const rawTargetUrl =
               typeof args.target_url === 'string' && args.target_url.trim()
                 ? normalizeTargetUrl(args.target_url.trim())
                 : this.browserEngine.getCurrentUrl() || listStartUrl || undefined;
 
-            if (chromeSwitchDeclinedInRun) {
+            if (!userExplicitlyAskedChrome && !askedHumanInRun) {
+              // Single-browser native policy: NEVER jump to external Chrome before letting the user
+              // complete captcha / human verification / login right inside the built-in native browser!
+              toolResultObj = {
+                approved: false,
+                blockedByPolicy: true,
+                engineMode: this.browserEngine.getEngineMode(),
+                note: '【单浏览器优先策略】内置原生浏览器支持直接完成人机验证、验证码或扫码登录并持久保留 Cookie。请勿直接弹窗切换外部 Chrome，请立刻改为调用 ask_human(reason) 暂停并让用户在左侧内置浏览器内直接完成人机验证/登录！',
+              };
+            } else if (chromeSwitchDeclinedInRun) {
               toolResultObj = {
                 approved: false,
                 alreadyDeclined: true,
@@ -2444,9 +2458,10 @@ export class ChatAgent {
               }
             }
           } else if (toolName === 'ask_human') {
+            askedHumanInRun = true;
             const reason =
               String(args.reason || '').trim() ||
-              '请在左侧真实浏览器中完成登录或验证，完成后点击「我已完成，继续」。';
+              '请在左侧内置浏览器中完成人机验证或登录，完成后点击「我已完成，继续」。';
             const stepId = this.pushTraceStep(assistantMsg, {
               tool: 'human',
               title: '等待人工协助',
