@@ -144,18 +144,28 @@ export class ChromeBridgeServer {
           return;
         }
 
-        const prevClient = this.client;
-        this.client = ws;
-        this.connected = true;
-        this.missedHeartbeats = 0;
-        this.lastHeartbeat = new Date().toISOString();
+        const hasHealthyMultiTabClient = Boolean(
+          this.client &&
+            this.client !== ws &&
+            this.client.readyState === WebSocket.OPEN &&
+            this.supportsMultiTab
+        );
 
-        if (prevClient && prevClient !== ws) {
-          try {
-            prevClient.terminate();
-          } catch {
-            // Ignore stale client close errors
+        if (!hasHealthyMultiTabClient) {
+          const prevClient = this.client;
+          this.client = ws;
+          this.connected = true;
+          this.missedHeartbeats = 0;
+          this.lastHeartbeat = new Date().toISOString();
+
+          if (prevClient && prevClient !== ws) {
+            try {
+              prevClient.terminate();
+            } catch {
+              // Ignore stale client close errors
+            }
           }
+          this.emitStatusChange();
         }
 
         ws.on('message', (data) => {
@@ -177,8 +187,6 @@ export class ChromeBridgeServer {
           if (ws !== this.client) return;
           this.handleDisconnect('本机 Chrome 扩展连接异常中断');
         });
-
-        this.emitStatusChange();
       });
 
       this.startHeartbeat();
@@ -412,8 +420,6 @@ export class ChromeBridgeServer {
   }
 
   private handleMessage(ws: WebSocket, raw: RawData): void {
-    if (ws !== this.client) return;
-
     const text =
       typeof raw === 'string'
         ? raw
@@ -432,10 +438,43 @@ export class ChromeBridgeServer {
       return;
     }
 
+    const msgType = typeof msg.type === 'string' ? msg.type : '';
+
+    // Prevent stale/older Chrome extension profiles from kicking off an active v1.0.6+ multi-tab client
+    if (ws !== this.client) {
+      if (msgType === 'hello') {
+        const hello = msg as unknown as BridgeHelloMessage;
+        const incomingMultiTab = Array.isArray(hello.capabilities)
+          ? hello.capabilities.includes('create_tab')
+          : false;
+        if (incomingMultiTab || !this.client || this.client.readyState !== WebSocket.OPEN) {
+          const prev = this.client;
+          this.client = ws;
+          this.connected = true;
+          this.missedHeartbeats = 0;
+          this.lastHeartbeat = new Date().toISOString();
+          if (prev && prev !== ws) {
+            try {
+              prev.terminate();
+            } catch {
+              // Ignore
+            }
+          }
+        } else {
+          try {
+            ws.close(1000, 'Newer multi-tab Chrome extension client already connected');
+          } catch {
+            // Ignore
+          }
+          return;
+        }
+      } else {
+        return;
+      }
+    }
+
     this.missedHeartbeats = 0;
     this.lastHeartbeat = new Date().toISOString();
-
-    const msgType = typeof msg.type === 'string' ? msg.type : '';
 
     if (msgType === 'hello') {
       const hello = msg as unknown as BridgeHelloMessage;

@@ -862,7 +862,11 @@ async function runWorkerAiAgentLoop(params: {
     }
   }
 
-  const initialObstacle = detectLoginOrCaptchaObstacle(initialSnap.url || targetUrl, initialSnap);
+  const initialObstacle =
+    detectLoginOrCaptchaObstacle(initialSnap.url || targetUrl, initialSnap) ||
+    (!escalatedToChrome && antiBotReason
+      ? `${antiBotReason}，请在弹出窗口中登录或完成安全验证后点击「我已完成，继续采集」`
+      : null);
   if (initialObstacle && !checkAborted()) {
     pushLog(`触发登录/验证拦截：${initialObstacle.slice(0, 40)}`);
     const resumed = await pauseForHuman(initialObstacle);
