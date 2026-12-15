@@ -261,22 +261,22 @@ export const OnboardingView: React.FC<OnboardingViewProps> = ({
         )}
       </div>
 
-      {/* Centered Clean Setup Card */}
-      <div className="flex-1 overflow-y-auto px-5 pb-8 pt-2 flex items-center justify-center">
-        <div className="w-full max-w-[580px]">
+      {/* Centered Clean Setup Card (my-auto prevents top clipping on smaller/HiDPI Windows screens) */}
+      <div className="flex-1 overflow-y-auto px-5 py-4 flex flex-col">
+        <div className="w-full max-w-[580px] mx-auto my-auto">
           {/* Welcome Header */}
-          <div className="text-center mb-5">
-            <div className="inline-flex items-center justify-center mb-3">
+          <div className="text-center mb-4">
+            <div className="inline-flex items-center justify-center mb-2.5">
               <img
                 src="./app-icon.png"
                 alt="cuc robot AI版"
-                className="h-12 w-12 rounded-[12px] object-cover shadow-sm"
+                className="h-11 w-11 rounded-[11px] object-cover shadow-sm"
               />
             </div>
-            <h1 className="text-[22px] font-semibold tracking-[-0.02em] text-[#1c1f23] m-0">
+            <h1 className="text-[21px] font-semibold tracking-[-0.02em] text-[#1c1f23] m-0">
               欢迎使用 cuc robot AI版
             </h1>
-            <p className="text-[13.5px] text-[rgba(28,31,35,0.62)] mt-1.5 mb-0">
+            <p className="text-[13px] text-[rgba(28,31,35,0.62)] mt-1 mb-0">
               配置好 AI 密钥即可对话采集任意中英文网页，一次跑通后沉淀为 0-Token 本地插件
             </p>
           </div>

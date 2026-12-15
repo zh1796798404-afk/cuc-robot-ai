@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import type {
   AgentChatMessage,
   AppSettings,
@@ -10,6 +11,117 @@ import type {
   TokenUsage,
   WebHarvesterPlugin,
 } from '@shared/types';
+
+// Automatic Windows Registry System Proxy detection (so Bun/Node fetch honors Clash/V2Ray/corporate proxy on Windows!)
+let cachedWinProxy: { checkedAt: number; proxyUrl: string | undefined; bypassList: string[] } = {
+  checkedAt: 0,
+  proxyUrl: undefined,
+  bypassList: [],
+};
+
+function resolveWindowsSystemProxy(targetUrl: string): string | undefined {
+  if (process.platform !== 'win32') return undefined;
+  if (process.env.HTTPS_PROXY || process.env.HTTP_PROXY || process.env.https_proxy || process.env.http_proxy) {
+    return undefined;
+  }
+  let hostname = '';
+  try {
+    hostname = new URL(targetUrl).hostname.toLowerCase();
+  } catch {
+    return undefined;
+  }
+  if (!hostname || hostname === '127.0.0.1' || hostname === 'localhost' || hostname === '::1') {
+    return undefined;
+  }
+
+  const now = Date.now();
+  if (now - cachedWinProxy.checkedAt > 15_000) {
+    cachedWinProxy = { checkedAt: now, proxyUrl: undefined, bypassList: [] };
+    try {
+      const out = execFileSync(
+        'reg',
+        ['query', 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings'],
+        { encoding: 'utf-8', timeout: 1500, windowsHide: true }
+      );
+      const enabledMatch = out.match(/ProxyEnable\s+REG_DWORD\s+0x([0-9a-f]+)/i);
+      const enabled = enabledMatch ? parseInt(enabledMatch[1], 16) === 1 : false;
+      if (enabled) {
+        const serverMatch = out.match(/ProxyServer\s+REG_SZ\s+(.+)/i);
+        const overrideMatch = out.match(/ProxyOverride\s+REG_SZ\s+(.+)/i);
+        const rawServer = serverMatch?.[1]?.trim() || '';
+        const rawOverride = overrideMatch?.[1]?.trim() || '';
+        if (rawOverride) {
+          cachedWinProxy.bypassList = rawOverride
+            .split(/[;,\s]+/)
+            .map((s) => s.trim().toLowerCase())
+            .filter(Boolean);
+        }
+        if (rawServer) {
+          let chosen = rawServer;
+          if (rawServer.includes('=')) {
+            const pairs = rawServer.split(';').map((s) => s.trim());
+            const httpsEntry = pairs.find((p) => /^https=/i.test(p));
+            const httpEntry = pairs.find((p) => /^http=/i.test(p));
+            chosen = (httpsEntry || httpEntry || pairs[0] || '').replace(/^[a-z0-9]+=/i, '');
+          }
+          if (chosen) {
+            cachedWinProxy.proxyUrl = /^https?:\/\//i.test(chosen) ? chosen : `http://${chosen}`;
+          }
+        }
+      }
+    } catch {
+      // Registry unavailable or no proxy configured
+    }
+  }
+
+  if (!cachedWinProxy.proxyUrl) return undefined;
+  for (const pat of cachedWinProxy.bypassList) {
+    if (pat === '<local>' && !hostname.includes('.')) return undefined;
+    const cleanPat = pat.replace(/^\*\.?/, '');
+    if (cleanPat && (hostname === cleanPat || hostname.endsWith(`.${cleanPat}`))) {
+      return undefined;
+    }
+  }
+  return cachedWinProxy.proxyUrl;
+}
+
+function fetchWithPlatformProxy(endpoint: string, init: RequestInit): Promise<Response> {
+  const winProxy = resolveWindowsSystemProxy(endpoint);
+  if (winProxy) {
+    return fetch(endpoint, { ...init, proxy: winProxy } as RequestInit);
+  }
+  return fetch(endpoint, init);
+}
+
+export function formatFriendlyAiError(err: unknown, endpoint: string): string {
+  const raw = err instanceof Error ? err.message : String(err);
+  const status = (err as { status?: number })?.status;
+  let host = endpoint;
+  try {
+    host = new URL(endpoint).host || endpoint;
+  } catch {
+    // keep raw endpoint
+  }
+  if (/ENOTFOUND|EAI_AGAIN|Unable to resolve|getaddrinfo/i.test(raw)) {
+    return `无法连接模型接口（域名解析失败：${host}），请检查电脑是否已联网，或检查系统代理 / VPN 设置。`;
+  }
+  if (/ECONNREFUSED|ETIMEDOUT|ECONNRESET|Unable to connect|fetch failed|socket/i.test(raw)) {
+    return `无法连接到模型服务器（${host}），请检查网络连接、防火墙或系统代理配置。`;
+  }
+  if (/aborted|AbortError/i.test(raw)) {
+    return `连接模型服务器超时（${host}），请检查网络或稍后重试。`;
+  }
+  if (status === 401) {
+    return `API Key 无效或鉴权失败 (401)，请核对是否复制完整且不含多余空格。`;
+  }
+  if (status === 402) {
+    return `账户余额不足 (402)，请前往服务商开放平台充值后再试。`;
+  }
+  if (status === 429) {
+    return `接口请求频率受限 (429)，请稍等几秒后重试。`;
+  }
+  return raw;
+}
 
 export function toImageDataUrl(raw: string): string {
   const trimmed = raw.trim();
@@ -433,7 +545,7 @@ async function callChatCompletion(
     const timer = setTimeout(() => controller.abort(), 90_000);
 
     try {
-      const resp = await fetch(endpoint, {
+      const resp = await fetchWithPlatformProxy(endpoint, {
         method: 'POST',
         headers,
         body: JSON.stringify(body),
@@ -533,9 +645,12 @@ export async function testAiConnection(
       latencyMs,
     };
   } catch (err) {
+    const endpoint = isAnthropicProtocol(settings)
+      ? normalizeAnthropicEndpoint(settings.apiBaseUrl || '')
+      : normalizeOpenAiEndpoint(settings.apiBaseUrl || '');
     return {
       ok: false,
-      message: err instanceof Error ? err.message : String(err),
+      message: formatFriendlyAiError(err, endpoint),
       latencyMs: Date.now() - started,
     };
   }
@@ -1451,7 +1566,7 @@ export async function callHarnessStep(params: {
     signal?.addEventListener('abort', onExternalAbort, { once: true });
 
     try {
-      const resp = await fetch(endpoint, {
+      const resp = await fetchWithPlatformProxy(endpoint, {
         method: 'POST',
         headers,
         body: JSON.stringify(body),
