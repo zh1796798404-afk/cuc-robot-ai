@@ -174,6 +174,7 @@ export const PackagePluginModal: React.FC<PackagePluginModalProps> = ({
   return (
     <Modal
       visible
+      motion={false}
       title="打包为离线插件 (.whplugin.json)"
       width={620}
       centered

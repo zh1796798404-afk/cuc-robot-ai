@@ -11,6 +11,10 @@ import type {
 } from '@shared/types';
 import { applyRowFilters } from './rowFilter';
 import { normalizeTargetUrl, USER_PARTITION } from './browserEngine';
+import {
+  normalizeDateTime,
+  pickHigherPrecisionDate,
+} from '@shared/dateNormalizer';
 
 const FALLBACK_DESKTOP_UA =
   'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36';
@@ -809,11 +813,73 @@ export function extractDetailFromHtml(
   const $dateEl =
     safeFirst(rule?.dateSelector) ||
     $('time[datetime], [itemprop="datePublished"], time, [class*="publish-time"], [class*="article-date"]').first();
-  const metaDate = $('meta[property="article:published_time"]').attr('content') || '';
-  let publishedAt = ($dateEl.text() || $dateEl.attr('datetime') || metaDate || '')
-    .replace(/\s+/g, ' ')
-    .trim();
-  if (publishedAt.length > 80) publishedAt = '';
+
+  // Mine JSON-LD datePublished / dateCreated / uploadDate
+  let jsonLdDate = '';
+  $('script[type="application/ld+json"]').each((_i, el) => {
+    if (jsonLdDate) return false;
+    try {
+      const txt = $(el).text();
+      if (!txt) return;
+      const m = txt.match(/"(?:datePublished|dateCreated|uploadDate|publishDate)"\s*:\s*"([^"]{6,40})"/i);
+      if (m && m[1]) jsonLdDate = m[1].trim();
+    } catch {
+      // Ignore malformed JSON-LD
+    }
+    return;
+  });
+
+  // Mine extended <meta> timestamp tags (prioritize ISO/full timestamps)
+  const metaDateSelectors = [
+    'meta[property="article:published_time"]',
+    'meta[property="og:release_date"]',
+    'meta[name="pubdate"]',
+    'meta[name="publishdate"]',
+    'meta[name="PublishDate"]',
+    'meta[name="publish_date"]',
+    'meta[name="weibo:article:create_at"]',
+    'meta[name="DC.date.issued"]',
+    'meta[name="date"]',
+    'meta[itemprop="datePublished"]',
+  ];
+  let metaDate = '';
+  for (const ms of metaDateSelectors) {
+    const val = $(ms).attr('content')?.trim();
+    if (val) {
+      metaDate = val;
+      break;
+    }
+  }
+
+  // Also scan article header text (first 900 chars of body) for explicit full Chinese/ISO timestamps
+  let headerClockDate = '';
+  const bodyHead = ($('article, main, body').first().text() || '').replace(/\s+/g, ' ').slice(0, 900);
+  const fullTsMatch = bodyHead.match(
+    /(?:19|20)\d{2}\s*[-/.年]\s*(?:1[0-2]|0?[1-9])\s*[-/.月]\s*(?:3[01]|[12]\d|0?[1-9])\s*日?\s+\d{1,2}:\d{2}(?::\d{2})?/
+  );
+  if (fullTsMatch) {
+    headerClockDate = fullTsMatch[0];
+  }
+
+  // Pick highest-precision normalized timestamp across explicit rule, JSON-LD, <meta>, <time datetime>, element text, header clock & URL!
+  const dateCandidates = [
+    rule?.dateSelector ? $dateEl?.attr('datetime') : '',
+    rule?.dateSelector ? $dateEl?.text() : '',
+    jsonLdDate,
+    metaDate,
+    $dateEl?.attr('datetime'),
+    $dateEl?.text(),
+    headerClockDate,
+  ].filter((v): v is string => Boolean(v && v.trim() && v.trim().length <= 80));
+
+  let bestDate = pickHigherPrecisionDate({ url: baseUrl });
+  for (const cand of dateCandidates) {
+    const res = pickHigherPrecisionDate({ existing: bestDate.formatted, incoming: cand, url: baseUrl });
+    if (res.precision > bestDate.precision || (res.precision === bestDate.precision && !bestDate.formatted)) {
+      bestDate = res;
+    }
+  }
+  const publishedAt = bestDate.formatted || (dateCandidates[0] ? normalizeDateTime(dateCandidates[0]).formatted : '');
 
   // Extra fields
   const extraFields: Record<string, string> = {};

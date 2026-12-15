@@ -37,6 +37,7 @@ export const ChromeSwitchModal: React.FC<ChromeSwitchModalProps> = ({
   return (
     <Modal
       visible
+      motion={false}
       title="建议切换至本机 Chrome 浏览器"
       width={540}
       centered

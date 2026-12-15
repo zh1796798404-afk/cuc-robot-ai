@@ -125,6 +125,9 @@ function getItemMetaFlags(item: ResultSnapshot): {
 
   const contentCol = item.columns.find((c) => {
     const k = c.key.toLowerCase();
+    if (/^(title|headline|name|subject)$/i.test(k) || /标题/.test(c.label)) {
+      return false;
+    }
     return (
       k === 'content' ||
       k === 'detailcontent' ||
@@ -712,6 +715,7 @@ export const ResultStagePane: React.FC<ResultStagePaneProps> = ({
       {/* Enrich Detail Content Modal */}
       <Modal
         visible={enrichModalOpen}
+        motion={false}
         title="抓取详情页正文"
         width={460}
         centered

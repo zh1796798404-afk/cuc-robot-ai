@@ -1483,6 +1483,7 @@ export const App: React.FC = () => {
       {/* Full-Size Image Attachment Preview Modal */}
       <Modal
         visible={Boolean(previewImage)}
+        motion={false}
         title={previewImage?.label || '图片预览'}
         width={720}
         centered

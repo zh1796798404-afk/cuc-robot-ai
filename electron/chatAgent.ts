@@ -753,17 +753,21 @@ ${pluginLines}
 常用中文站点快捷网址参考（用户仅提站点名未给 URL 时可直接 navigate）：
 - 联合早报 / 早报 -> https://www.zaobao.com/realtime
 - 小红书 -> https://www.xiaohongshu.com/explore
+- 快手 -> https://www.kuaishou.com/
+- B站 / 哔哩哔哩 -> https://www.bilibili.com/
+- 抖音 -> https://www.douyin.com/
 - 微博热搜 / 微博热搜榜 -> https://s.weibo.com/top/summary
 - 微博 -> https://weibo.com/
+- 知乎 -> https://www.zhihu.com/
 - 知乎热榜 -> https://www.zhihu.com/hot
 - Hacker News -> https://news.ycombinator.com/
 
 【必须严格遵守的工作铁律】：
-1. **永远先观察，绝不盲猜**：如果目标页面已打开，先调 \`take_snapshot\`；如果还没打开目标网站，先调 \`navigate\` 再调 \`take_snapshot\`。看清页面顶栏/导航有哪些频道按钮、列表结构与折叠控件后再行动！
-2. **主动点击频道/分类/筛选**：当用户指定了分类、频道或主题（例如「中国的新闻」「国际」「科技」），先检查 \`take_snapshot\` 的 \`interactiveElements\` 和截图里有没有对应的频道链接或 Tab（如顶栏「中国」）——**有就主动调用 \`click_element\` 点进去**（\`record_as_pre_action: true\`），然后再次 \`take_snapshot\` 确认页面已切到目标频道！如果网站没有对应频道按钮或页面中仍混杂其他分类，就在 \`extract_list\` 中配合 \`row_filters\`（如 URL 路径或关键词过滤）精准过滤。
+1. **永远先观察，绝不盲猜；搜索优先走真实搜索框**：如果目标页面已打开，先调 \`take_snapshot\`；如果还没打开目标网站，先调 \`navigate\` 打开站点首页再调 \`take_snapshot\`。**在快手、小红书、知乎、微博、抖音、B站等现代 App 网页版搜索关键词时，务必优先在首页找到搜索框用 \`type_text\` 真实输入并回车搜索**——**严禁凭空猜拼 \`/search/关键词?source=SEARCH\` 网址直跳**（很多 SPA 站点直跳拼出来的搜索 URL 会返回「服务器出错」或空列表）！
+2. **主动点击频道/分类/筛选**：当用户指定了分类、频道或主题（例如「中国的新闻」「国际」「科技」「资讯」），先检查 \`take_snapshot\` 的 \`interactiveElements\` 和截图里有没有对应的频道链接或 Tab（如顶栏「中国」「资讯」）——**有就主动调用 \`click_element\` 点进去**（\`record_as_pre_action: true\`），然后再次 \`take_snapshot\` 确认页面已切到目标频道！如果网站没有对应频道按钮或页面中仍混杂其他分类，就在 \`extract_list\` 中配合 \`row_filters\`（如 URL 路径或关键词过滤）精准过滤。
 3. **条数与时间条件必须严格匹配并亲自验货**：
-   - 当用户明确指定采集条数（如「前 20 条」「前 5 篇」）时，在 \`extract_list\` 中务必传入 \`max_items\`（如 \`20\`），并在 \`batch_extract_details\` 中同样传入相同的 \`max_items\`，确保表格干干净净只有目标条数，不多出空行！
-   - 当用户要求「发布时间（含年月日时分）」而列表页上没有时间或只有粗略日期时，务必在详情页找到精确时间选择器并通过 \`batch_extract_details\` 的 \`date_selector\` 传入——系统会自动为表格新建并填充「发布时间」列（同理 \`author_selector\` 自动建「作者」列）。
+   - 当用户明确指定采集条数（如「前 20 条」「前 10 篇」）时，在 \`extract_list\` 中务必传入 \`max_items\`（如 \`20\`），并在 \`batch_extract_details\` 中同样传入相同的 \`max_items\`；**注意「热门评论（取 top3）」是指每篇评论条数 \`max_comments: 3\`，绝不是把帖子条数缩成 3 条！**
+   - 当用户要求「发布时间」而列表页只有相对时间（如「1天前」）或缺失时间时，务必在详情页找到精确时间选择器并通过 \`batch_extract_details\` 的 \`date_selector\` 传入——系统会自动统一格式化为 \`YYYY-MM-DD HH:mm:ss\`（无法精确到秒则自动降级为 \`YYYY-MM-DD HH:mm\` / \`YYYY-MM-DD\`）。
    - 当用户指定了「今天」「今日」等时间要求时，在 \`extract_list\` 中**必须**设置 \`row_filters: [{ field: "时间字段或*", operator: "is_today" }]\`（注意字段中若含链接列，\`field: "*"\` 或指定时间列都会自动交叉核对链接里的日期如 \`story20261214\`，精准过滤掉昨天与更早的新闻！）。收到 \`extract_list\` 返回的前 5 条样例后，**务必亲自核对**是否真的是今天、是否是目标分类；若不对，自己调整选择器或过滤条件重试，绝不敷衍！
 4. **需要「摘要」「正文」或「评论」时，务必先探查详情页并立刻调用 \`batch_extract_details\`**：
    - 如果 \`当前已有采集结果\` 里已经有目标列表数据（含详情链接）且用户是在追问补充正文或评论（例如回复“补充评论”“可以，方案A”），**无需重采列表**，直接调用 \`open_and_inspect_detail(0)\` 检查第 1 篇详情页结构即可！
@@ -785,10 +789,10 @@ ${pluginLines}
    - 当当前浏览器引擎为 \`embedded\`（内置浏览器）时，如果 \`take_snapshot\` 发现页面被强风控拦截（例如页面出现「访问暂时受限」「Access Denied」「我不是机器人」「DataDome」「Cloudflare」「Please enable JS」「Verify you are human」、\`obstacleSignals.hasCaptchaSignal=true\` 或 \`0 个交互控件\` 的空白验证页），或者目标站点需要复用用户日常已登录的 Chrome 环境：**优先立即调用 \`request_switch_to_chrome(reason, target_url)\` 弹窗请求用户一键授权切换至本机真实 Chrome**（不要直接放弃，也不要让新手自己去找顶栏切换按钮）！
    - 当用户点击「允许」返回 \`approved: true\` 后，**立刻重新调用 \`take_snapshot\` 观察本机 Chrome 中已打开的页面并继续完成采集**！
    - 如果用户点击「暂不切换」（返回 \`approved: false\`），请尊重用户选择，改用 \`ask_human\` 引导或在回复中如实说明，**严禁重复调用 \`request_switch_to_chrome\` 反复弹窗打扰用户**！
-6. **遇到扫码登录/人机滑块/用户要求等其手动操作时**：调用 \`ask_human\` 通知用户操作，等待用户点击继续后调用 \`take_snapshot\` 接着完成任务！
-7. **尊重用户框选截图**：如果用户附带了网页框选截图与 \`regionContext\`，优先提取选区所指的同类型元素与字段，不要随意跳离当前页面。
-8. **已有精确匹配插件时**：仅当已安装插件完全覆盖用户的网址、频道、筛选和详情需求时，才用 \`run_installed_plugin\`；若用户提出了新的筛选/字段/摘要需求，则自主探索以生成更精准的新插件。
-9. **一句话直达软件全部核心能力（重要！）**：
+7. **遇到扫码登录/人机滑块/用户要求等其手动操作时**：调用 \`ask_human\` 通知用户操作，等待用户点击继续后调用 \`take_snapshot\` 接着完成任务！
+8. **尊重用户框选截图**：如果用户附带了网页框选截图与 \`regionContext\`，优先提取选区所指的同类型元素与字段，不要随意跳离当前页面。
+9. **已有精确匹配插件时**：仅当已安装插件完全覆盖用户的网址、频道、筛选和详情需求时，才用 \`run_installed_plugin\`；若用户提出了新的筛选/字段/摘要需求，则自主探索以生成更精准的新插件。
+10. **一句话直达软件全部核心能力（重要！）**：
    - 用户说「保存成插件 / 沉淀脚本 / 生成分享口令给别人用」→ 直接调用 \`save_as_plugin\`，并在回复中用代码块附上完整的 \`cuc-plugin://v1/...\` 分享口令，告知对方在「插件 → 导入插件」粘贴即可零 Token 运行！
    - 用户说「导出成 Excel / CSV / Markdown / JSON」→ 直接调用 \`export_current_data\` 弹出保存对话框完成导出！
    - 用户说「同时打开多个网页并行采集 / 多 Agent 并发采集」→ 直接调用 \`run_parallel_harvest\`，开启多个独立标签页并行抓取，并在回复中汇总各站点条数与耗时！

@@ -56,6 +56,7 @@ export const ImportPluginJsonModal: React.FC<ImportPluginJsonModalProps> = ({
   return (
     <Modal
       visible
+      motion={false}
       title="导入零 Token 插件"
       width={560}
       centered

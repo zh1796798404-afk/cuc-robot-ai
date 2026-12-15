@@ -28,6 +28,7 @@ import type {
   RegionDomContext,
 } from '@shared/types';
 import type { BridgeTabInfo } from '@shared/chromeBridgeProtocol';
+import { normalizeDateTime, pickHigherPrecisionDate } from '@shared/dateNormalizer';
 import { IPC_CHANNELS } from '@shared/ipc';
 import type { PageInspectionSnapshot } from './aiClient';
 import { applyRowFilters, formatLocalDateYMD } from './rowFilter';
@@ -2382,10 +2383,15 @@ export class BrowserEngine {
         },
         45_000
       );
+      const currentUrlForDate = this.getCurrentUrl();
+      const normChromeDate = pickHigherPrecisionDate({
+        incoming: res?.publishedAt,
+        url: currentUrlForDate,
+      });
       return {
         title: res?.title || this.getCurrentTitle() || '',
         author: res?.author,
-        publishedAt: res?.publishedAt,
+        publishedAt: normChromeDate.formatted || res?.publishedAt,
         summary: res?.summary,
         content: res?.content || '',
         markdown: res?.markdown || '',
@@ -3096,17 +3102,55 @@ export class BrowserEngine {
       const dateEl =
         safeQuery(rule?.dateSelector) ||
         document.querySelector('time[datetime], [itemprop="datePublished"], time, [class*="publish-time"], [class*="article-date"]');
-      const metaDate = document.querySelector('meta[property="article:published_time"]')?.getAttribute('content') || '';
-      let publishedAt = (
-        dateEl?.innerText ||
-        dateEl?.textContent ||
-        dateEl?.getAttribute('datetime') ||
-        metaDate ||
-        ''
-      )
-        .replace(/\\s+/g, ' ')
-        .trim();
-      if (publishedAt.length > 80) publishedAt = '';
+      let jsonLdDate = '';
+      try {
+        const ldScripts = Array.from(document.querySelectorAll('script[type="application/ld+json"]'));
+        for (const sc of ldScripts) {
+          const txt = sc.textContent || '';
+          const m = txt.match(/"(?:datePublished|dateCreated|uploadDate|publishDate)"\\s*:\\s*"([^"]{6,40})"/i);
+          if (m && m[1]) { jsonLdDate = m[1].trim(); break; }
+        }
+      } catch {}
+      const metaDateSelectors = [
+        'meta[property="article:published_time"]',
+        'meta[property="og:release_date"]',
+        'meta[name="pubdate"]',
+        'meta[name="publishdate"]',
+        'meta[name="PublishDate"]',
+        'meta[name="publish_date"]',
+        'meta[name="weibo:article:create_at"]',
+        'meta[name="DC.date.issued"]',
+        'meta[name="date"]',
+        'meta[itemprop="datePublished"]',
+      ];
+      let metaDate = '';
+      for (const ms of metaDateSelectors) {
+        const val = document.querySelector(ms)?.getAttribute('content')?.trim();
+        if (val) { metaDate = val; break; }
+      }
+      let headerClockDate = '';
+      try {
+        const headSample = ((document.querySelector('article, main') || document.body)?.innerText || '').replace(/\\s+/g, ' ').slice(0, 900);
+        const tsM = headSample.match(/(?:19|20)\\d{2}\\s*[-/.年]\\s*(?:1[0-2]|0?[1-9])\\s*[-/.月]\\s*(?:3[01]|[12]\\d|0?[1-9])\\s*日?\\s+\\d{1,2}:\\d{2}(?::\\d{2})?/);
+        if (tsM) headerClockDate = tsM[0];
+      } catch {}
+      const explicitElText = rule?.dateSelector ? (dateEl?.getAttribute('datetime') || dateEl?.innerText || dateEl?.textContent || '') : '';
+      const rawDateCandidates = [
+        explicitElText,
+        jsonLdDate,
+        metaDate,
+        dateEl?.getAttribute('datetime') || '',
+        dateEl?.innerText || dateEl?.textContent || '',
+        headerClockDate,
+      ]
+        .map((v) => String(v || '').replace(/\\s+/g, ' ').trim())
+        .filter((v) => v && v.length <= 80);
+      const publishedAt =
+        rawDateCandidates.find((v) => /(?:19|20)\\d{2}/.test(v) && /\\d{1,2}:\\d{2}:\\d{2}/.test(v)) ||
+        rawDateCandidates.find((v) => /(?:19|20)\\d{2}/.test(v) && /\\d{1,2}:\\d{2}/.test(v)) ||
+        rawDateCandidates.find((v) => /(?:19|20)\\d{2}/.test(v)) ||
+        rawDateCandidates[0] ||
+        '';
 
       // Optional extraFields
       const extraFields = {};
@@ -3585,6 +3629,16 @@ export class BrowserEngine {
       } catch {
         // Ignore cross-frame inspection errors
       }
+    }
+
+    const normMainDate = pickHigherPrecisionDate({
+      incoming: mainResult.publishedAt,
+      url: this.getCurrentUrl(),
+    });
+    if (normMainDate.formatted) {
+      mainResult.publishedAt = normMainDate.formatted;
+    } else if (mainResult.publishedAt) {
+      mainResult.publishedAt = normalizeDateTime(mainResult.publishedAt).formatted || mainResult.publishedAt;
     }
 
     return mainResult;

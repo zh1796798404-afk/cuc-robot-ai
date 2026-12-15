@@ -19,6 +19,7 @@ import {
   IconArticle,
 } from '@douyinfe/semi-icons';
 import type { ColumnDef } from '@shared/types';
+import { isDateColumnDef } from '@shared/dateNormalizer';
 import { MarkdownPreview } from './MarkdownPreview';
 import type { DetailReaderItem, ResultSnapshot } from './types';
 
@@ -411,15 +412,54 @@ export const ResultDataPane: React.FC<ResultDataPaneProps> = ({
         };
       }
 
+      const isDateCol = isDateColumnDef(col);
+      const isNumericCol =
+        /^(rank|likes|like_count|views|reads|score|points|commentcount|comment_count|comments_count)$/i.test(
+          col.key
+        ) || /点赞|赞同|评论数|阅读|浏览|收藏|转发|排名|热度/.test(col.label);
+
+      const parseNumeric = (v: unknown): number => {
+        const s = String(v ?? '').trim();
+        const m = s.match(/(-?\d+(?:\.\d+)?)\s*(万|千|w|k)?/i);
+        if (!m) return -1;
+        let num = Number(m[1]);
+        const unit = (m[2] || '').toLowerCase();
+        if (unit === '万' || unit === 'w') num *= 10_000;
+        else if (unit === '千' || unit === 'k') num *= 1_000;
+        return Number.isFinite(num) ? num : -1;
+      };
+
       return {
         title: col.label,
         dataIndex: col.key,
-        width: 220,
+        width: isDateCol ? 172 : isNumericCol ? 110 : 220,
         ellipsis: false,
+        ...(isDateCol
+          ? {
+              sorter: (a?: Record<string, string>, b?: Record<string, string>) =>
+                String(a?.[col.key] ?? '').localeCompare(String(b?.[col.key] ?? '')),
+            }
+          : isNumericCol
+            ? {
+                sorter: (a?: Record<string, string>, b?: Record<string, string>) =>
+                  parseNumeric(a?.[col.key]) - parseNumeric(b?.[col.key]),
+              }
+            : {}),
         render: (val: string) => {
           const text = String(val ?? '');
           if (!text) {
             return <span className="text-[rgba(28,31,35,0.3)]">-</span>;
+          }
+          if (isDateCol) {
+            return (
+              <div
+                onClick={() => onCopyText(text, col.label)}
+                title={`${text}\n点击复制`}
+                className="font-mono-code text-[12.5px] text-[rgba(28,31,35,0.84)] whitespace-nowrap cursor-pointer hover:text-[#0064fa] transition-colors"
+              >
+                {text}
+              </div>
+            );
           }
           if (/^https?:\/\/\S+$/i.test(text.trim())) {
             return (

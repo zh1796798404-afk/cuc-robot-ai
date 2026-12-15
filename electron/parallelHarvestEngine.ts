@@ -20,6 +20,12 @@ import type {
 } from '@shared/types';
 import { deriveUrlPattern, findMatchingPlugins } from '@shared/pluginSchema';
 import {
+  isDateColumnDef,
+  normalizeDateTime,
+  normalizeRowDateColumns,
+  pickHigherPrecisionDate,
+} from '@shared/dateNormalizer';
+import {
   callHarnessStep,
   toImageDataUrl,
   type HarnessMessage,
@@ -140,19 +146,23 @@ function mergeDetailIntoRow(
   explicitAuthor = false
 ): void {
   if (detailRes.publishedAt) {
-    const existingDateCol = columns.find((c) => DATE_COL_RE.test(`${c.key} ${c.label}`));
+    const existingDateCol = columns.find((c) => isDateColumnDef(c) || DATE_COL_RE.test(`${c.key} ${c.label}`));
     const targetKey = existingDateCol?.key || 'publishedAt';
     if (!existingDateCol) {
       ensureCol(columns, 'publishedAt', '发布时间', ['summary', 'content', 'comments']);
     }
     const existing = String(row[targetKey] || '').trim();
-    const detailHasClock = /\d{1,2}:\d{2}/.test(detailRes.publishedAt);
-    const existingHasClock = /\d{1,2}:\d{2}/.test(existing);
-    if (!existing || explicitDate || (detailHasClock && !existingHasClock)) {
-      row[targetKey] = detailRes.publishedAt;
+    const linkCol = columns.find((c) => /^(url|link|href|detailurl)$/i.test(c.key));
+    const best = pickHigherPrecisionDate({
+      existing,
+      incoming: detailRes.publishedAt,
+      url: linkCol ? row[linkCol.key] : undefined,
+    });
+    if (best.formatted) {
+      row[targetKey] = best.formatted;
     }
   } else if (explicitDate) {
-    const existingDateCol = columns.find((c) => DATE_COL_RE.test(`${c.key} ${c.label}`));
+    const existingDateCol = columns.find((c) => isDateColumnDef(c) || DATE_COL_RE.test(`${c.key} ${c.label}`));
     if (!existingDateCol) {
       ensureCol(columns, 'publishedAt', '发布时间', ['summary', 'content', 'comments']);
     }
@@ -903,7 +913,7 @@ async function runWorkerAiAgentLoop(params: {
 
 核心工作法则：
 1. **遇到任何登录页、扫码弹窗、访客验证页、人机滑块/验证码**：立刻调用 \`ask_human(reason)\` 弹窗让用户操作，完成后再 \`take_snapshot\` 继续，**绝不空手返回 0 条**！
-2. **需要搜索关键词/切频道/点「资讯」等 Tab 时**：用 \`type_text\` 输入关键词并提交、用 \`click_element\` 点按钮，然后 \`take_snapshot\` 确认进入目标结果页再提取。
+2. **需要搜索关键词/切频道/点「资讯」等 Tab 时**：**优先直接在当前页面搜索框用 \`type_text\` 真实输入并回车搜索**（严禁凭空猜拼 \`/search/关键词\` 网址直跳——快手/小红书/知乎等现代 SPA 站直跳拼出来的搜索 URL 经常返回「服务器出错」或空结果！），再用 \`click_element\` 点目标 Tab，然后 \`take_snapshot\` 确认进入目标结果页再提取。
 3. **严格遵守条数与防覆盖铁律**：
    - 调用 \`extract_list\` 时传 \`max_items: ${maxItemsLimit}\`（注意「热门评论取 top3」是评论条数，**不是**帖子条数！帖子条数必须按 ${maxItemsLimit} 条采集！）。
    - 若用户要求采集多条列表并已调用 \`extract_list\`，**严禁再调用 \`extract_single_article\`**（会覆盖列表！）；需要正文或评论请一律调用 \`batch_extract_details\`！
@@ -1931,6 +1941,114 @@ export async function runParallelHarvestBatch(
               if (maxItemsLimit > 0 && rows.length > maxItemsLimit) {
                 rows = rows.slice(0, maxItemsLimit);
               }
+              progress.rowCount = rows.length;
+
+              if (wantDetail && rows.length > 0 && !checkAborted()) {
+                const linkKey = detectLinkFieldKey(
+                  columns,
+                  rows,
+                  detailRule?.linkFieldKey,
+                  startUrl
+                );
+                if (linkKey) {
+                  const detailTotal = Math.min(
+                    rows.length,
+                    detailRule?.maxItems || maxItemsLimit || 10
+                  );
+                  const wantComments = Boolean(detailRule?.extract?.comments?.enabled);
+                  const wantSum = Boolean(
+                    detailRule?.wantSummary || detailRule?.extract?.summarySelector
+                  );
+                  const tryL1Detail = !wantComments && plugin.execution?.detailTier === 'http_fast';
+                  let doneDetails = 0;
+
+                  for (let i = 0; i < detailTotal; i += 1) {
+                    if (checkAborted()) break;
+                    const row = rows[i];
+                    const rawDetailUrl = normalizeTargetUrl(row[linkKey] || '');
+                    if (!rawDetailUrl) continue;
+                    progress.stage = `Chrome 抓取正文 ${i + 1}/${detailTotal}`;
+                    emitProgress();
+
+                    let resolvedDetailUrl = rawDetailUrl;
+                    let filledViaL1 = false;
+                    if (tryL1Detail) {
+                      const dFetch = await fetchHtmlWithSession(rawDetailUrl, 10_000);
+                      if (dFetch.finalUrl && dFetch.finalUrl !== rawDetailUrl && !/\/(sorry|captcha|login|signin)\b/i.test(dFetch.finalUrl)) {
+                        resolvedDetailUrl = dFetch.finalUrl;
+                        if (/(?:google\.[^/]+\/(?:goto|url)\b|baidu\.com\/link\b|bing\.com\/ck\/a\b)/i.test(rawDetailUrl)) {
+                          row[linkKey] = resolvedDetailUrl;
+                        }
+                      }
+                      if (dFetch.ok && dFetch.html) {
+                        const dRes = extractDetailFromHtml(
+                          dFetch.html,
+                          resolvedDetailUrl,
+                          detailRule?.extract,
+                          wantSum
+                        );
+                        if (dRes.plainLength >= 120) {
+                          mergeDetailIntoRow(
+                            columns,
+                            row,
+                            {
+                              publishedAt: dRes.publishedAt,
+                              author: dRes.author,
+                              summary: dRes.summary,
+                              markdown: dRes.markdown,
+                            },
+                            wantSum,
+                            false,
+                            Boolean(detailRule?.extract?.dateSelector),
+                            Boolean(detailRule?.extract?.authorSelector)
+                          );
+                          doneDetails += 1;
+                          filledViaL1 = true;
+                        }
+                      }
+                    }
+
+                    if (!filledViaL1 && !checkAborted()) {
+                      try {
+                        await options.chromeBridge.call(
+                          'navigate',
+                          { tabId: chromeTabId, url: resolvedDetailUrl, timeoutMs: 14_000 },
+                          19_000
+                        );
+                        const dRes = await options.chromeBridge.call<ArticleResult & { commentsText?: string }>(
+                          'extract_detail_article',
+                          {
+                            tabId: chromeTabId,
+                            rule: detailRule?.extract || {},
+                            wantSummary: wantSum,
+                            wantComments,
+                          },
+                          25_000
+                        );
+                        mergeDetailIntoRow(
+                          columns,
+                          row,
+                          {
+                            publishedAt: dRes?.publishedAt,
+                            author: dRes?.author,
+                            summary: dRes?.summary,
+                            markdown: dRes?.markdown || '',
+                            commentsText: dRes?.commentsText,
+                          },
+                          wantSum,
+                          wantComments,
+                          Boolean(detailRule?.extract?.dateSelector),
+                          Boolean(detailRule?.extract?.authorSelector)
+                        );
+                        if (dRes?.markdown) doneDetails += 1;
+                      } catch {
+                        // Skip single failed detail page cleanly
+                      }
+                    }
+                  }
+                  progress.detailCount = doneDetails;
+                }
+              }
             }
             progress.rowCount = rows.length;
           } else {
@@ -2166,6 +2284,19 @@ export async function runParallelHarvestBatch(
         tokenUsage = aiResult.tokenUsage;
         progress.detailCount = aiResult.detailCount;
         aiFailHint = aiResult.aiSummaryNote;
+      }
+
+      // Normalize all published date columns uniformly (YYYY-MM-DD HH:mm:ss -> HH:mm -> YYYY-MM-DD -> YYYY-MM -> YYYY)
+      normalizeRowDateColumns(
+        columns,
+        rows,
+        detectLinkFieldKey(columns, rows, detailRule?.linkFieldKey, targetUrl)
+      );
+      if (article?.publishedAt) {
+        article = {
+          ...article,
+          publishedAt: normalizeDateTime(article.publishedAt).formatted || article.publishedAt,
+        };
       }
 
       // Always recompute truthful detailCount directly from final saved rows!

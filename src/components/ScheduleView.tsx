@@ -177,10 +177,53 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({
     }));
   };
 
+  const deriveSmartLabelFromUrl = (rawUrl: string): string | null => {
+    const trimmed = rawUrl.trim();
+    if (!trimmed) return null;
+    try {
+      const normalized = /^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
+      const host = new URL(normalized).hostname.replace(/^www\./i, '').toLowerCase();
+      const map: Array<[RegExp, string]> = [
+        [/baidu\.com$/, '百度'],
+        [/xiaohongshu\.com$/, '小红书'],
+        [/zhihu\.com$/, '知乎'],
+        [/weibo\.com$|weibo\.cn$/, '微博'],
+        [/kuaishou\.com$/, '快手'],
+        [/douyin\.com$/, '抖音'],
+        [/bilibili\.com$/, 'B站'],
+        [/google\./, 'Google 新闻'],
+        [/reuters\.com$/, '路透社'],
+        [/zaobao\.com/, '联合早报'],
+        [/thepaper\.cn$/, '澎湃新闻'],
+        [/voachinese\.com$/, 'VOA 中文'],
+        [/bbc\.com$|bbc\.co\.uk$/, 'BBC'],
+        [/news\.ycombinator\.com$/, 'Hacker News'],
+      ];
+      for (const [re, name] of map) {
+        if (re.test(host)) return name;
+      }
+      return host.split('.')[0] ? host : null;
+    } catch {
+      return null;
+    }
+  };
+
   const updateTarget = (id: string, patch: Partial<ScheduleTarget>) => {
     setDraft((prev) => ({
       ...prev,
-      targets: prev.targets.map((t) => (t.id === id ? { ...t, ...patch } : t)),
+      targets: prev.targets.map((t) => {
+        if (t.id !== id) return t;
+        const next: ScheduleTarget = { ...t, ...patch };
+        if (
+          typeof patch.url === 'string' &&
+          patch.label === undefined &&
+          (!t.label.trim() || /^网页目标\s*\d+$/.test(t.label.trim()))
+        ) {
+          const smart = deriveSmartLabelFromUrl(patch.url);
+          if (smart) next.label = smart;
+        }
+        return next;
+      }),
     }));
   };
 
@@ -644,6 +687,7 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({
       {/* Create / Edit Schedule & Parallel Task Modal */}
       <Modal
         visible={modalOpen}
+        motion={false}
         title={draft.id ? '编辑定时/并行采集任务' : '新建定时与多标签页并行任务'}
         width={640}
         centered

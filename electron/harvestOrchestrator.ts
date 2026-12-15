@@ -20,6 +20,12 @@ import type {
 } from '@shared/types';
 import { IPC_CHANNELS } from '@shared/ipc';
 import { deriveUrlPattern, validatePluginPackage } from '@shared/pluginSchema';
+import {
+  isDateColumnDef,
+  normalizeDateTime,
+  normalizeRowDateColumns,
+  pickHigherPrecisionDate,
+} from '@shared/dateNormalizer';
 import { BrowserEngine, normalizeTargetUrl } from './browserEngine';
 import { applyRowFilters } from './rowFilter';
 import {
@@ -1014,7 +1020,7 @@ export class HarvestOrchestrator {
         {
           title: article.title,
           author: article.author || '',
-          publishedAt: article.publishedAt || '',
+          publishedAt: normalizeDateTime(article.publishedAt).formatted || article.publishedAt || '',
           url: article.url,
           summary: article.summary || '',
         },
@@ -1193,6 +1199,11 @@ export class HarvestOrchestrator {
       if (this.isRunCancelled(runId) || !this.state || this.state.runId !== runId) return;
 
       if (fastRes.ok) {
+        normalizeRowDateColumns(
+          fastRes.columns,
+          fastRes.rows,
+          detectLinkFieldKey(fastRes.columns, fastRes.rows, plugin.detail?.linkFieldKey, fastRes.finalUrl || l1StartUrl)
+        );
         this.state.pageType = fastRes.pageType;
         this.state.columns = fastRes.columns;
         this.state.rows = fastRes.rows;
@@ -1477,6 +1488,12 @@ export class HarvestOrchestrator {
         );
       }
 
+      normalizeRowDateColumns(
+        this.state.columns,
+        this.state.rows,
+        detectLinkFieldKey(this.state.columns, this.state.rows, plugin.detail?.linkFieldKey, targetUrl)
+      );
+
       // Two-level detail enrichment (strictly 0-token in plugin mode, respects detailTier!)
       if (options.fetchDetail && this.state.rows.length > 0) {
         effectiveDetailRule =
@@ -1701,7 +1718,7 @@ export class HarvestOrchestrator {
           {
             title: article.title,
             author: article.author || '',
-            publishedAt: article.publishedAt || '',
+            publishedAt: normalizeDateTime(article.publishedAt).formatted || article.publishedAt || '',
             url: article.url,
             summary: article.summary || '',
           },
@@ -1951,17 +1968,40 @@ export class HarvestOrchestrator {
       }
       if (dateCol && detailRes.publishedAt) {
         const existingDate = (updatedRow[dateCol.key] || '').trim();
-        const detailHasClock = /\d{1,2}:\d{2}/.test(detailRes.publishedAt);
-        const existingHasClock = /\d{1,2}:\d{2}/.test(existingDate);
-        const detailHasFullYear = /(?:19|20)\d{2}/.test(detailRes.publishedAt);
-        const existingHasFullYear = /(?:19|20)\d{2}/.test(existingDate);
-        const isMorePrecise =
-          !existingDate ||
-          Boolean(activeExtract.dateSelector) ||
-          (detailHasClock && !existingHasClock) ||
-          (detailHasFullYear && !existingHasFullYear);
-        if (isMorePrecise) {
-          updatedRow[dateCol.key] = detailRes.publishedAt;
+        const rowLinkCol = this.state.columns.find((c) => /^(url|link|href|detailurl)$/i.test(c.key));
+        const rowUrl = rowLinkCol ? updatedRow[rowLinkCol.key] : undefined;
+        const best = pickHigherPrecisionDate({
+          existing: existingDate,
+          incoming: detailRes.publishedAt,
+          url: rowUrl,
+        });
+        if (best.formatted) {
+          updatedRow[dateCol.key] = best.formatted;
+        }
+      } else if (dateCol) {
+        const existingDate = (updatedRow[dateCol.key] || '').trim();
+        if (existingDate) {
+          const rowLinkCol = this.state.columns.find((c) => /^(url|link|href|detailurl)$/i.test(c.key));
+          const best = pickHigherPrecisionDate({
+            existing: existingDate,
+            url: rowLinkCol ? updatedRow[rowLinkCol.key] : undefined,
+          });
+          if (best.formatted && best.precision > 0) {
+            updatedRow[dateCol.key] = best.formatted;
+          }
+        }
+      }
+    } else {
+      // Even when detail page had no explicit date, normalize existing list-page date column uniformly!
+      const dateCol = this.state.columns.find(isDateColumnDef);
+      if (dateCol && updatedRow[dateCol.key]) {
+        const rowLinkCol = this.state.columns.find((c) => /^(url|link|href|detailurl)$/i.test(c.key));
+        const best = pickHigherPrecisionDate({
+          existing: updatedRow[dateCol.key],
+          url: rowLinkCol ? updatedRow[rowLinkCol.key] : undefined,
+        });
+        if (best.formatted && best.precision > 0) {
+          updatedRow[dateCol.key] = best.formatted;
         }
       }
     }
@@ -2724,6 +2764,12 @@ export class HarvestOrchestrator {
       this.resolvedListUrlByRun.set(runId, landedListUrl);
     }
 
+    normalizeRowDateColumns(
+      firstRes.columns,
+      filteredRows,
+      detectLinkFieldKey(firstRes.columns, filteredRows, undefined, landedListUrl)
+    );
+
     const draftPlugin = this.buildDraftPlugin({
       siteTitle: params.siteTitle || this.browserEngine.getCurrentTitle() || '网页采集',
       summary: params.summary || `针对 ${deriveUrlPattern(targetUrl)} 的零 Token 采集插件`,
@@ -2821,7 +2867,7 @@ export class HarvestOrchestrator {
     const rows: Record<string, string>[] = [
       {
         title: article.title,
-        publishedAt: article.publishedAt || '',
+        publishedAt: normalizeDateTime(article.publishedAt).formatted || article.publishedAt || '',
         author: article.author || '',
         summary: article.summary || '',
         content: article.markdown,
@@ -2847,6 +2893,7 @@ export class HarvestOrchestrator {
             detailRes.usedCommentScrollSelector,
         }
       : undefined;
+
     const draftPlugin = this.buildDraftPlugin({
       siteTitle: params.siteTitle || article.title,
       summary: article.summary || `文章详情采集插件`,
