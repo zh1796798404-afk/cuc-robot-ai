@@ -94,6 +94,8 @@ export const IPC_CHANNELS = {
   SCHEDULES_TOGGLE: 'schedules:toggle',
   SCHEDULES_RUN_NOW: 'schedules:runNow',
   SCHEDULES_STOP: 'schedules:stop',
+  SCHEDULES_TOGGLE_WORKER_WINDOW: 'schedules:toggleWorkerWindow',
+  SCHEDULES_RESUME_WORKER: 'schedules:resumeWorker',
   SCHEDULES_UPDATE_EVENT: 'schedules:updateEvent',
 } as const;
 
@@ -201,5 +203,11 @@ export interface HarvesterAPI {
   toggleSchedule: (taskId: string, enabled: boolean) => Promise<ScheduleTask[]>;
   runScheduleNow: (taskId: string) => Promise<ScheduleTask[]>;
   stopScheduleRun: (taskId: string) => Promise<ScheduleTask[]>;
+  toggleScheduleWorkerWindow: (
+    taskId: string,
+    targetId: string,
+    visible?: boolean
+  ) => Promise<ScheduleTask[]>;
+  resumeScheduleWorker: (taskId: string, targetId: string) => Promise<ScheduleTask[]>;
   onSchedulesUpdate: (cb: (tasks: ScheduleTask[]) => void) => () => void;
 }

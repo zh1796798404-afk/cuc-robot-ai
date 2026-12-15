@@ -12,6 +12,7 @@ interface TopBarProps {
   pluginCount: number;
   scheduleCount?: number;
   scheduleRunning?: boolean;
+  scheduleNeedsHuman?: boolean;
   hasApiKey: boolean;
   engineMode: BrowserEngineMode;
   chromeConnected: boolean;
@@ -28,6 +29,7 @@ export const TopBar: React.FC<TopBarProps> = ({
   pluginCount,
   scheduleCount = 0,
   scheduleRunning = false,
+  scheduleNeedsHuman = false,
   hasApiKey,
   engineMode,
   chromeConnected,
@@ -85,9 +87,11 @@ export const TopBar: React.FC<TopBarProps> = ({
           </Radio>
           <Radio value="schedules">
             <span className="inline-flex items-center gap-1.5">
-              {scheduleRunning && (
+              {scheduleNeedsHuman ? (
+                <span className="h-1.5 w-1.5 rounded-full bg-[#fc8800] animate-pulse" />
+              ) : scheduleRunning ? (
                 <span className="h-1.5 w-1.5 rounded-full bg-[#3bb346] animate-pulse" />
-              )}
+              ) : null}
               <span>定时{scheduleCount > 0 ? ` (${scheduleCount})` : ''}</span>
             </span>
           </Radio>

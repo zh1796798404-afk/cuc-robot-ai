@@ -341,6 +341,16 @@ function registerIpcHandlers(): void {
   ipcMain.handle(IPC_CHANNELS.SCHEDULES_STOP, (_event, taskId: string) =>
     schedulerService.stopTaskRun(taskId)
   );
+  ipcMain.handle(
+    IPC_CHANNELS.SCHEDULES_TOGGLE_WORKER_WINDOW,
+    (_event, taskId: string, targetId: string, visible?: boolean) =>
+      schedulerService.toggleWorkerWindow(taskId, targetId, visible)
+  );
+  ipcMain.handle(
+    IPC_CHANNELS.SCHEDULES_RESUME_WORKER,
+    (_event, taskId: string, targetId: string) =>
+      schedulerService.resumeWorker(taskId, targetId)
+  );
 }
 
 function setupApplicationMenu(): void {

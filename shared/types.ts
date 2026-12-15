@@ -408,8 +408,11 @@ export interface ScheduleWorkerProgress {
   label: string;
   url: string;
   tabLabel: string;
-  status: 'queued' | 'running' | 'completed' | 'failed';
+  status: 'queued' | 'running' | 'paused_human' | 'completed' | 'failed';
   stage: string;
+  humanReason?: string;
+  hasWindow?: boolean;
+  windowVisible?: boolean;
   rowCount: number;
   detailCount: number;
   tokenUsed: number;

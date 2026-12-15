@@ -22,11 +22,14 @@ import {
   IconClock,
   IconDelete,
   IconEdit2Stroked,
+  IconEyeClosedSolid,
+  IconEyeOpenedStroked,
   IconGlobeStroke,
   IconListView,
   IconPlay,
   IconPlus,
   IconStop,
+  IconUserStroked,
 } from '@douyinfe/semi-icons';
 import type {
   ScheduleFrequency,
@@ -46,6 +49,8 @@ interface ScheduleViewProps {
   onToggleTask: (taskId: string, enabled: boolean) => Promise<void>;
   onRunTaskNow: (taskId: string) => Promise<void>;
   onStopTaskRun: (taskId: string) => Promise<void>;
+  onToggleWorkerWindow?: (taskId: string, targetId: string, visible?: boolean) => Promise<void>;
+  onResumeWorker?: (taskId: string, targetId: string) => Promise<void>;
   onOpenResultRun: (runId: string) => void;
 }
 
@@ -113,6 +118,8 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({
   onToggleTask,
   onRunTaskNow,
   onStopTaskRun,
+  onToggleWorkerWindow,
+  onResumeWorker,
   onOpenResultRun,
 }) => {
   const [draft, setDraft] = useState<ScheduleTask>(createEmptyTask);
@@ -421,71 +428,177 @@ export const ScheduleView: React.FC<ScheduleViewProps> = ({
                   {/* Live Multi-Tab Worker Monitor Grid */}
                   {workers.length > 0 && (
                     <div
-                      className="mt-3 pt-3 grid grid-cols-1 xl:grid-cols-2 gap-2"
+                      className="mt-3 pt-3 grid grid-cols-1 xl:grid-cols-2 gap-2.5"
                       style={{
                         borderTop: '1px solid var(--semi-color-border, rgba(28,31,35,0.08))',
                       }}
                     >
-                      {workers.map((w) => (
-                        <div
-                          key={w.targetId}
-                          onClick={() => {
-                            if (w.runId) onOpenResultRun(w.runId);
-                          }}
-                          className={`rounded-[6px] px-3 py-2 flex items-center justify-between gap-2 transition-colors ${
-                            w.runId
-                              ? 'bg-[#f8faff] hover:bg-[#edf3ff] cursor-pointer'
-                              : 'bg-[#fafafa]'
-                          }`}
-                          style={{
-                            border: '1px solid var(--semi-color-border, rgba(28,31,35,0.08))',
-                          }}
-                        >
-                          <div className="min-w-0 flex items-center gap-2">
-                            {w.status === 'running' ? (
-                              <Spin size="small" />
-                            ) : w.status === 'completed' ? (
-                              <IconCheckCircleStroked
-                                size="small"
-                                style={{ color: '#3bb346', flexShrink: 0 }}
-                              />
-                            ) : w.status === 'failed' ? (
-                              <IconAlertTriangle
-                                size="small"
-                                style={{ color: '#f93920', flexShrink: 0 }}
-                              />
-                            ) : (
-                              <span className="h-2 w-2 rounded-full bg-[rgba(28,31,35,0.22)] shrink-0" />
-                            )}
-                            <div className="min-w-0">
-                              <div className="flex items-center gap-1.5">
-                                <span className="text-[11px] font-mono-code text-[#0064fa] shrink-0">
-                                  {w.tabLabel}
-                                </span>
-                                <span className="text-[12.5px] font-medium text-[#1c1f23] truncate">
-                                  {w.label}
-                                </span>
+                      {workers.map((w) => {
+                        const isPaused = w.status === 'paused_human';
+                        const isFailed = w.status === 'failed';
+                        const isDone = w.status === 'completed' && Boolean(w.runId);
+                        return (
+                          <div
+                            key={w.targetId}
+                            onClick={() => {
+                              if (isDone && w.runId) onOpenResultRun(w.runId);
+                            }}
+                            className={`rounded-[7px] px-3 py-2.5 flex flex-col gap-2 transition-colors ${
+                              isPaused
+                                ? 'bg-[#fff9eb]'
+                                : isFailed
+                                  ? 'bg-[#fff5f5]'
+                                  : isDone
+                                    ? 'bg-[#f8faff] hover:bg-[#edf3ff] cursor-pointer'
+                                    : 'bg-[#fafafa]'
+                            }`}
+                            style={{
+                              border: isPaused
+                                ? '1px solid rgba(252, 136, 0, 0.45)'
+                                : isFailed
+                                  ? '1px solid rgba(249, 57, 32, 0.28)'
+                                  : '1px solid var(--semi-color-border, rgba(28,31,35,0.08))',
+                            }}
+                          >
+                            <div className="flex items-start justify-between gap-2">
+                              <div className="min-w-0 flex items-start gap-2">
+                                <div className="mt-0.5 shrink-0">
+                                  {w.status === 'running' ? (
+                                    <Spin size="small" />
+                                  ) : isPaused ? (
+                                    <IconUserStroked
+                                      size="small"
+                                      style={{ color: '#fc8800' }}
+                                    />
+                                  ) : w.status === 'completed' ? (
+                                    <IconCheckCircleStroked
+                                      size="small"
+                                      style={{ color: '#3bb346' }}
+                                    />
+                                  ) : isFailed ? (
+                                    <IconAlertTriangle
+                                      size="small"
+                                      style={{ color: '#f93920' }}
+                                    />
+                                  ) : (
+                                    <span className="inline-block h-2 w-2 rounded-full bg-[rgba(28,31,35,0.22)]" />
+                                  )}
+                                </div>
+                                <div className="min-w-0">
+                                  <div className="flex items-center gap-1.5 flex-wrap">
+                                    <span className="text-[11px] font-mono-code text-[#0064fa] shrink-0">
+                                      {w.tabLabel}
+                                    </span>
+                                    <span className="text-[12.5px] font-medium text-[#1c1f23] truncate">
+                                      {w.label}
+                                    </span>
+                                    {isPaused && (
+                                      <Tag size="small" color="amber" type="solid">
+                                        待扫码 / 验证
+                                      </Tag>
+                                    )}
+                                  </div>
+                                  <div
+                                    className={`mt-0.5 text-[11.5px] leading-[1.45] break-words ${
+                                      isFailed
+                                        ? 'text-[#d93025]'
+                                        : isPaused
+                                          ? 'text-[#b25e00]'
+                                          : 'text-[rgba(28,31,35,0.58)]'
+                                    }`}
+                                  >
+                                    {isPaused ? w.humanReason || w.stage : w.stage}
+                                  </div>
+                                </div>
                               </div>
-                              <div className="text-[11.5px] text-[rgba(28,31,35,0.54)] truncate">
-                                {w.stage}
+
+                              <div
+                                className="shrink-0 flex items-center gap-1.5"
+                                onClick={(e) => e.stopPropagation()}
+                              >
+                                {w.hasWindow && onToggleWorkerWindow && !isPaused && (
+                                  <Tooltip
+                                    content={w.windowVisible ? '隐藏该标签页窗口' : '弹出实时查看该标签页浏览器画面'}
+                                    position="top"
+                                  >
+                                    <Button
+                                      size="small"
+                                      theme="light"
+                                      type="tertiary"
+                                      icon={
+                                        w.windowVisible ? (
+                                          <IconEyeClosedSolid size="extra-small" />
+                                        ) : (
+                                          <IconEyeOpenedStroked size="extra-small" />
+                                        )
+                                      }
+                                      onClick={() =>
+                                        void onToggleWorkerWindow(
+                                          task.id,
+                                          w.targetId,
+                                          !w.windowVisible
+                                        )
+                                      }
+                                    >
+                                      {w.windowVisible ? '隐藏窗口' : '查看窗口'}
+                                    </Button>
+                                  </Tooltip>
+                                )}
+
+                                {isDone && (
+                                  <div className="text-right">
+                                    <div className="text-[11.5px] font-medium text-[#0064fa]">
+                                      查看 ({w.rowCount} 条)
+                                    </div>
+                                    {w.elapsedMs > 0 && (
+                                      <div className="text-[10.5px] font-mono-code text-[rgba(28,31,35,0.44)]">
+                                        {(w.elapsedMs / 1000).toFixed(1)}s
+                                      </div>
+                                    )}
+                                  </div>
+                                )}
+
+                                {isFailed && w.elapsedMs > 0 && (
+                                  <div className="text-[10.5px] font-mono-code text-[rgba(28,31,35,0.44)]">
+                                    {(w.elapsedMs / 1000).toFixed(1)}s
+                                  </div>
+                                )}
                               </div>
                             </div>
-                          </div>
 
-                          <div className="shrink-0 text-right">
-                            {w.status === 'completed' && (
-                              <div className="text-[11.5px] font-medium text-[#0064fa]">
-                                查看 ({w.rowCount} 条)
-                              </div>
-                            )}
-                            {w.elapsedMs > 0 && (
-                              <div className="text-[10.5px] font-mono-code text-[rgba(28,31,35,0.44)]">
-                                {(w.elapsedMs / 1000).toFixed(1)}s
+                            {isPaused && (
+                              <div
+                                className="flex items-center justify-end gap-2 pt-1"
+                                onClick={(e) => e.stopPropagation()}
+                              >
+                                {w.hasWindow && onToggleWorkerWindow && (
+                                  <Button
+                                    size="small"
+                                    theme="light"
+                                    type="tertiary"
+                                    icon={<IconEyeOpenedStroked size="small" />}
+                                    onClick={() =>
+                                      void onToggleWorkerWindow(task.id, w.targetId, true)
+                                    }
+                                  >
+                                    置前查看窗口
+                                  </Button>
+                                )}
+                                {onResumeWorker && (
+                                  <Button
+                                    size="small"
+                                    theme="solid"
+                                    type="warning"
+                                    onClick={() => void onResumeWorker(task.id, w.targetId)}
+                                  >
+                                    我已完成，继续采集
+                                  </Button>
+                                )}
                               </div>
                             )}
                           </div>
-                        </div>
-                      ))}
+                        );
+                      })}
                     </div>
                   )}
                 </Card>

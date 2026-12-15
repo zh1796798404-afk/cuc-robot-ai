@@ -180,6 +180,10 @@ const api: HarvesterAPI = {
     ipcRenderer.invoke(IPC_CHANNELS.SCHEDULES_TOGGLE, taskId, enabled),
   runScheduleNow: (taskId: string) => ipcRenderer.invoke(IPC_CHANNELS.SCHEDULES_RUN_NOW, taskId),
   stopScheduleRun: (taskId: string) => ipcRenderer.invoke(IPC_CHANNELS.SCHEDULES_STOP, taskId),
+  toggleScheduleWorkerWindow: (taskId: string, targetId: string, visible?: boolean) =>
+    ipcRenderer.invoke(IPC_CHANNELS.SCHEDULES_TOGGLE_WORKER_WINDOW, taskId, targetId, visible),
+  resumeScheduleWorker: (taskId: string, targetId: string) =>
+    ipcRenderer.invoke(IPC_CHANNELS.SCHEDULES_RESUME_WORKER, taskId, targetId),
   onSchedulesUpdate: (cb: (tasks: ScheduleTask[]) => void) => {
     const listener = (_event: Electron.IpcRendererEvent, tasks: ScheduleTask[]) => cb(tasks);
     ipcRenderer.on(IPC_CHANNELS.SCHEDULES_UPDATE_EVENT, listener);

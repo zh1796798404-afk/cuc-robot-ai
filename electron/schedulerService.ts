@@ -9,7 +9,7 @@ import type {
 } from '@shared/types';
 import { IPC_CHANNELS } from '@shared/ipc';
 import type { ChromeBridgeServer } from './chromeBridgeServer';
-import { runParallelHarvestBatch } from './parallelHarvestEngine';
+import { runParallelHarvestBatch, type WorkerRuntimeHandle } from './parallelHarvestEngine';
 import { localStore } from './store';
 
 function parseHHMM(hhmm?: string): { hour: number; minute: number } {
@@ -70,6 +70,7 @@ export class SchedulerService {
   private tickTimer: ReturnType<typeof setInterval> | null = null;
   private readonly activeAbortControllers = new Map<string, AbortController>();
   private readonly liveWorkers = new Map<string, ScheduleWorkerProgress[]>();
+  private readonly workerHandles = new Map<string, WorkerRuntimeHandle>();
 
   constructor(private readonly chromeBridge: ChromeBridgeServer) {}
 
@@ -230,6 +231,27 @@ export class SchedulerService {
     return this.getSnapshot();
   }
 
+  toggleWorkerWindow(taskId: string, targetId: string, visible?: boolean): ScheduleTask[] {
+    const handle = this.workerHandles.get(`${taskId}:${targetId}`);
+    if (handle) {
+      const shouldShow = visible !== undefined ? visible : !handle.isVisible();
+      if (shouldShow) {
+        handle.showWindow();
+      } else {
+        handle.hideWindow();
+      }
+    }
+    return this.getSnapshot();
+  }
+
+  resumeWorker(taskId: string, targetId: string): ScheduleTask[] {
+    const handle = this.workerHandles.get(`${taskId}:${targetId}`);
+    if (handle) {
+      handle.resumeHuman();
+    }
+    return this.getSnapshot();
+  }
+
   async runTaskNow(taskId: string): Promise<ScheduleTask[]> {
     this.ensureInitialized();
     const task = this.tasks.find((t) => t.id === taskId);
@@ -307,6 +329,14 @@ export class SchedulerService {
         concurrency: task.concurrency,
         chromeBridge: this.chromeBridge,
         signal: ctrl.signal,
+        onRegisterHandle: (targetId, handle) => {
+          const key = `${task.id}:${targetId}`;
+          if (handle) {
+            this.workerHandles.set(key, handle);
+          } else {
+            this.workerHandles.delete(key);
+          }
+        },
         onProgress: (workers) => {
           this.liveWorkers.set(task.id, workers);
           if (this.win && !this.win.isDestroyed()) {

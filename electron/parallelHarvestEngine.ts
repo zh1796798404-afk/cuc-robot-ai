@@ -1,20 +1,34 @@
-import { BrowserWindow } from 'electron';
+import { BrowserWindow, Notification } from 'electron';
 import crypto from 'node:crypto';
 import type {
+  AppSettings,
   ArticleResult,
   ColumnDef,
   HarvestHistoryItem,
   ParallelBatchResult,
   PluginDetailRule,
   PluginExtractRule,
+  PluginFieldRule,
+  PluginPaginationRule,
+  PluginPreAction,
+  PluginRowFilter,
   ScheduleTarget,
   ScheduleWorkerProgress,
   TokenUsage,
   WebHarvesterPlugin,
 } from '@shared/types';
 import { deriveUrlPattern, findMatchingPlugins } from '@shared/pluginSchema';
-import { analyzeAndPlanExtraction } from './aiClient';
-import { BrowserEngine, normalizeTargetUrl } from './browserEngine';
+import {
+  callHarnessStep,
+  toImageDataUrl,
+  type HarnessMessage,
+  type HarnessToolDefinition,
+} from './aiClient';
+import {
+  BrowserEngine,
+  formatLocalDateYMD,
+  normalizeTargetUrl,
+} from './browserEngine';
 import type { ChromeBridgeServer } from './chromeBridgeServer';
 import {
   extractDetailFromHtml,
@@ -27,6 +41,36 @@ import { localStore } from './store';
 
 const DATE_COL_RE = /时间|日期|发布|date|time|publish/i;
 const AUTHOR_COL_RE = /作者|来源|发布者|author|byline|source/i;
+const LOGIN_URL_RE = /(?:newlogin|passport\.weibo|visitor\.passport|\/login\b|\/signin\b|\/passport\b|captcha|verify)/i;
+
+function addUsage(a: TokenUsage, b: TokenUsage): TokenUsage {
+  return {
+    promptTokens: a.promptTokens + (b.promptTokens || 0),
+    completionTokens: a.completionTokens + (b.completionTokens || 0),
+    totalTokens: a.totalTokens + (b.totalTokens || 0),
+    aiCalls: a.aiCalls + (b.aiCalls || 0),
+  };
+}
+
+function safeJsonParse(raw: string): Record<string, unknown> {
+  if (!raw || !raw.trim()) return {};
+  try {
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' ? (parsed as Record<string, unknown>) : {};
+  } catch {
+    return {};
+  }
+}
+
+function extractRequestedCountFromPrompt(prompt?: string): number | undefined {
+  if (!prompt) return undefined;
+  const m = prompt.match(/(?:前|采集|抓取|获取|最多|共|条数|top\s*)[约大概]?\s*(\d{1,3})\s*(?:条|篇|个|项|则|条微博|条帖子)?/i);
+  if (m?.[1]) {
+    const n = Number(m[1]);
+    if (Number.isFinite(n) && n >= 1 && n <= 200) return Math.floor(n);
+  }
+  return undefined;
+}
 
 function ensureCol(
   columns: ColumnDef[],
@@ -112,25 +156,101 @@ function mergeDetailIntoRow(
   }
 }
 
-function createIsolatedWorkerTab(): { win: BrowserWindow; engine: BrowserEngine } {
+export interface WorkerRuntimeHandle {
+  showWindow: () => void;
+  hideWindow: () => void;
+  isVisible: () => boolean;
+  resumeHuman: () => void;
+}
+
+interface IsolatedWorkerTab {
+  win: BrowserWindow;
+  engine: BrowserEngine;
+  allowClose: boolean;
+  showWindow: (titleOverride?: string) => void;
+  hideWindow: () => void;
+  isVisible: () => boolean;
+}
+
+function createIsolatedWorkerTab(
+  title: string,
+  onVisibilityChanged?: (visible: boolean) => void
+): IsolatedWorkerTab {
   const win = new BrowserWindow({
     show: false,
-    width: 1280,
-    height: 900,
+    title: `cuc robot AI · ${title}`,
+    width: 1200,
+    height: 820,
+    minWidth: 800,
+    minHeight: 600,
+    backgroundColor: '#FFFFFF',
     webPreferences: {
       contextIsolation: true,
       nodeIntegration: false,
       sandbox: true,
     },
   });
+
   const engine = new BrowserEngine();
   engine.attach(win);
-  engine.setBounds({ x: 0, y: 0, width: 1280, height: 900 });
-  return { win, engine };
+
+  const syncFullBounds = () => {
+    if (win.isDestroyed()) return;
+    const [w, h] = win.getContentSize();
+    engine.setBounds({ x: 0, y: 0, width: Math.max(400, w), height: Math.max(300, h) });
+  };
+  syncFullBounds();
+  // Keep child WebContentsView visible inside this worker window so whenever win.show() is called
+  // (by user clicking "查看窗口" or auto-popping on QR/CAPTCHA), the live webpage renders immediately!
+  engine.setVisible(true);
+
+  const tab: IsolatedWorkerTab = {
+    win,
+    engine,
+    allowClose: false,
+    showWindow: (titleOverride?: string) => {
+      if (win.isDestroyed()) return;
+      if (titleOverride) {
+        win.setTitle(titleOverride);
+      }
+      syncFullBounds();
+      engine.setVisible(true);
+      if (win.isMinimized()) win.restore();
+      win.show();
+      win.focus();
+      onVisibilityChanged?.(true);
+    },
+    hideWindow: () => {
+      if (win.isDestroyed()) return;
+      win.hide();
+      onVisibilityChanged?.(false);
+    },
+    isVisible: () => !win.isDestroyed() && win.isVisible(),
+  };
+
+  win.on('resize', syncFullBounds);
+  win.on('show', () => {
+    syncFullBounds();
+    onVisibilityChanged?.(true);
+  });
+  win.on('hide', () => {
+    onVisibilityChanged?.(false);
+  });
+  // If user closes the preview window while worker is still running, hide instead of killing the worker!
+  win.on('close', (e) => {
+    if (!tab.allowClose) {
+      e.preventDefault();
+      win.hide();
+      onVisibilityChanged?.(false);
+    }
+  });
+
+  return tab;
 }
 
-function destroyIsolatedWorkerTab(tab: { win: BrowserWindow; engine: BrowserEngine } | null): void {
+function destroyIsolatedWorkerTab(tab: IsolatedWorkerTab | null): void {
   if (!tab) return;
+  tab.allowClose = true;
   try {
     tab.engine.destroy();
   } catch {
@@ -145,6 +265,900 @@ function destroyIsolatedWorkerTab(tab: { win: BrowserWindow; engine: BrowserEngi
   }
 }
 
+function detectLoginOrCaptchaObstacle(
+  url: string,
+  snap: {
+    candidateLists?: unknown[];
+    bodyTextSample?: string;
+    obstacleSignals?: {
+      hasPasswordInput?: boolean;
+      hasLoginModalText?: boolean;
+      hasCaptchaSignal?: boolean;
+      visibleTextLength?: number;
+      suspiciousKeywords?: string[];
+    };
+  }
+): string | null {
+  const sig = snap.obstacleSignals;
+  const listCount = snap.candidateLists?.length || 0;
+  const body = snap.bodyTextSample || '';
+  const visibleLen = sig?.visibleTextLength ?? body.length;
+
+  if (LOGIN_URL_RE.test(url)) {
+    if (/weibo\.com/i.test(url)) {
+      return '微博当前停留在登录/访客验证中转页，请在弹出的浏览器窗口中扫码登录或等待自动跳转后点击「我已完成，继续」';
+    }
+    return '页面跳转到登录或安全验证页，请在弹出的浏览器窗口中完成登录/验证后点击「我已完成，继续」';
+  }
+  if (sig?.hasCaptchaSignal) {
+    return '检测到人机验证/滑块拦截，请在弹出的浏览器窗口中完成验证后点击「我已完成，继续」';
+  }
+  if ((sig?.hasPasswordInput || sig?.hasLoginModalText) && (listCount === 0 || visibleLen < 380)) {
+    return '检测到登录/扫码拦截弹窗，请在弹出的浏览器窗口中登录后点击「我已完成，继续」';
+  }
+  if (/访客系统|新浪访客|请先登录|扫码登录|安全验证|拖动滑块/i.test(body.slice(0, 600)) && listCount === 0) {
+    return '页面需要扫码登录或安全验证，请在弹出的浏览器窗口中完成后点击「我已完成，继续」';
+  }
+  return null;
+}
+
+// ---------------------------------------------------------------------------
+// Multi-Step AI Agent Tools for Parallel Worker Tabs
+// ---------------------------------------------------------------------------
+const WORKER_AGENT_TOOLS: HarnessToolDefinition[] = [
+  {
+    type: 'function',
+    function: {
+      name: 'take_snapshot',
+      description:
+        '观察当前独立标签页中的网页结构，返回 URL、标题、可交互元素(uid)、列表候选 candidateLists、评论候选 commentsCandidate、前景弹窗与登录/验证信号，附带截图。',
+      parameters: {
+        type: 'object',
+        properties: {
+          include_screenshot: { type: 'boolean' },
+        },
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'navigate',
+      description: '在当前独立标签页打开指定网址。',
+      parameters: {
+        type: 'object',
+        properties: { url: { type: 'string' } },
+        required: ['url'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'click_element',
+      description: '点击页面上的频道、搜索按钮、展开按钮或任意元素（优先传 uid，也可传 text 或 selector）。',
+      parameters: {
+        type: 'object',
+        properties: {
+          uid: { type: 'string' },
+          text: { type: 'string' },
+          selector: { type: 'string' },
+        },
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'type_text',
+      description: '在搜索框或输入框中输入文本（可选自动回车提交）。',
+      parameters: {
+        type: 'object',
+        properties: {
+          uid: { type: 'string' },
+          text: { type: 'string' },
+          submit: { type: 'boolean' },
+        },
+        required: ['uid', 'text'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'scroll_page',
+      description: '滚动当前页面或指定容器以触发懒加载或查看更多内容。',
+      parameters: {
+        type: 'object',
+        properties: {
+          direction: { type: 'string', enum: ['down', 'up'] },
+          times: { type: 'integer' },
+          selector: { type: 'string' },
+          to_bottom: { type: 'boolean' },
+        },
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'inspect_dom',
+      description: '放大镜检查指定 CSS 选择器或关键词命中的真实 DOM 结构。',
+      parameters: {
+        type: 'object',
+        properties: {
+          selector: { type: 'string' },
+          search_text: { type: 'string' },
+          scroll_into_view: { type: 'boolean' },
+        },
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'ask_human',
+      description:
+        '【极其重要】当遇到需要扫码登录、账号密码登录、微博访客验证、人机滑块/验证码拦截时，立刻调用此工具！系统会自动把当前独立标签页窗口弹到前台并通知用户操作，等用户完成后自动继续执行后续采集。',
+      parameters: {
+        type: 'object',
+        properties: {
+          reason: { type: 'string', description: '明确告诉用户需要在弹窗中完成什么操作' },
+        },
+        required: ['reason'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'extract_list',
+      description:
+        '使用声明式 CSS 选择器提取当前列表页数据（支持翻页 pagination_type="click"|"scroll" 与精准条数 max_items）。',
+      parameters: {
+        type: 'object',
+        properties: {
+          site_title: { type: 'string' },
+          item_selector: { type: 'string' },
+          fields: {
+            type: 'array',
+            items: {
+              type: 'object',
+              properties: {
+                key: { type: 'string' },
+                label: { type: 'string' },
+                selector: { type: 'string' },
+                attr: { type: 'string', enum: ['text', 'href', 'src', 'title', 'datetime'] },
+                transform: {
+                  type: 'string',
+                  enum: ['trim', 'number', 'absolute_url', 'clean_whitespace'],
+                },
+              },
+              required: ['key', 'label', 'selector'],
+            },
+          },
+          max_items: { type: 'integer', description: '目标最大条数（按用户需求如 10 / 20 / 30）' },
+          max_pages: { type: 'integer', description: '最多翻页/滚动次数（1-5）' },
+          pagination_type: { type: 'string', enum: ['none', 'click', 'scroll'] },
+          next_selector: { type: 'string' },
+          row_filters: {
+            type: 'array',
+            items: {
+              type: 'object',
+              properties: {
+                field: { type: 'string' },
+                operator: {
+                  type: 'string',
+                  enum: ['is_today', 'contains', 'not_contains', 'equals', 'regex'],
+                },
+                value: { type: 'string' },
+              },
+              required: ['field', 'operator'],
+            },
+          },
+        },
+        required: ['item_selector', 'fields'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'batch_extract_details',
+      description:
+        '对已提取列表的每条详情链接，在当前独立标签页批量零 Token 抓取详情正文、发布时间、作者、摘要和热门评论。',
+      parameters: {
+        type: 'object',
+        properties: {
+          link_field_key: { type: 'string' },
+          max_items: { type: 'integer' },
+          want_summary: { type: 'boolean' },
+          want_comments: { type: 'boolean' },
+          content_selector: { type: 'string' },
+          summary_selector: { type: 'string' },
+          date_selector: { type: 'string' },
+          author_selector: { type: 'string' },
+          comment_container_selector: { type: 'string' },
+          comment_item_selector: { type: 'string' },
+          comment_scroll_selector: { type: 'string' },
+          expand_replies_selector: { type: 'string' },
+          max_comments: { type: 'integer' },
+        },
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'extract_single_article',
+      description: '当当前页面本身是单篇文章/帖子详情页时直接提取标题、时间、正文与评论。',
+      parameters: {
+        type: 'object',
+        properties: {
+          site_title: { type: 'string' },
+          content_selector: { type: 'string' },
+          date_selector: { type: 'string' },
+          want_summary: { type: 'boolean' },
+          want_comments: { type: 'boolean' },
+          max_comments: { type: 'integer' },
+        },
+      },
+    },
+  },
+];
+
+function compactOldWorkerSnapshots(messages: HarnessMessage[], keepLatest = 1): HarnessMessage[] {
+  const idxs: number[] = [];
+  messages.forEach((m, idx) => {
+    if (m.role === 'tool' && typeof m.content === 'string' && m.content.length > 1600) {
+      if (m.content.includes('"interactiveElements"') || m.content.includes('"candidateLists"')) {
+        idxs.push(idx);
+      }
+    }
+  });
+  if (idxs.length <= keepLatest) return messages;
+  const keep = new Set(idxs.slice(-keepLatest));
+  return messages.map((m, idx) =>
+    m.role === 'tool' && idxs.includes(idx) && !keep.has(idx)
+      ? { ...m, content: '{"note":"较早页面快照已折叠"}' }
+      : m
+  );
+}
+
+function pruneOldWorkerScreenshots(messages: HarnessMessage[], maxImages = 2): HarnessMessage[] {
+  const idxs: number[] = [];
+  messages.forEach((m, idx) => {
+    if (
+      m.role === 'user' &&
+      Array.isArray(m.content) &&
+      m.content.some((p) => p && typeof p === 'object' && p.type === 'image_url')
+    ) {
+      idxs.push(idx);
+    }
+  });
+  if (idxs.length <= maxImages) return messages;
+  const keep = new Set(idxs.slice(-maxImages));
+  return messages.map((m, idx) => {
+    if (m.role !== 'user' || !Array.isArray(m.content) || keep.has(idx)) return m;
+    const textOnly = m.content
+      .filter((p) => p && typeof p === 'object' && p.type === 'text' && typeof p.text === 'string')
+      .map((p) => String(p.text))
+      .join('\n');
+    return { role: 'user', content: textOnly || '（较早截图已省略）' };
+  });
+}
+
+async function runWorkerAiAgentLoop(params: {
+  workerTab: IsolatedWorkerTab;
+  target: ScheduleTarget;
+  targetUrl: string;
+  maxItemsLimit: number;
+  wantDetail: boolean;
+  settings: AppSettings;
+  checkAborted: () => boolean;
+  updateStage: (stage: string, extra?: Partial<ScheduleWorkerProgress>) => void;
+  pauseForHuman: (reason: string) => Promise<boolean>;
+}): Promise<{
+  title: string;
+  pageType: 'list' | 'article';
+  columns: ColumnDef[];
+  rows: Record<string, string>[];
+  article?: ArticleResult;
+  draftPlugin?: WebHarvesterPlugin;
+  tokenUsage: TokenUsage;
+  detailCount: number;
+  aiSummaryNote: string;
+}> {
+  const {
+    workerTab,
+    target,
+    targetUrl,
+    maxItemsLimit,
+    wantDetail,
+    settings,
+    checkAborted,
+    updateStage,
+    pauseForHuman,
+  } = params;
+
+  let title = target.label || targetUrl;
+  let pageType: 'list' | 'article' = 'list';
+  let columns: ColumnDef[] = [];
+  let rows: Record<string, string>[] = [];
+  let article: ArticleResult | undefined;
+  let detailCount = 0;
+  let aiSummaryNote = '';
+  let lastExtractRule: PluginExtractRule | undefined;
+  let lastPaginationRule: PluginPaginationRule | undefined;
+  let lastDetailRule: PluginDetailRule | undefined;
+  const recordedPreActions: PluginPreAction[] = [];
+  let resolvedListUrl = targetUrl;
+  let tokenUsage: TokenUsage = {
+    promptTokens: 0,
+    completionTokens: 0,
+    totalTokens: 0,
+    aiCalls: 0,
+  };
+
+  // Immediate obstacle check right after initial page load (pops window immediately for Weibo/QR walls!)
+  updateStage('观察页面结构与登录状态...');
+  let initialSnap = await workerTab.engine.takeInteractiveSnapshot();
+  const initialObstacle = detectLoginOrCaptchaObstacle(initialSnap.url || targetUrl, initialSnap);
+  if (initialObstacle && !checkAborted()) {
+    const resumed = await pauseForHuman(initialObstacle);
+    if (!resumed || checkAborted()) {
+      return {
+        title,
+        pageType,
+        columns,
+        rows,
+        tokenUsage,
+        detailCount,
+        aiSummaryNote: '等待扫码/验证时已停止',
+      };
+    }
+    updateStage('已继续，重新观察登录后页面...');
+    initialSnap = await workerTab.engine.takeInteractiveSnapshot();
+  }
+
+  const promptText =
+    (target.prompt || '').trim() ||
+    `采集当前页面的核心列表或正文内容，最多 ${maxItemsLimit} 条`;
+  const wantCommentsInPrompt = /评论|热评|回复|comment/i.test(promptText);
+
+  const systemPrompt = `你是运行在独立并发标签页中的自主浏览器采集 Agent（DeepSeek Multi-Step Harness）。
+今天本地日期：${formatLocalDateYMD(new Date())}
+目标网址：${targetUrl}
+用户采集需求：${promptText}
+期望条数上限：${maxItemsLimit} 条${wantDetail ? '（用户勾选了含正文/详情）' : ''}${wantCommentsInPrompt ? '（用户要求采集评论/热评）' : ''}
+
+核心工作法则：
+1. **遇到任何登录页、扫码弹窗、微博访客验证页、人机滑块/验证码**：立刻调用 \`ask_human(reason)\`！系统会自动把这个独立标签页弹到前台通知用户扫码，用户完成后再调用 \`take_snapshot\` 接着干，**绝不要面对登录页直接放弃返回 0 条**！
+2. **需要搜索关键词/切频道/点展开时**：像真人一样用 \`type_text\` 输入关键词并提交、用 \`click_element\` 点按钮，然后 \`take_snapshot\` 确认进入目标结果页再提取。
+3. **提取列表**：调用 \`extract_list\` 时务必传 \`max_items: ${maxItemsLimit}\`；如果首页条数不够（如用户要 30 条但一页只有 15 条），设置 \`pagination_type: "click"\`（传 \`next_selector\`）或 \`"scroll"\` 且 \`max_pages: 3\`！
+4. **需要正文、详情精确时间或热门评论时**：列表拿到后调用 \`batch_extract_details\`（传 \`want_comments: true\` / \`want_summary: true\` / \`max_items\`）批量补齐。
+5. 同一失败调用不要重复超过 1 次，拿到合格数据后用简洁中文总结即可（禁用 Emoji）。`;
+
+  const harnessMessages: HarnessMessage[] = [
+    { role: 'system', content: systemPrompt },
+    {
+      role: 'user',
+      content: `我已在当前独立标签页打开 ${initialSnap.url || targetUrl}（标题：${initialSnap.title || '无'}）。请根据页面快照直接开始执行任务：${promptText}\n\n初始页面快照摘要：\n${JSON.stringify(
+        {
+          url: initialSnap.url,
+          title: initialSnap.title,
+          interactiveElements: initialSnap.interactiveElements.slice(0, 55),
+          candidateLists: initialSnap.candidateLists.slice(0, 6),
+          paginationCandidates: initialSnap.paginationCandidates.slice(0, 4),
+          obstacleSignals: initialSnap.obstacleSignals,
+          bodyTextSample: initialSnap.bodyTextSample.slice(0, 1800),
+        }
+      )}`,
+    },
+  ];
+
+  if (settings.useVision) {
+    const shot = await workerTab.engine.captureScreenshotBase64();
+    if (shot) {
+      harnessMessages.push({
+        role: 'user',
+        content: [
+          { type: 'text', text: '当前独立标签页实时截图：' },
+          { type: 'image_url', image_url: { url: toImageDataUrl(shot) } },
+        ],
+      });
+    }
+  }
+
+  const failureCounts = new Map<string, number>();
+  const MAX_STEPS = 12;
+
+  for (let step = 0; step < MAX_STEPS; step += 1) {
+    if (checkAborted()) break;
+    updateStage(`AI 第 ${step + 1} 步思考与规划...`, { tokenUsed: tokenUsage.totalTokens });
+
+    const compacted = pruneOldWorkerScreenshots(compactOldWorkerSnapshots(harnessMessages, 1), 2);
+    const stepRes = await callHarnessStep({
+      settings,
+      messages: compacted,
+      tools: WORKER_AGENT_TOOLS,
+    });
+    tokenUsage = addUsage(tokenUsage, stepRes.usage);
+    updateStage(`AI 第 ${step + 1} 步执行中...`, { tokenUsed: tokenUsage.totalTokens });
+
+    harnessMessages.push(stepRes.assistantMessage);
+    const toolCalls = stepRes.assistantMessage.tool_calls || [];
+
+    if (toolCalls.length === 0) {
+      aiSummaryNote = (stepRes.assistantMessage.content || '').trim();
+      break;
+    }
+
+    let pendingShot: { label: string; base64: string } | null = null;
+
+    for (const tc of toolCalls) {
+      if (checkAborted()) break;
+      const toolName = tc.function.name;
+      const args = safeJsonParse(tc.function.arguments);
+      const sig = `${toolName}:${JSON.stringify(args)}`;
+
+      if ((failureCounts.get(sig) || 0) >= 2) {
+        harnessMessages.push({
+          role: 'tool',
+          tool_call_id: tc.id,
+          content: JSON.stringify({
+            ok: false,
+            circuitBreaker: true,
+            error: '同一失败操作重复达到上限，已熔断，请更换策略或向用户说明。',
+          }),
+        });
+        continue;
+      }
+
+      let toolOut: Record<string, unknown> = {};
+      try {
+        if (toolName === 'take_snapshot') {
+          updateStage('观察独立标签页最新结构...');
+          const snap = await workerTab.engine.takeInteractiveSnapshot();
+          if (args.include_screenshot !== false && settings.useVision) {
+            const b64 = await workerTab.engine.captureScreenshotBase64();
+            if (b64) pendingShot = { label: `页面截图 (${snap.title || snap.url})：`, base64: b64 };
+          }
+          toolOut = {
+            ok: true,
+            url: snap.url,
+            title: snap.title,
+            interactiveElements: snap.interactiveElements.slice(0, 60),
+            candidateLists: snap.candidateLists.slice(0, 6),
+            paginationCandidates: snap.paginationCandidates.slice(0, 4),
+            expandButtons: snap.expandButtons.slice(0, 8),
+            commentsCandidate: snap.commentsCandidate,
+            activeModal: snap.activeModal,
+            obstacleSignals: snap.obstacleSignals,
+            bodyTextSample: snap.bodyTextSample.slice(0, 2200),
+          };
+        } else if (toolName === 'navigate') {
+          const u = normalizeTargetUrl(String(args.url || ''));
+          updateStage(`跳转网页 ${u.slice(0, 40)}...`);
+          await workerTab.engine.navigate(u, 16_000);
+          toolOut = {
+            ok: true,
+            url: workerTab.engine.getCurrentUrl(),
+            title: workerTab.engine.getCurrentTitle(),
+          };
+        } else if (toolName === 'click_element') {
+          updateStage(`点击控件 ${String(args.text || args.uid || args.selector || '').slice(0, 24)}...`);
+          const res = args.uid
+            ? await workerTab.engine.clickByUid(String(args.uid))
+            : await workerTab.engine.clickByText(
+                String(args.text || ''),
+                args.selector ? String(args.selector) : undefined
+              );
+          if (res.ok && (res.selector || res.clickedText)) {
+            recordedPreActions.push(
+              res.clickedText
+                ? { type: 'click_text', text: res.clickedText, selector: res.selector || undefined, ms: 900 }
+                : { type: 'click', selector: res.selector, ms: 900 }
+            );
+          }
+          toolOut = res as unknown as Record<string, unknown>;
+        } else if (toolName === 'type_text') {
+          const val = String(args.text || '');
+          updateStage(`输入搜索词「${val.slice(0, 20)}」...`);
+          const submit = args.submit !== false;
+          const res = await workerTab.engine.fillByUid(String(args.uid || ''), val, submit);
+          if (res.ok && res.selector) {
+            recordedPreActions.push({
+              type: 'type',
+              selector: res.selector,
+              text: val,
+              submit,
+              ms: submit ? 1500 : 500,
+            });
+          }
+          toolOut = res as unknown as Record<string, unknown>;
+        } else if (toolName === 'scroll_page') {
+          updateStage('滚动加载更多内容...');
+          const res = await workerTab.engine.scrollPage(
+            args.direction === 'up' ? 'up' : 'down',
+            typeof args.times === 'number' ? args.times : 2,
+            typeof args.selector === 'string' ? args.selector : undefined,
+            Boolean(args.to_bottom)
+          );
+          toolOut = res as unknown as Record<string, unknown>;
+        } else if (toolName === 'inspect_dom') {
+          updateStage('放大镜检查 DOM 结构...');
+          const res = await workerTab.engine.inspectDom({
+            selector: typeof args.selector === 'string' ? args.selector : undefined,
+            searchText: typeof args.search_text === 'string' ? args.search_text : undefined,
+            scrollIntoView: Boolean(args.scroll_into_view),
+          });
+          toolOut = res as unknown as Record<string, unknown>;
+        } else if (toolName === 'ask_human') {
+          const reason =
+            String(args.reason || '').trim() ||
+            '页面需要扫码登录或安全验证，请在弹出窗口中操作后点击「我已完成，继续」';
+          const resumed = await pauseForHuman(reason);
+          if (!resumed || checkAborted()) {
+            toolOut = { ok: false, error: '用户中止了当前并行任务' };
+          } else {
+            updateStage('用户已完成协助，重新观察页面...');
+            const curUrl = workerTab.engine.getCurrentUrl();
+            const curTitle = workerTab.engine.getCurrentTitle();
+            toolOut = {
+              ok: true,
+              resumed: true,
+              url: curUrl,
+              title: curTitle,
+              note: '用户已在弹出窗口中完成登录/验证并点击继续，请立即调用 take_snapshot 观察最新页面并继续完成采集！',
+            };
+          }
+        } else if (toolName === 'extract_list') {
+          const itemSelector = String(args.item_selector || '').trim();
+          const rawFields = Array.isArray(args.fields) ? args.fields : [];
+          const fields: PluginFieldRule[] = rawFields
+            .filter((f): f is Record<string, unknown> => Boolean(f && typeof f === 'object'))
+            .map((f) => ({
+              key: String(f.key || 'field'),
+              label: String(f.label || f.key || '字段'),
+              selector: String(f.selector || ''),
+              attr: (['text', 'href', 'src', 'title', 'datetime'].includes(String(f.attr))
+                ? String(f.attr)
+                : 'text') as PluginFieldRule['attr'],
+              transform: (['trim', 'number', 'absolute_url', 'clean_whitespace'].includes(
+                String(f.transform)
+              )
+                ? String(f.transform)
+                : 'trim') as PluginFieldRule['transform'],
+            }));
+          const rowFilters = Array.isArray(args.row_filters)
+            ? (args.row_filters as PluginRowFilter[])
+            : undefined;
+          const reqMaxItems =
+            typeof args.max_items === 'number' && args.max_items >= 1
+              ? Math.min(200, Math.floor(args.max_items))
+              : maxItemsLimit;
+          const pagType =
+            args.pagination_type === 'click' || args.pagination_type === 'scroll'
+              ? args.pagination_type
+              : 'none';
+          const maxPages = Math.max(
+            1,
+            Math.min(5, typeof args.max_pages === 'number' ? Math.floor(args.max_pages) : pagType === 'none' ? 1 : 3)
+          );
+          const nextSelector =
+            typeof args.next_selector === 'string' ? args.next_selector.trim() : undefined;
+
+          if (typeof args.site_title === 'string' && args.site_title.trim()) {
+            title = args.site_title.trim();
+          }
+
+          const rule: PluginExtractRule = {
+            pageType: 'list',
+            itemSelector,
+            fields,
+            rowFilters,
+            maxItems: reqMaxItems,
+          };
+          const pagRule: PluginPaginationRule = {
+            type: pagType,
+            nextSelector,
+            maxPages,
+            delayMsMin: 900,
+            delayMsMax: 1600,
+          };
+          lastExtractRule = rule;
+          lastPaginationRule = pagRule;
+          resolvedListUrl = workerTab.engine.getCurrentUrl() || resolvedListUrl;
+
+          const dedup = new Set<string>();
+          let collectedCols: ColumnDef[] = fields.map((f) => ({ key: f.key, label: f.label }));
+          const collectedRows: Record<string, string>[] = [];
+
+          for (let page = 1; page <= maxPages; page += 1) {
+            if (checkAborted()) break;
+            updateStage(`提取列表第 ${page}/${maxPages} 页...`, { rowCount: collectedRows.length });
+            const pageRes = await workerTab.engine.executePluginExtract(rule);
+            if (pageRes.columns.length > 0) collectedCols = pageRes.columns;
+            const filtered = rowFilters?.length
+              ? applyRowFilters(pageRes.rows, rowFilters)
+              : pageRes.rows;
+            for (const r of filtered) {
+              const key = JSON.stringify(r);
+              if (!dedup.has(key)) {
+                dedup.add(key);
+                collectedRows.push(r);
+              }
+              if (collectedRows.length >= reqMaxItems) break;
+            }
+            if (collectedRows.length >= reqMaxItems || page >= maxPages || pagType === 'none') {
+              break;
+            }
+            const moved = await workerTab.engine.executePaginationStep(
+              pagRule,
+              collectedRows.length
+            );
+            if (!moved.moved) break;
+          }
+
+          columns = collectedCols;
+          rows = collectedRows.slice(0, reqMaxItems);
+          pageType = 'list';
+          updateStage(`已提取列表 ${rows.length} 条`, { rowCount: rows.length });
+          toolOut = {
+            ok: rows.length > 0,
+            rowCount: rows.length,
+            columns: columns.map((c) => `${c.key}(${c.label})`),
+            sampleRows: rows.slice(0, 4),
+            ...(rows.length === 0
+              ? {
+                  error:
+                    '当前 item_selector 未提取到数据，请重新观察 candidateLists 或用 inspect_dom 确认选择器（如遇登录拦截请调 ask_human）。',
+                }
+              : {}),
+          };
+        } else if (toolName === 'batch_extract_details') {
+          if (rows.length === 0) {
+            toolOut = { ok: false, error: '尚无已提取的列表数据，请先调 extract_list' };
+          } else {
+            const linkKey = detectLinkFieldKey(
+              columns,
+              rows,
+              typeof args.link_field_key === 'string' ? args.link_field_key : undefined,
+              resolvedListUrl
+            );
+            if (!linkKey) {
+              toolOut = { ok: false, error: '列表未包含可用的详情链接列' };
+            } else {
+              const limit = Math.min(
+                rows.length,
+                typeof args.max_items === 'number' && args.max_items >= 1
+                  ? Math.min(30, Math.floor(args.max_items))
+                  : Math.min(maxItemsLimit, 15)
+              );
+              const wantSum = Boolean(args.want_summary || args.summary_selector);
+              const wantCom = Boolean(
+                args.want_comments || args.comment_item_selector || wantCommentsInPrompt
+              );
+              const detailExtract: PluginDetailRule['extract'] = {
+                contentSelector:
+                  typeof args.content_selector === 'string' ? args.content_selector : undefined,
+                summarySelector:
+                  typeof args.summary_selector === 'string' ? args.summary_selector : undefined,
+                dateSelector:
+                  typeof args.date_selector === 'string' ? args.date_selector : undefined,
+                authorSelector:
+                  typeof args.author_selector === 'string' ? args.author_selector : undefined,
+                ...(wantCom
+                  ? {
+                      comments: {
+                        enabled: true,
+                        containerSelector:
+                          typeof args.comment_container_selector === 'string'
+                            ? args.comment_container_selector
+                            : undefined,
+                        itemSelector:
+                          typeof args.comment_item_selector === 'string'
+                            ? args.comment_item_selector
+                            : undefined,
+                        scrollContainerSelector:
+                          typeof args.comment_scroll_selector === 'string'
+                            ? args.comment_scroll_selector
+                            : undefined,
+                        expandRepliesSelector:
+                          typeof args.expand_replies_selector === 'string'
+                            ? args.expand_replies_selector
+                            : undefined,
+                        maxComments:
+                          typeof args.max_comments === 'number' && args.max_comments >= 1
+                            ? Math.min(50, Math.floor(args.max_comments))
+                            : 15,
+                      },
+                    }
+                  : {}),
+              };
+              lastDetailRule = {
+                enabled: true,
+                linkFieldKey: linkKey,
+                maxItems: limit,
+                delayMsMin: 600,
+                delayMsMax: 1200,
+                wantSummary: wantSum,
+                extract: detailExtract,
+              };
+
+              let doneCnt = 0;
+              let commentsCnt = 0;
+              for (let i = 0; i < limit; i += 1) {
+                if (checkAborted()) break;
+                const row = rows[i];
+                const dUrl = normalizeTargetUrl(row[linkKey] || '');
+                if (!dUrl) continue;
+                updateStage(`独立标签页抓取详情 ${i + 1}/${limit}...`, {
+                  rowCount: rows.length,
+                  detailCount: doneCnt,
+                });
+                await workerTab.engine.navigate(dUrl, 14_000).catch(() => {});
+                const dRes = await workerTab.engine.extractDetailArticle(detailExtract, {
+                  wantSummary: wantSum,
+                  wantComments: wantCom,
+                });
+                mergeDetailIntoRow(
+                  columns,
+                  row,
+                  {
+                    publishedAt: dRes.publishedAt,
+                    author: dRes.author,
+                    summary: dRes.summary,
+                    markdown: dRes.markdown,
+                    commentsText: dRes.commentsText,
+                  },
+                  wantSum,
+                  wantCom,
+                  Boolean(detailExtract.dateSelector),
+                  Boolean(detailExtract.authorSelector)
+                );
+                if (dRes.markdown) doneCnt += 1;
+                if (dRes.commentsText) commentsCnt += 1;
+              }
+              detailCount = doneCnt;
+              updateStage(`详情提取完成 (${doneCnt}/${limit})`, { detailCount: doneCnt });
+              toolOut = {
+                ok: true,
+                extractedDetails: doneCnt,
+                extractedCommentPosts: commentsCnt,
+                totalAttempted: limit,
+                columns: columns.map((c) => `${c.key}(${c.label})`),
+              };
+            }
+          }
+        } else if (toolName === 'extract_single_article') {
+          updateStage('提取单篇正文与评论...');
+          const wantCom = Boolean(args.want_comments || wantCommentsInPrompt);
+          const artRes = await workerTab.engine.extractDetailArticle(
+            {
+              contentSelector:
+                typeof args.content_selector === 'string' ? args.content_selector : undefined,
+              dateSelector:
+                typeof args.date_selector === 'string' ? args.date_selector : undefined,
+              ...(wantCom
+                ? {
+                    comments: {
+                      enabled: true,
+                      maxComments:
+                        typeof args.max_comments === 'number'
+                          ? Math.min(50, Math.floor(args.max_comments))
+                          : 20,
+                    },
+                  }
+                : {}),
+            },
+            { wantSummary: Boolean(args.want_summary), wantComments: wantCom }
+          );
+          const curUrl = workerTab.engine.getCurrentUrl() || targetUrl;
+          article = { ...artRes, url: curUrl };
+          title = (typeof args.site_title === 'string' && args.site_title.trim()) || artRes.title || title;
+          pageType = 'article';
+          columns = [
+            { key: 'title', label: '标题' },
+            { key: 'publishedAt', label: '发布时间' },
+            { key: 'summary', label: '摘要' },
+            { key: 'content', label: '正文内容' },
+            ...(artRes.commentsText ? [{ key: 'comments', label: '评论内容' }] : []),
+            { key: 'url', label: '原文链接' },
+          ];
+          rows = [
+            {
+              title: artRes.title || title,
+              publishedAt: artRes.publishedAt || '',
+              summary: artRes.summary || '',
+              content: artRes.markdown || '',
+              ...(artRes.commentsText ? { comments: artRes.commentsText } : {}),
+              url: curUrl,
+            },
+          ];
+          detailCount = artRes.markdown ? 1 : 0;
+          toolOut = {
+            ok: Boolean(artRes.markdown || artRes.commentsText),
+            contentLength: artRes.markdown?.length || 0,
+            hasComments: Boolean(artRes.commentsText),
+          };
+        } else {
+          toolOut = { ok: false, error: `未知工具：${toolName}` };
+        }
+
+        if (toolOut.ok === false) {
+          failureCounts.set(sig, (failureCounts.get(sig) || 0) + 1);
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        failureCounts.set(sig, (failureCounts.get(sig) || 0) + 1);
+        toolOut = { ok: false, error: msg };
+      }
+
+      harnessMessages.push({
+        role: 'tool',
+        tool_call_id: tc.id,
+        content: JSON.stringify(toolOut),
+      });
+    }
+
+    if (pendingShot) {
+      harnessMessages.push({
+        role: 'user',
+        content: [
+          { type: 'text', text: pendingShot.label },
+          { type: 'image_url', image_url: { url: toImageDataUrl(pendingShot.base64) } },
+        ],
+      });
+    }
+  }
+
+  let draftPlugin: WebHarvesterPlugin | undefined;
+  if (rows.length > 0 && lastExtractRule) {
+    const nowIso = new Date().toISOString();
+    draftPlugin = {
+      kind: 'webharvester-plugin',
+      schemaVersion: '1.0',
+      id: `plugin_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      name: `${title} 采集插件`,
+      version: '1.0.0',
+      author: settings.authorName || '我的插件',
+      description: aiSummaryNote.slice(0, 140) || promptText,
+      createdAt: nowIso,
+      updatedAt: nowIso,
+      tags: ['定时并行'],
+      urlPatterns: [deriveUrlPattern(resolvedListUrl || targetUrl)],
+      defaultUrl: resolvedListUrl || targetUrl,
+      preActions: recordedPreActions.length > 0 ? recordedPreActions : undefined,
+      extract: lastExtractRule,
+      pagination: lastPaginationRule || {
+        type: 'none',
+        maxPages: 1,
+        delayMsMin: 1000,
+        delayMsMax: 1800,
+      },
+      detail: lastDetailRule,
+      policy: {
+        zeroTokenMode: true,
+        allowAiSelfHeal: true,
+      },
+    };
+  }
+
+  return {
+    title,
+    pageType,
+    columns,
+    rows,
+    article,
+    draftPlugin,
+    tokenUsage,
+    detailCount,
+    aiSummaryNote,
+  };
+}
+
 export interface ParallelRunOptions {
   taskId: string;
   title: string;
@@ -153,6 +1167,7 @@ export interface ParallelRunOptions {
   chromeBridge?: ChromeBridgeServer | null;
   signal?: AbortSignal;
   onProgress?: (workers: ScheduleWorkerProgress[]) => void;
+  onRegisterHandle?: (targetId: string, handle: WorkerRuntimeHandle | null) => void;
 }
 
 export async function runParallelHarvestBatch(
@@ -177,6 +1192,8 @@ export async function runParallelHarvestBatch(
       tabLabel: `标签页 #${idx + 1}`,
       status: 'queued',
       stage: '等待调度...',
+      hasWindow: false,
+      windowVisible: false,
       rowCount: 0,
       detailCount: 0,
       tokenUsed: 0,
@@ -208,8 +1225,93 @@ export async function runParallelHarvestBatch(
     progress.stage = '准备采集环境...';
     emitProgress();
 
-    let workerTab: { win: BrowserWindow; engine: BrowserEngine } | null = null;
+    let workerTab: IsolatedWorkerTab | null = null;
     let chromeTabId: number | null = null;
+    let resumeResolver: ((resumed: boolean) => void) | null = null;
+
+    const registerLiveTab = (tab: IsolatedWorkerTab) => {
+      progress.hasWindow = true;
+      progress.windowVisible = tab.isVisible();
+      options.onRegisterHandle?.(progress.targetId, {
+        showWindow: () => tab.showWindow(),
+        hideWindow: () => tab.hideWindow(),
+        isVisible: () => tab.isVisible(),
+        resumeHuman: () => {
+          if (resumeResolver) {
+            const fn = resumeResolver;
+            resumeResolver = null;
+            fn(true);
+          }
+        },
+      });
+      emitProgress();
+    };
+
+    const pauseWorkerForHuman = async (reason: string): Promise<boolean> => {
+      if (checkAborted()) return false;
+      if (workerTab) {
+        workerTab.showWindow(`需要协助：${progress.label}（完成后回主界面点「继续」）`);
+      }
+      progress.status = 'paused_human';
+      progress.humanReason = reason;
+      progress.windowVisible = Boolean(workerTab?.isVisible());
+      progress.stage = `待协助：${reason.slice(0, 42)}`;
+      emitProgress();
+
+      // Native macOS notification so user sees QR/CAPTCHA immediately
+      if (Notification.isSupported()) {
+        try {
+          const n = new Notification({
+            title: `并行标签页「${progress.label}」需要你协助`,
+            body: reason,
+          });
+          n.on('click', () => {
+            workerTab?.showWindow();
+          });
+          n.show();
+        } catch {
+          // Ignore notification permission issue
+        }
+      }
+
+      const resumed = await new Promise<boolean>((resolve) => {
+        resumeResolver = resolve;
+        const onAbort = () => {
+          if (resumeResolver) {
+            const fn = resumeResolver;
+            resumeResolver = null;
+            fn(false);
+          }
+        };
+        if (options.signal) {
+          if (options.signal.aborted) {
+            onAbort();
+          } else {
+            options.signal.addEventListener('abort', onAbort, { once: true });
+          }
+        }
+      });
+
+      if (!resumed || checkAborted()) return false;
+
+      progress.status = 'running';
+      progress.humanReason = undefined;
+      progress.stage = '等待页面登录跳转稳定...';
+      emitProgress();
+      await new Promise((r) => setTimeout(r, 900));
+      return true;
+    };
+
+    const ensureIsolatedTab = (): IsolatedWorkerTab => {
+      if (!workerTab) {
+        workerTab = createIsolatedWorkerTab(progress.label, (visible) => {
+          progress.windowVisible = visible;
+          emitProgress();
+        });
+        registerLiveTab(workerTab);
+      }
+      return workerTab;
+    };
 
     try {
       let plugin: WebHarvesterPlugin | undefined =
@@ -224,13 +1326,15 @@ export async function runParallelHarvestBatch(
       }
       progress.url = targetUrl;
 
-      // In ai_url mode with no custom prompt, opportunistically reuse an exact matching local plugin
       if (!plugin && target.mode === 'ai_url' && !(target.prompt || '').trim()) {
         plugin = findMatchingPlugins(targetUrl, plugins)[0];
       }
 
-      const maxItemsLimit =
-        typeof target.maxItems === 'number' && target.maxItems >= 1
+      // Honor explicit count stated inside user's natural-language prompt (e.g. "采集30条")
+      const promptCount = extractRequestedCountFromPrompt(target.prompt);
+      const maxItemsLimit = promptCount
+        ? Math.min(200, promptCount)
+        : typeof target.maxItems === 'number' && target.maxItems >= 1
           ? Math.min(200, Math.floor(target.maxItems))
           : plugin?.extract.maxItems || 15;
 
@@ -247,12 +1351,13 @@ export async function runParallelHarvestBatch(
         totalTokens: 0,
         aiCalls: 0,
       };
+      let aiFailHint = '';
 
       const wantDetail = Boolean(target.fetchDetail ?? plugin?.detail?.enabled);
       const detailRule: PluginDetailRule | undefined = plugin?.detail;
 
       // -----------------------------------------------------------------------
-      // PATH A: Installed 0-Token Plugin (L1 Fast HTTP -> Chrome Tab -> Electron Worker Tab)
+      // PATH A: Installed 0-Token Plugin
       // -----------------------------------------------------------------------
       if (plugin) {
         const startUrl = plugin.execution?.resolvedListUrl || targetUrl;
@@ -289,7 +1394,6 @@ export async function runParallelHarvestBatch(
               progress.stage = `L1 列表完成 (${rows.length} 条)`;
               emitProgress();
 
-              // Optional L1 parallel detail extraction
               if (wantDetail && !checkAborted()) {
                 const linkKey = detectLinkFieldKey(
                   columns,
@@ -342,7 +1446,6 @@ export async function runParallelHarvestBatch(
           }
         }
 
-        // Escalate to Real Browser Tab (Chrome Tab if preferred & connected, otherwise isolated Electron tab!)
         if (!l1Succeeded && !checkAborted()) {
           const useChromeTab = Boolean(
             plugin.execution?.preferredEngine === 'chrome_extension' &&
@@ -351,14 +1454,14 @@ export async function runParallelHarvestBatch(
 
           if (useChromeTab && options.chromeBridge) {
             progress.tabLabel = `Chrome 标签页 #${index + 1}`;
-            progress.stage = '正在 Chrome 打开独立后台标签页...';
+            progress.stage = '正在 Chrome 打开独立标签页...';
             emitProgress();
 
-            const created = await options.chromeBridge.call<{ tabId: number; url: string; title: string }>(
-              'create_tab',
-              { url: startUrl, active: false, timeoutMs: 15_000 },
-              20_000
-            );
+            const created = await options.chromeBridge.call<{
+              tabId: number;
+              url: string;
+              title: string;
+            }>('create_tab', { url: startUrl, active: false, timeoutMs: 15_000 }, 20_000);
             chromeTabId = created.tabId;
 
             if (plugin.preActions?.length) {
@@ -381,7 +1484,7 @@ export async function runParallelHarvestBatch(
                 { tabId: chromeTabId, rule: plugin.extract },
                 20_000
               );
-              article = artRes;
+              article = { ...artRes, url: startUrl };
               pageType = 'article';
               rows = [
                 {
@@ -405,11 +1508,7 @@ export async function runParallelHarvestBatch(
               const listRes = await options.chromeBridge.call<{
                 columns: ColumnDef[];
                 rows: Record<string, string>[];
-              }>(
-                'execute_plugin_extract',
-                { tabId: chromeTabId, rule: plugin.extract },
-                20_000
-              );
+              }>('execute_plugin_extract', { tabId: chromeTabId, rule: plugin.extract }, 20_000);
               columns = listRes.columns || [];
               rows = listRes.rows || [];
               if (plugin.extract.rowFilters?.length) {
@@ -425,20 +1524,31 @@ export async function runParallelHarvestBatch(
             progress.stage = '启动独立浏览器标签页并加载网页...';
             emitProgress();
 
-            workerTab = createIsolatedWorkerTab();
-            await workerTab.engine.navigate(startUrl, 16_000);
+            const tab = ensureIsolatedTab();
+            await tab.engine.navigate(startUrl, 16_000);
+
+            // Auto-detect expired login/QR wall even for saved 0-Token plugins!
+            const preSnap = await tab.engine.takeInteractiveSnapshot();
+            const preObstacle = detectLoginOrCaptchaObstacle(preSnap.url || startUrl, preSnap);
+            if (preObstacle && !checkAborted()) {
+              const resumed = await pauseWorkerForHuman(preObstacle);
+              if (!resumed || checkAborted()) {
+                throw new Error('等待扫码登录/验证时已停止');
+              }
+            }
+
             if (plugin.preActions?.length) {
               progress.stage = '执行前置交互动作...';
               emitProgress();
-              await workerTab.engine.runPreActions(plugin.preActions).catch(() => {});
+              await tab.engine.runPreActions(plugin.preActions).catch(() => {});
             } else {
-              await workerTab.engine.smoothScroll(1, true).catch(() => {});
+              await tab.engine.smoothScroll(1, true).catch(() => {});
             }
 
             if (plugin.extract.pageType === 'article') {
               progress.stage = '提取单篇正文内容...';
               emitProgress();
-              const artRes = await workerTab.engine.extractDetailArticle(plugin.extract, {
+              const artRes = await tab.engine.extractDetailArticle(plugin.extract, {
                 wantSummary: Boolean(plugin.extract.summarySelector),
                 wantComments: Boolean(plugin.extract.comments?.enabled),
               });
@@ -463,7 +1573,25 @@ export async function runParallelHarvestBatch(
             } else {
               progress.stage = '零 Token 提取列表...';
               emitProgress();
-              const listRes = await workerTab.engine.executePluginExtract(plugin.extract);
+              let listRes = await tab.engine.executePluginExtract(plugin.extract);
+              // If 0 rows, re-check if a login popup appeared after preActions!
+              if (listRes.rows.length === 0 && !checkAborted()) {
+                const postSnap = await tab.engine.takeInteractiveSnapshot();
+                const postObstacle = detectLoginOrCaptchaObstacle(
+                  postSnap.url || startUrl,
+                  postSnap
+                );
+                if (postObstacle) {
+                  const resumed = await pauseWorkerForHuman(postObstacle);
+                  if (resumed && !checkAborted()) {
+                    if (plugin.preActions?.length) {
+                      await tab.engine.runPreActions(plugin.preActions).catch(() => {});
+                    }
+                    listRes = await tab.engine.executePluginExtract(plugin.extract);
+                  }
+                }
+              }
+
               columns = listRes.columns;
               rows = listRes.rows;
               if (plugin.extract.rowFilters?.length) {
@@ -494,17 +1622,14 @@ export async function runParallelHarvestBatch(
                     if (!dUrl) continue;
                     progress.stage = `抓取正文 ${i + 1}/${detailTotal}`;
                     emitProgress();
-                    await workerTab.engine.navigate(dUrl, 14_000).catch(() => {});
-                    const dRes = await workerTab.engine.extractDetailArticle(
-                      detailRule?.extract,
-                      {
-                        wantSummary: Boolean(
-                          detailRule?.wantSummary || detailRule?.extract?.summarySelector
-                        ),
-                        wantComments: Boolean(detailRule?.extract?.comments?.enabled),
-                        preActions: detailRule?.preActions,
-                      }
-                    );
+                    await tab.engine.navigate(dUrl, 14_000).catch(() => {});
+                    const dRes = await tab.engine.extractDetailArticle(detailRule?.extract, {
+                      wantSummary: Boolean(
+                        detailRule?.wantSummary || detailRule?.extract?.summarySelector
+                      ),
+                      wantComments: Boolean(detailRule?.extract?.comments?.enabled),
+                      preActions: detailRule?.preActions,
+                    });
                     mergeDetailIntoRow(
                       columns,
                       row,
@@ -530,177 +1655,64 @@ export async function runParallelHarvestBatch(
         }
       } else {
         // ---------------------------------------------------------------------
-        // PATH B: True Multi-Agent Parallel AI Exploration on Isolated Tab
+        // PATH B: True Multi-Step Multi-Agent AI Loop on Isolated Live Window Tab
         // ---------------------------------------------------------------------
         mode = 'ai';
         progress.tabLabel = `AI Agent 标签页 #${index + 1}`;
-        progress.stage = '启动独立标签页并打开目标网页...';
+        progress.stage = '启动独立标签页并加载网页...';
         emitProgress();
 
         if (!settings.apiBaseUrl || !settings.apiKey) {
           throw new Error('未配置大模型 API Key，无法以 AI 模式采集（可先改用已沉淀的 0-Token 插件）');
         }
 
-        workerTab = createIsolatedWorkerTab();
-        await workerTab.engine.navigate(targetUrl, 16_000);
-        await workerTab.engine.smoothScroll(1, true).catch(() => {});
+        const tab = ensureIsolatedTab();
+        await tab.engine.navigate(targetUrl, 16_000);
+        await tab.engine.smoothScroll(1, true).catch(() => {});
 
-        progress.stage = 'AI 独立分析页面结构...';
-        emitProgress();
-
-        const snapshot = await workerTab.engine.inspectPage();
-        const screenshotBase64 = settings.useVision
-          ? await workerTab.engine.captureScreenshotBase64()
-          : undefined;
-
-        const plan = await analyzeAndPlanExtraction({
+        const aiResult = await runWorkerAiAgentLoop({
+          workerTab: tab,
+          target,
+          targetUrl,
+          maxItemsLimit,
+          wantDetail,
           settings,
-          snapshot,
-          screenshotBase64,
-          userPrompt:
-            (target.prompt || '').trim() ||
-            `采集当前页面的核心列表或正文内容，最多 ${maxItemsLimit} 条`,
-          maxPages: 1,
-          fetchDetail: wantDetail,
+          checkAborted,
+          updateStage: (stage, extra) => {
+            progress.stage = stage;
+            if (extra) Object.assign(progress, extra);
+            emitProgress();
+          },
+          pauseForHuman: pauseWorkerForHuman,
         });
 
-        tokenUsage = plan.usage;
-        progress.tokenUsed = tokenUsage.totalTokens;
-        title = target.label || plan.siteTitle || snapshot.title || targetUrl;
-        pageType = plan.pageType;
-
-        const extractRule: PluginExtractRule = {
-          ...plan.extract,
-          maxItems: maxItemsLimit,
-        };
-
-        if (plan.pageType === 'article') {
-          progress.stage = '提取单篇正文内容...';
-          emitProgress();
-          const artRes = await workerTab.engine.extractDetailArticle(extractRule, {
-            wantSummary: true,
-          });
-          article = { ...artRes, url: targetUrl };
-          rows = [
-            {
-              title: artRes.title || title,
-              publishedAt: artRes.publishedAt || '',
-              summary: artRes.summary || '',
-              content: artRes.markdown || '',
-              url: targetUrl,
-            },
-          ];
-          columns = [
-            { key: 'title', label: '标题' },
-            { key: 'publishedAt', label: '发布时间' },
-            { key: 'summary', label: '摘要' },
-            { key: 'content', label: '正文内容' },
-            { key: 'url', label: '原文链接' },
-          ];
-          progress.rowCount = 1;
-          progress.detailCount = artRes.markdown ? 1 : 0;
-        } else {
-          progress.stage = '执行 AI 规划的声明式提取规则...';
-          emitProgress();
-          const listRes = await workerTab.engine.executePluginExtract(extractRule);
-          columns = listRes.columns;
-          rows = listRes.rows;
-
-          if (rows.length === 0 && plan.fallbackRows && plan.fallbackRows.length > 0) {
-            rows = plan.fallbackRows;
-            if (columns.length === 0 && rows[0]) {
-              columns = Object.keys(rows[0]).map((k) => ({ key: k, label: k }));
-            }
-          }
-
-          if (extractRule.rowFilters?.length) {
-            rows = applyRowFilters(rows, extractRule.rowFilters);
-          }
-          if (maxItemsLimit > 0 && rows.length > maxItemsLimit) {
-            rows = rows.slice(0, maxItemsLimit);
-          }
-
-          progress.rowCount = rows.length;
-
-          // Optional detail enrichment inside the same isolated worker tab
-          if (wantDetail && rows.length > 0 && !checkAborted()) {
-            const linkKey = detectLinkFieldKey(columns, rows, undefined, targetUrl);
-            if (linkKey) {
-              const detailTotal = Math.min(rows.length, maxItemsLimit, 10);
-              let doneDetails = 0;
-              for (let i = 0; i < detailTotal; i += 1) {
-                if (checkAborted()) break;
-                const row = rows[i];
-                const dUrl = normalizeTargetUrl(row[linkKey] || '');
-                if (!dUrl) continue;
-                progress.stage = `独立标签页抓取正文 ${i + 1}/${detailTotal}`;
-                emitProgress();
-                await workerTab.engine.navigate(dUrl, 14_000).catch(() => {});
-                const dRes = await workerTab.engine.extractDetailArticle(undefined, {
-                  wantSummary: true,
-                });
-                mergeDetailIntoRow(
-                  columns,
-                  row,
-                  {
-                    publishedAt: dRes.publishedAt,
-                    author: dRes.author,
-                    summary: dRes.summary,
-                    markdown: dRes.markdown,
-                  },
-                  true,
-                  false
-                );
-                if (dRes.markdown) doneDetails += 1;
-              }
-              progress.detailCount = doneDetails;
-            }
-          }
-        }
-
-        // Synthesize reusable 0-Token draftPlugin for this site
-        const nowIso = new Date().toISOString();
-        draftPlugin = {
-          kind: 'webharvester-plugin',
-          schemaVersion: '1.0',
-          id: `plugin_${Date.now()}_${index}`,
-          name: `${title} 采集插件`,
-          version: '1.0.0',
-          author: settings.authorName || '我的插件',
-          description: plan.summary || target.prompt || `定时并行采集自 ${targetUrl}`,
-          createdAt: nowIso,
-          updatedAt: nowIso,
-          tags: ['定时并行'],
-          urlPatterns: [deriveUrlPattern(targetUrl)],
-          defaultUrl: targetUrl,
-          extract: extractRule,
-          pagination: plan.pagination || {
-            type: 'none',
-            maxPages: 1,
-            delayMsMin: 1200,
-            delayMsMax: 2500,
-          },
-          policy: {
-            zeroTokenMode: true,
-            allowAiSelfHeal: true,
-          },
-          ...(wantDetail
-            ? {
-                detail: {
-                  enabled: true,
-                  linkFieldKey: detectLinkFieldKey(columns, rows, undefined, targetUrl) || 'url',
-                  maxItems: maxItemsLimit,
-                  delayMsMin: 600,
-                  delayMsMax: 1200,
-                  wantSummary: true,
-                  extract: {},
-                },
-              }
-            : {}),
-        };
+        title = aiResult.title;
+        pageType = aiResult.pageType;
+        columns = aiResult.columns;
+        rows = aiResult.rows;
+        article = aiResult.article;
+        draftPlugin = aiResult.draftPlugin;
+        tokenUsage = aiResult.tokenUsage;
+        progress.detailCount = aiResult.detailCount;
+        aiFailHint = aiResult.aiSummaryNote;
       }
 
-      // Persist individual target result into History (visible in Multi-Task Result Workbench!)
+      // Honest 0-row validation: NEVER mark 0 rows as green "完成" or pollute history!
+      const hasValidContent = rows.length > 0 || Boolean(article?.markdown?.trim());
+      if (!hasValidContent) {
+        const reason =
+          (aiFailHint || '').replace(/\s+/g, ' ').trim().slice(0, 90) ||
+          '未提取到有效数据（可能被登录/风控拦截或选择器未命中）';
+        progress.status = 'failed';
+        progress.error = reason;
+        progress.stage = `未采到数据：${reason}`;
+        progress.rowCount = 0;
+        progress.tokenUsed = tokenUsage.totalTokens;
+        progress.elapsedMs = Date.now() - workerStart;
+        emitProgress();
+        return;
+      }
+
       const runId = crypto.randomUUID();
       const finishedIso = new Date().toISOString();
       const historyItem: HarvestHistoryItem = {
@@ -727,25 +1739,30 @@ export async function runParallelHarvestBatch(
       progress.rowCount = rows.length;
       progress.tokenUsed = tokenUsage.totalTokens;
       progress.elapsedMs = Date.now() - workerStart;
-      progress.stage = `完成 · ${rows.length} 条${progress.detailCount > 0 ? `（含 ${progress.detailCount} 篇正文）` : ''}`;
+      progress.stage = `完成 · ${rows.length} 条${
+        progress.detailCount > 0 ? `（含 ${progress.detailCount} 篇正文）` : ''
+      }`;
       emitProgress();
     } catch (err) {
       progress.status = 'failed';
       progress.error = err instanceof Error ? err.message : String(err);
-      progress.stage = `失败：${progress.error.slice(0, 48)}`;
+      progress.stage = `失败：${progress.error.slice(0, 64)}`;
       progress.elapsedMs = Date.now() - workerStart;
       emitProgress();
     } finally {
+      progress.hasWindow = false;
+      progress.windowVisible = false;
+      options.onRegisterHandle?.(progress.targetId, null);
       destroyIsolatedWorkerTab(workerTab);
       if (chromeTabId !== null && options.chromeBridge?.isConnected()) {
         await options.chromeBridge
           .call('close_tab', { tabId: chromeTabId }, 4000)
           .catch(() => {});
       }
+      emitProgress();
     }
   };
 
-  // True bounded parallel worker pool: launch `concurrency` tabs simultaneously!
   let nextIdx = 0;
   const runner = async () => {
     while (true) {

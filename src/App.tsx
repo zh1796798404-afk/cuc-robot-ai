@@ -149,6 +149,7 @@ export const App: React.FC = () => {
   const prevBrowserUrlRef = useRef<string>('');
   const prevChromeConnectedRef = useRef<boolean>(false);
   const lastLiveRunIdRef = useRef<string | null>(null);
+  const pausedScheduleWorkersRef = useRef<Set<string>>(new Set());
 
   const pushToast = useCallback((level: ToastLevel, title: string, detail?: string) => {
     const id = `toast-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
@@ -322,6 +323,23 @@ export const App: React.FC = () => {
 
     const unsubSchedules = api.onSchedulesUpdate((nextTasks) => {
       setSchedules(nextTasks);
+      const nextPaused = new Set<string>();
+      for (const t of nextTasks) {
+        for (const w of t.activeWorkers || []) {
+          if (w.status === 'paused_human') {
+            const key = `${t.id}:${w.targetId}`;
+            nextPaused.add(key);
+            if (!pausedScheduleWorkersRef.current.has(key)) {
+              pushToast(
+                'warning',
+                `并行标签页「${w.label}」需要你协助`,
+                w.humanReason || '请在弹出的浏览器窗口完成扫码/验证后点击「我已完成，继续」'
+              );
+            }
+          }
+        }
+      }
+      pausedScheduleWorkersRef.current = nextPaused;
       if (nextTasks.some((t) => t.lastStatus === 'completed' || t.lastStatus === 'partial')) {
         void refreshHistory();
       }
@@ -1083,6 +1101,27 @@ export const App: React.FC = () => {
     [pushToast]
   );
 
+  const handleToggleScheduleWorkerWindow = useCallback(
+    async (taskId: string, targetId: string, visible?: boolean) => {
+      const api = window.harvesterAPI;
+      if (!api) return;
+      const updated = await api.toggleScheduleWorkerWindow(taskId, targetId, visible);
+      setSchedules(updated);
+    },
+    []
+  );
+
+  const handleResumeScheduleWorker = useCallback(
+    async (taskId: string, targetId: string) => {
+      const api = window.harvesterAPI;
+      if (!api) return;
+      const updated = await api.resumeScheduleWorker(taskId, targetId);
+      setSchedules(updated);
+      pushToast('info', '已通知该并行标签页继续采集');
+    },
+    [pushToast]
+  );
+
   const handleOpenScheduleResultRun = useCallback(
     async (runId: string) => {
       await refreshHistory();
@@ -1253,6 +1292,9 @@ export const App: React.FC = () => {
         pluginCount={plugins.length}
         scheduleCount={schedules.length}
         scheduleRunning={schedules.some((s) => s.lastStatus === 'running')}
+        scheduleNeedsHuman={schedules.some((s) =>
+          (s.activeWorkers || []).some((w) => w.status === 'paused_human')
+        )}
         hasApiKey={Boolean(settings?.apiKey?.trim())}
         engineMode={engineStatus.mode}
         chromeConnected={engineStatus.connected}
@@ -1341,6 +1383,8 @@ export const App: React.FC = () => {
               onToggleTask={handleToggleSchedule}
               onRunTaskNow={handleRunScheduleNow}
               onStopTaskRun={handleStopScheduleRun}
+              onToggleWorkerWindow={handleToggleScheduleWorkerWindow}
+              onResumeWorker={handleResumeScheduleWorker}
               onOpenResultRun={(runId) => void handleOpenScheduleResultRun(runId)}
             />
           )}
