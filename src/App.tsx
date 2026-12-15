@@ -31,6 +31,7 @@ import { ImportPluginJsonModal } from './components/ImportPluginJsonModal';
 import { ToastStack } from './components/Toast';
 import {
   resolvePluginHealUrl,
+  type AiVeilStage,
   type DetailReaderItem,
   type MainView,
   type ResultSnapshot,
@@ -162,6 +163,14 @@ export const App: React.FC = () => {
   // Async action flags
   const [isStarting, setIsStarting] = useState(false);
   const [isHealing, setIsHealing] = useState(false);
+
+  // Brief 1.6s serene emerald exhale after harvest transitions running/human -> completed
+  const [veilDoneActive, setVeilDoneActive] = useState(false);
+  const veilDoneTimerRef = useRef<number | null>(null);
+  const prevVeilHarvestRef = useRef<{
+    runId: string | null;
+    status: HarvestRunState['status'];
+  }>({ runId: null, status: 'idle' });
 
   // Toasts (docked exclusively inside right chat zone)
   const [toasts, setToasts] = useState<ToastItem[]>([]);
@@ -389,6 +398,57 @@ export const App: React.FC = () => {
     };
   }, [pushToast, refreshHistory, refreshPlugins]);
 
+  // Synchronize Scheme D AI Veil stage (running / human / brief 1.6s emerald exhale on completion / idle)
+  useEffect(() => {
+    const status: HarvestRunState['status'] = harvestState?.status ?? 'idle';
+    const runId = harvestState?.runId ?? null;
+    const prev = prevVeilHarvestRef.current;
+    const wasActive = prev.status === 'running' || prev.status === 'paused_human';
+
+    if (status === 'running' || status === 'paused_human') {
+      if (veilDoneTimerRef.current !== null) {
+        window.clearTimeout(veilDoneTimerRef.current);
+        veilDoneTimerRef.current = null;
+      }
+      setVeilDoneActive(false);
+    } else if (status === 'completed' && wasActive) {
+      if (veilDoneTimerRef.current !== null) {
+        window.clearTimeout(veilDoneTimerRef.current);
+      }
+      setVeilDoneActive(true);
+      veilDoneTimerRef.current = window.setTimeout(() => {
+        veilDoneTimerRef.current = null;
+        setVeilDoneActive(false);
+      }, 1600);
+    } else if (status === 'stopped' || status === 'failed' || status === 'idle') {
+      if (veilDoneTimerRef.current !== null) {
+        window.clearTimeout(veilDoneTimerRef.current);
+        veilDoneTimerRef.current = null;
+      }
+      setVeilDoneActive(false);
+    }
+
+    prevVeilHarvestRef.current = { runId, status };
+  }, [harvestState?.runId, harvestState?.status]);
+
+  useEffect(() => {
+    return () => {
+      if (veilDoneTimerRef.current !== null) {
+        window.clearTimeout(veilDoneTimerRef.current);
+        veilDoneTimerRef.current = null;
+      }
+    };
+  }, []);
+
+  const aiVeilStage: AiVeilStage =
+    harvestState?.status === 'running'
+      ? 'running'
+      : harvestState?.status === 'paused_human'
+        ? 'human'
+        : veilDoneActive
+          ? 'done'
+          : 'idle';
+
   // Keep plugins & result history fresh when switching tabs
   useEffect(() => {
     if (activeView === 'plugins') {
@@ -435,6 +495,9 @@ export const App: React.FC = () => {
     activeView === 'browser' &&
     hasRealPage &&
     !hasAnyModalOpen;
+
+  const browserChromeVeilStage: AiVeilStage =
+    activeView === 'browser' && !hasAnyModalOpen ? aiVeilStage : 'idle';
 
   const canKeepRegionCapture =
     activeView === 'browser' && canOperateBrowser && !hasAnyModalOpen;
@@ -1533,6 +1596,7 @@ export const App: React.FC = () => {
               plugins={plugins}
               regionCaptureActive={regionCaptureActive}
               isBusy={isStarting || isLiveActive}
+              aiVeilStage={browserChromeVeilStage}
               onSyncBounds={handleSyncBrowserBounds}
               onNavigate={handleNavigateBrowser}
               onBack={handleBrowserBack}
@@ -1618,6 +1682,7 @@ export const App: React.FC = () => {
           isSending={isSendingChat}
           isHealing={isHealing}
           hasRealPage={canOperateBrowser}
+          aiVeilStage={browserChromeVeilStage}
           width={chatWidth}
           collapsed={chatCollapsed}
           onChangeWidth={handleChangeChatWidth}

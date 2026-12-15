@@ -38,6 +38,7 @@ import {
   BrowserEngine,
   formatLocalDateYMD,
   normalizeTargetUrl,
+  type AiVeilStage,
 } from './browserEngine';
 import {
   detectLinkFieldKey,
@@ -1197,6 +1198,9 @@ export class ChatAgent {
       }
       this.activeRunAborts.delete(id);
     }
+    if (typeof this.browserEngine.isAiVeilActive === 'function' && this.browserEngine.isAiVeilActive()) {
+      void this.browserEngine.setAiVeilState?.('idle').catch(() => {});
+    }
     for (const session of this.sessions.values()) {
       let changed = false;
       for (const msg of session.messages) {
@@ -1787,6 +1791,16 @@ export class ChatAgent {
     let delegatedToPlugin = false;
     let activeDelegatedRunId: string | null = null;
     let explicitFailure = false;
+    let didActivateBrowserVeil = false;
+    const setVeil = (stage: AiVeilStage, label?: string, progress?: string) => {
+      if (stage !== 'idle') {
+        didActivateBrowserVeil = true;
+      }
+      const fn = this.browserEngine.setAiVeilState;
+      if (typeof fn === 'function') {
+        void fn.call(this.browserEngine, stage, label, progress).catch(() => {});
+      }
+    };
     const isCurrentTurnAborted = (): boolean => {
       if (runAbortCtrl.signal.aborted) return true;
       if (delegatedToPlugin) {
@@ -1989,6 +2003,7 @@ export class ChatAgent {
 
     for (let step = 0; step < MAX_HARNESS_STEPS; step++) {
       if (isCurrentTurnAborted()) {
+        if (didActivateBrowserVeil) setVeil('idle');
         assistantMsg.status = 'done';
         assistantMsg.actionSummary = '已停止';
         assistantMsg.text = stripThinkingTags(finalReplyText) || '已按你的要求停止本次任务。';
@@ -2030,6 +2045,7 @@ export class ChatAgent {
         });
       } catch (stepErr) {
         if (isCurrentTurnAborted()) {
+          if (didActivateBrowserVeil) setVeil('idle');
           assistantMsg.status = 'done';
           assistantMsg.actionSummary = '已停止';
           if (assistantMsg.text === '正在思考...' || assistantMsg.text === '正在规划并观察网页...') {
@@ -2058,11 +2074,14 @@ export class ChatAgent {
         explicitFailure = true;
         if (harnessRunId) {
           await this.orchestrator.finalizeHarnessRun(harnessRunId, 'failed', errText, undefined, false);
+        } else if (didActivateBrowserVeil) {
+          setVeil('idle');
         }
         throw stepErr;
       }
 
       if (isCurrentTurnAborted()) {
+        if (didActivateBrowserVeil) setVeil('idle');
         assistantMsg.status = 'done';
         assistantMsg.actionSummary = '已停止';
         if (assistantMsg.text === '正在思考...' || assistantMsg.text === '正在规划并观察网页...') {
@@ -2230,6 +2249,7 @@ export class ChatAgent {
 
         try {
           if (toolName === 'take_snapshot') {
+            setVeil('observe', '正在观察页面', '结构解析');
             const stepId = this.pushTraceStep(assistantMsg, {
               tool: 'observe',
               title: '观察当前页面结构',
@@ -2326,6 +2346,7 @@ export class ChatAgent {
               detail: sel || (searchTxt ? `关键词「${searchTxt}」` : '检查 iframe 与容器'),
               status: 'running',
             });
+            setVeil('observe', '正在检查页面结构', 'DOM 探针');
             const domRes = await this.browserEngine.inspectDom({
               selector: sel,
               searchText: searchTxt,
@@ -2354,6 +2375,7 @@ export class ChatAgent {
             }
           } else if (toolName === 'navigate') {
             const targetUrl = normalizeTargetUrl(String(args.url || ''));
+            setVeil('observe', '正在打开目标网页');
             const stepId = this.pushTraceStep(assistantMsg, {
               tool: 'navigate',
               title: '打开目标网页',
@@ -2385,6 +2407,7 @@ export class ChatAgent {
             });
             toolResultObj = { ok: true, url: landed, title };
           } else if (toolName === 'click_element') {
+            setVeil('observe', '正在操作网页');
             const uid = String(args.uid || '');
             const label = String(args.label || uid);
             const recordFlag = args.record_as_pre_action !== false;
@@ -2443,6 +2466,7 @@ export class ChatAgent {
             }
             toolResultObj = res as unknown as Record<string, unknown>;
           } else if (toolName === 'fill_input') {
+            setVeil('observe', '正在输入检索条件');
             const uid = String(args.uid || '');
             const text = String(args.text || '');
             const submit = args.submit !== false;
@@ -2469,6 +2493,7 @@ export class ChatAgent {
             });
             toolResultObj = res as unknown as Record<string, unknown>;
           } else if (toolName === 'scroll_page') {
+            setVeil('observe', '正在滚动加载内容');
             const direction = args.direction === 'up' ? 'up' : 'down';
             const times = typeof args.times === 'number' ? args.times : 2;
             const selector =
@@ -2607,6 +2632,7 @@ export class ChatAgent {
               listStartUrl = safeListUrl;
             }
 
+            setVeil('list', '提取列表');
             const res = await this.orchestrator.runListRuleDirect({
               runId: ensureHarnessRunStarted(safeListUrl),
               url: safeListUrl,
@@ -2621,6 +2647,7 @@ export class ChatAgent {
                   : undefined,
               maxPages,
             });
+            setVeil('list', '提取列表', `${res.filteredCount} 条`);
             const afterExtractUrl = this.browserEngine.getCurrentUrl();
             if (isValidHttpUrl(afterExtractUrl)) {
               resolvedListUrl = afterExtractUrl;
@@ -2721,6 +2748,7 @@ export class ChatAgent {
             } else {
               enteredDetailInspection = true;
               inspectDomCalls = 0;
+              setVeil('detail', '正在检查详情页结构');
               const detailUrl = normalizeTargetUrl(rows[rowIndex][linkKey]);
               await this.browserEngine.navigate(detailUrl, 18_000);
               // Best-effort scroll: never abort detail inspection on heavy streaming/liveblog pages
@@ -2884,6 +2912,7 @@ export class ChatAgent {
               status: 'running',
             });
 
+            setVeil('detail', '抓取文章正文', `0 / ${Math.min(maxItems, totalAvailable)}`);
             const batchRes = await this.orchestrator.runDetailBatchDirect({
               runId: ensureHarnessRunStarted(),
               linkFieldKey: optStr(args.link_field_key),
@@ -2892,6 +2921,7 @@ export class ChatAgent {
               wantSummary,
               wantComments,
               onProgress: (cur, tot) => {
+                setVeil('detail', '抓取文章正文', `${cur} / ${tot}`);
                 const tierNow = this.orchestrator.getState()?.activeTier;
                 const tierLabel = tierNow === 'http_fast' ? 'L1 极速' : 'L3 浏览器';
                 this.updateTraceStep(assistantMsg, stepId, {
@@ -2941,6 +2971,7 @@ export class ChatAgent {
             }
           } else if (toolName === 'click_visual_point') {
             didInteractWithBrowser = true;
+            setVeil('observe', '正在视觉交互');
             const xPct = Number(args.x_percent);
             const yPct = Number(args.y_percent);
             const label = String(args.label || '').trim() || `视觉坐标 (${xPct.toFixed(1)}%, ${yPct.toFixed(1)}%)`;
@@ -2991,18 +3022,21 @@ export class ChatAgent {
             });
             assistantMsg.status = 'paused_human';
             this.emitMessages(sessionId, true);
+            setVeil('human', '等待人工验证', '已暂停');
 
             const resumed = await this.orchestrator.pauseHarnessForHuman(
               ensureHarnessRunStarted(),
               reason
             );
             if (!resumed) {
+              setVeil('idle');
               this.updateTraceStep(assistantMsg, stepId, {
                 status: 'warning',
                 title: '已取消等待',
               });
               toolResultObj = { resumed: false, reason: '用户已停止任务' };
             } else {
+              setVeil('observe', '人工验证完成，继续处理');
               assistantMsg.status = 'running';
               this.updateTraceStep(assistantMsg, stepId, {
                 status: 'done',
@@ -3088,6 +3122,7 @@ export class ChatAgent {
             const wantSingleComments = Boolean(
               args.want_comments || args.comment_item_selector
             );
+            setVeil('detail', '正在提取文章正文');
             const artRes = await this.orchestrator.runArticleRuleDirect({
               runId: ensureHarnessRunStarted(),
               url: this.browserEngine.getCurrentUrl(),
@@ -4014,6 +4049,7 @@ export class ChatAgent {
     }
 
     if (isCurrentTurnAborted()) {
+      if (didActivateBrowserVeil) setVeil('idle');
       assistantMsg.status = 'done';
       assistantMsg.actionSummary = '已停止';
       if (assistantMsg.text === '正在思考...' || assistantMsg.text === '正在规划并观察网页...') {
@@ -4035,6 +4071,9 @@ export class ChatAgent {
             didMutateData
           )) || this.orchestrator.getState()
         : null;
+    if (didActivateBrowserVeil && !delegatedToPlugin && !harnessRunId) {
+      setVeil('done', '处理完成');
+    }
 
     assistantMsg.status = 'done';
     assistantMsg.tokenDelta = totalUsage.totalTokens;
@@ -4064,6 +4103,7 @@ export class ChatAgent {
     this.emitMessages(sessionId, true);
     } catch (unhandledErr) {
       if (!explicitFailure && isCurrentTurnAborted()) {
+        if (didActivateBrowserVeil) setVeil('idle');
         assistantMsg.status = 'done';
         assistantMsg.actionSummary = '已停止';
         if (assistantMsg.text === '正在思考...' || assistantMsg.text === '正在规划并观察网页...') {
@@ -4076,6 +4116,8 @@ export class ChatAgent {
       const curState = this.orchestrator.getState();
       if (harnessRunId && curState && curState.runId === harnessRunId && curState.status === 'running') {
         await this.orchestrator.finalizeHarnessRun(harnessRunId, 'failed', errMsg, undefined, false).catch(() => {});
+      } else if (didActivateBrowserVeil) {
+        setVeil('idle');
       }
       throw unhandledErr;
     } finally {

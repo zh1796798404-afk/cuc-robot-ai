@@ -33,7 +33,7 @@ import {
   normalizeRowDateColumns,
   pickHigherPrecisionDate,
 } from '@shared/dateNormalizer';
-import { BrowserEngine, normalizeTargetUrl } from './browserEngine';
+import { BrowserEngine, normalizeTargetUrl, type AiVeilStage } from './browserEngine';
 import { applyRowFilters } from './rowFilter';
 import {
   benchmarkPluginTier,
@@ -370,6 +370,13 @@ export class HarvestOrchestrator {
     }
   }
 
+  private setVeil(stage: AiVeilStage, label?: string, progress?: string): void {
+    const fn = this.browserEngine.setAiVeilState;
+    if (typeof fn === 'function') {
+      void fn.call(this.browserEngine, stage, label, progress).catch(() => {});
+    }
+  }
+
   private async enterHumanPause(runId: string, reason: string): Promise<boolean> {
     if (this.isRunCancelled(runId) || !this.state || this.state.runId !== runId) {
       return false;
@@ -378,6 +385,7 @@ export class HarvestOrchestrator {
     this.state.humanReason = reason;
     this.pushStep(runId, 'warning', '等待人工接管操作', reason);
     this.showHumanTakeoverNotification(reason);
+    this.setVeil('human', '等待人工验证', '已暂停');
 
     if (!this.pausePromise) {
       this.pausePromise = new Promise<void>((resolve) => {
@@ -412,6 +420,7 @@ export class HarvestOrchestrator {
     }
     this.pushStep(this.state.runId, 'warning', '已切换至人工接管模式', this.state.humanReason);
     this.showHumanTakeoverNotification(this.state.humanReason);
+    this.setVeil('human', '等待人工验证', '已暂停');
   }
 
   async resumeFromHuman(): Promise<void> {
@@ -419,14 +428,19 @@ export class HarvestOrchestrator {
     this.state.status = 'running';
     this.state.humanReason = undefined;
     this.pushStep(this.state.runId, 'info', '人工操作完成，正在继续采集...');
+    this.setVeil('observe', '人工验证完成，继续采集');
     this.releasePauseGate();
   }
 
   async stopHarvest(): Promise<void> {
-    if (!this.state) return;
+    if (!this.state) {
+      this.setVeil('idle');
+      return;
+    }
     const runId = this.state.runId;
     this.stopRequestedForRun = runId;
     this.releasePauseGate();
+    this.setVeil('idle');
 
     if (this.state.status === 'running' || this.state.status === 'paused_human') {
       this.state.status = 'stopped';
@@ -532,6 +546,7 @@ export class HarvestOrchestrator {
 
     this.state = initialState;
     this.emitState();
+    this.setVeil('observe', isPluginMode ? '启动插件采集' : '正在观察页面', '结构解析');
 
     if (isPluginMode && plugin) {
       void this.runPluginWorkflow(
@@ -756,6 +771,7 @@ export class HarvestOrchestrator {
 
     this.state = initialState;
     this.emitState();
+    this.setVeil('detail', '抓取文章正文', `0 / ${Math.min(maxItems, sourceRows.length)}`);
 
     void this.runStandaloneDetailEnrichWorkflow(
       runId,
@@ -879,6 +895,7 @@ export class HarvestOrchestrator {
 
     this.state = initialState;
     this.emitState();
+    this.setVeil('observe', 'AI 自愈诊断', plugin.name.slice(0, 14));
 
     void this.runHealAndRetryWorkflow(runId, plugin, targetUrl, maxPages).catch((err) =>
       this.failRun(runId, err)
@@ -1555,6 +1572,7 @@ export class HarvestOrchestrator {
     if (!(await this.waitIfPaused(runId))) return;
 
     // Extract page 1 locally (0 token)
+    this.setVeil('list', '提取列表', '第 1 页');
     this.pushStep(runId, 'info', '正在本地解析第 1 页内容（消耗 0 Token）...');
     let firstRes = await this.browserEngine.executePluginExtract(plugin.extract);
     if (this.isRunCancelled(runId)) return;
@@ -1638,6 +1656,7 @@ export class HarvestOrchestrator {
         }
       }
       this.state.rows = collected;
+      this.setVeil('list', '提取列表', `${collected.length} 条`);
       this.pushStep(
         runId,
         'success',
@@ -1865,6 +1884,7 @@ export class HarvestOrchestrator {
     );
 
     // Execute generated declarative rule locally on page 1 (draws highlights)
+    this.setVeil('list', '提取列表', '第 1 页');
     this.pushStep(runId, 'info', '正在用生成的声明式规则本地执行第 1 页并高亮元素...');
     const localFirst = await this.browserEngine.executePluginExtract(plan.extract);
     if (this.isRunCancelled(runId) || !this.state || this.state.runId !== runId) return;
@@ -2285,6 +2305,7 @@ export class HarvestOrchestrator {
           progressDone++;
           this.state.detailProgress = { current: progressDone, total: totalTargets };
           this.emitState();
+          this.setVeil('detail', '抓取文章正文', `${progressDone} / ${totalTargets}`);
           onProgress?.(progressDone, totalTargets, this.state.rows[item.rowIndex]?.title);
           try {
             await this.browserEngine.navigate(item.detailUrl, 20_000);
@@ -2359,6 +2380,7 @@ export class HarvestOrchestrator {
         progressDone++;
         this.state.detailProgress = { current: progressDone, total: totalTargets };
         this.emitState();
+        this.setVeil('detail', '抓取文章正文', `${progressDone} / ${totalTargets}`);
         onProgress?.(progressDone, totalTargets, this.state.rows[r.item.rowIndex]?.title);
 
         if (r.ok) {
@@ -2566,6 +2588,7 @@ export class HarvestOrchestrator {
     }
 
     this.state.detailProgress = { current: 0, total: targets.length };
+    this.setVeil('detail', '抓取文章正文', `0 / ${targets.length}`);
 
     // Tier L1 ultra-fast detail batch path (disabled when comments require JS hydration/scrolling)
     const shouldTryL1Detail =
@@ -2638,6 +2661,7 @@ export class HarvestOrchestrator {
 
       const { rowIndex, detailUrl } = targets[idx];
       this.state.detailProgress = { current: idx + 1, total: targets.length };
+      this.setVeil('detail', '抓取文章正文', `${idx + 1} / ${targets.length}`);
       this.pushStep(
         runId,
         'info',
@@ -3337,6 +3361,7 @@ export class HarvestOrchestrator {
     }
 
     this.state.detailProgress = { current: 0, total: targets.length };
+    this.setVeil('detail', '抓取文章正文', `0 / ${targets.length}`);
     this.emitState();
 
     let completedCount = 0;
@@ -3546,6 +3571,7 @@ export class HarvestOrchestrator {
         const progressNum = idx + 2;
         this.state.detailProgress = { current: progressNum, total: targets.length };
         this.emitState();
+        this.setVeil('detail', '抓取文章正文', `${progressNum} / ${targets.length}`);
         onProgress?.(progressNum, targets.length, this.state.rows[rowIndex]?.title);
 
         try {
@@ -3773,6 +3799,17 @@ export class HarvestOrchestrator {
     }
     this.resolvedListUrlByRun.delete(runId);
     this.detailBenchHintByRun.delete(runId);
+    if (status === 'completed') {
+      const doneProg =
+        this.state.pageType === 'article'
+          ? '正文已同步'
+          : this.state.rows.length > 0
+            ? `${this.state.rows.length} 条已同步`
+            : undefined;
+      this.setVeil('done', '采集完成', doneProg);
+    } else {
+      this.setVeil('idle');
+    }
     return cloneState(this.state);
   }
 
@@ -3786,6 +3823,7 @@ export class HarvestOrchestrator {
     for (let page = 2; page <= pagination.maxPages; page++) {
       if (!(await this.waitIfPaused(runId))) return;
 
+      this.setVeil('list', '提取列表', `第 ${page} / ${pagination.maxPages} 页`);
       this.pushStep(
         runId,
         'info',
@@ -3944,6 +3982,13 @@ export class HarvestOrchestrator {
       summaryDetail
     );
     this.saveStateToHistory(this.state);
+    const doneProg =
+      this.state.pageType === 'article'
+        ? '正文已同步'
+        : this.state.rows.length > 0
+          ? `${this.state.rows.length} 条已同步`
+          : undefined;
+    this.setVeil('done', '采集完成', doneProg);
   }
 
   private failRun(runId: string, err: unknown): void {
@@ -3954,6 +3999,7 @@ export class HarvestOrchestrator {
     this.state.error = message;
     this.state.finishedAt = new Date().toISOString();
     this.pushStep(runId, 'error', '采集未能完成', message);
+    this.setVeil('idle');
   }
 
   private saveStateToHistory(state: HarvestRunState): void {

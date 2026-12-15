@@ -12,6 +12,8 @@ import { matchUrlPattern } from '@shared/pluginSchema';
 
 export type MainView = 'browser' | 'result' | 'plugins' | 'schedules';
 
+export type AiVeilStage = 'idle' | 'running' | 'human' | 'done';
+
 export type ToastLevel = 'success' | 'info' | 'warning' | 'error';
 
 export interface ToastItem {

@@ -28,6 +28,629 @@ export { applyRowFilters, formatLocalDateYMD };
 
 export const USER_PARTITION = 'persist:webharvester-user';
 const REGION_CAPTURE_PREFIX = '__WH_REGION__:';
+const REGION_CAPTURE_CANCEL_PREFIX = '__WH_REGION_CANCEL__:';
+
+export type AiVeilStage = 'idle' | 'observe' | 'list' | 'detail' | 'human' | 'done';
+
+const AI_VEIL_HOST_ID = '__cuc_ai_veil_host__';
+
+function buildAiVeilInjectScript(payload: {
+  stage: AiVeilStage;
+  label?: string;
+  progress?: string;
+  tempHidden: boolean;
+}): string {
+  const payloadJson = JSON.stringify(payload);
+  return `((initPayload) => {
+    try {
+      const HOST_ID = ${JSON.stringify(AI_VEIL_HOST_ID)};
+      const existingHost = document.getElementById(HOST_ID);
+      const existingCtrl = window.__cucAiVeilCtrl;
+
+      if (existingCtrl && typeof existingCtrl.update === 'function' && existingHost && existingHost.isConnected) {
+        existingCtrl.update(initPayload);
+        return true;
+      }
+
+      if (existingCtrl && typeof existingCtrl.teardown === 'function') {
+        try { existingCtrl.teardown(); } catch {}
+      } else if (existingHost) {
+        try { existingHost.remove(); } catch {}
+      }
+
+      if (!initPayload || initPayload.stage === 'idle') {
+        return true;
+      }
+
+      const mountRoot = document.documentElement || document.body;
+      if (!mountRoot) return false;
+
+      const host = document.createElement('div');
+      host.id = HOST_ID;
+      host.setAttribute('aria-hidden', 'true');
+      host.style.cssText =
+        'position:fixed!important;inset:0!important;width:100vw!important;height:100vh!important;' +
+        'pointer-events:none!important;z-index:2147483645!important;margin:0!important;padding:0!important;' +
+        'border:0!important;background:transparent!important;overflow:hidden!important;' +
+        'contain:layout style paint!important;';
+      if (initPayload.tempHidden) {
+        host.style.display = 'none';
+      }
+
+      const shadow = host.attachShadow({ mode: 'closed' });
+
+      const styleEl = document.createElement('style');
+      styleEl.textContent = [
+        ':host{all:initial;position:fixed;inset:0;pointer-events:none;}',
+        'canvas{position:fixed;inset:0;width:100%;height:100%;display:block;pointer-events:none;}',
+        '.cuc-cap{position:fixed;bottom:16px;left:50%;transform:translateX(-50%);display:inline-flex;align-items:center;gap:8px;height:30px;padding:0 13px 0 10px;border-radius:999px;background:rgba(255,255,255,0.80);backdrop-filter:blur(20px) saturate(180%);-webkit-backdrop-filter:blur(20px) saturate(180%);border:0.5px solid rgba(15,23,42,0.11);box-shadow:0 6px 24px rgba(15,23,42,0.075),0 1px 2px rgba(15,23,42,0.04);color:#1c1f23;font-family:"PingFang SC",-apple-system,BlinkMacSystemFont,"SF Pro Text","Hiragino Sans GB","Microsoft YaHei",sans-serif;font-size:12px;font-weight:500;letter-spacing:-0.005em;line-height:1;pointer-events:none;white-space:nowrap;opacity:0;transition:opacity 0.35s ease,transform 0.38s cubic-bezier(0.22,1,0.36,1),background-color 0.3s ease,color 0.3s ease;}',
+        '.cuc-cap.visible{opacity:1;transform:translateX(-50%) translateY(0) scale(1);}',
+        '.cuc-cap.hidden{opacity:0;transform:translateX(-50%) translateY(8px) scale(0.96);}',
+        '.cuc-cap.dark{background:rgba(15,23,42,0.78);border-color:rgba(255,255,255,0.14);box-shadow:0 8px 28px rgba(0,0,0,0.42);color:#f1f5f9;}',
+        '.cuc-dot-wrap{position:relative;width:8px;height:8px;display:inline-flex;align-items:center;justify-content:center;flex-shrink:0;}',
+        '.cuc-dot-core{width:5.5px;height:5.5px;border-radius:50%;background:#4F46E5;transition:background-color 0.4s ease;}',
+        '.cuc-dot-ring{position:absolute;inset:-2.5px;border-radius:50%;border:1px solid rgba(99,102,241,0.40);animation:cucCapHalo 2.6s ease-out infinite;}',
+        '@keyframes cucCapHalo{0%{transform:scale(0.75);opacity:0.75;}100%{transform:scale(1.65);opacity:0;}}',
+        '.cuc-sep{width:1px;height:11px;background:rgba(28,31,35,0.12);flex-shrink:0;}',
+        '.cuc-cap.dark .cuc-sep{background:rgba(255,255,255,0.16);}',
+        '.cuc-prog{font-family:"SF Mono",ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:11px;color:rgba(28,31,35,0.56);}',
+        '.cuc-cap.dark .cuc-prog{color:#94a3b8;}',
+      ].join('');
+
+      const canvas = document.createElement('canvas');
+      const capsule = document.createElement('div');
+      capsule.className = 'cuc-cap hidden';
+
+      const dotWrap = document.createElement('span');
+      dotWrap.className = 'cuc-dot-wrap';
+      const dotRing = document.createElement('span');
+      dotRing.className = 'cuc-dot-ring';
+      const dotCore = document.createElement('span');
+      dotCore.className = 'cuc-dot-core';
+      dotWrap.appendChild(dotRing);
+      dotWrap.appendChild(dotCore);
+
+      const labelEl = document.createElement('span');
+      const sepEl = document.createElement('span');
+      sepEl.className = 'cuc-sep';
+      const progEl = document.createElement('span');
+      progEl.className = 'cuc-prog';
+
+      capsule.appendChild(dotWrap);
+      capsule.appendChild(labelEl);
+      capsule.appendChild(sepEl);
+      capsule.appendChild(progEl);
+
+      shadow.appendChild(styleEl);
+      shadow.appendChild(canvas);
+      shadow.appendChild(capsule);
+      mountRoot.appendChild(host);
+
+      const DEFAULT_LABELS = {
+        observe: '正在观察页面',
+        list: '提取列表',
+        detail: '抓取文章正文',
+        human: '等待人工验证',
+        done: '采集完成',
+        idle: '',
+      };
+
+      const VERT_SRC = [
+        '#version 300 es',
+        'precision highp float;',
+        'const vec2 POS[3] = vec2[3](vec2(-1.0,-1.0),vec2(3.0,-1.0),vec2(-1.0,3.0));',
+        'out vec2 vUv;',
+        'void main(){',
+        '  vec2 p = POS[gl_VertexID];',
+        '  vUv = p * 0.5 + 0.5;',
+        '  gl_Position = vec4(p, 0.0, 1.0);',
+        '}',
+      ].join('\\n');
+
+      const FRAG_SRC = [
+        '#version 300 es',
+        'precision highp float;',
+        'in vec2 vUv;',
+        'out vec4 fragColor;',
+        'uniform vec2 uRes;',
+        'uniform float uTime;',
+        'uniform float uAlpha;',
+        'uniform float uDark;',
+        'uniform float uFocusY;',
+        'uniform float uDoneWave;',
+        'uniform vec3 uStageMix;',
+        'float hash(vec2 p){return fract(sin(dot(p,vec2(127.1,311.7)))*43758.5453123);}',
+        'float noise(vec2 p){',
+        '  vec2 i=floor(p); vec2 f=fract(p); vec2 u=f*f*(3.0-2.0*f);',
+        '  return mix(mix(hash(i),hash(i+vec2(1.0,0.0)),u.x),mix(hash(i+vec2(0.0,1.0)),hash(i+vec2(1.0,1.0)),u.x),u.y);',
+        '}',
+        'float fbm(vec2 p){',
+        '  float v=0.0; float a=0.5; mat2 m=mat2(0.8,0.6,-0.6,0.8);',
+        '  for(int i=0;i<4;i++){v+=a*noise(p); p=m*p*2.02; a*=0.5;}',
+        '  return v;',
+        '}',
+        'vec3 palIndigoVeil(float t){',
+        '  vec3 c0=vec3(0.145,0.388,0.922);',
+        '  vec3 c1=vec3(0.388,0.400,0.945);',
+        '  vec3 c2=vec3(0.506,0.549,0.973);',
+        '  vec3 c3=vec3(0.729,0.902,0.992);',
+        '  float x=fract(t)*4.0; float f=smoothstep(0.0,1.0,fract(x));',
+        '  if(x<1.0) return mix(c0,c1,f);',
+        '  if(x<2.0) return mix(c1,c2,f);',
+        '  if(x<3.0) return mix(c2,c3,f);',
+        '  return mix(c3,c0,f);',
+        '}',
+        'vec3 palChampagneAmber(float t){',
+        '  vec3 a0=vec3(0.851,0.467,0.024);',
+        '  vec3 a1=vec3(0.961,0.620,0.043);',
+        '  vec3 a2=vec3(0.988,0.827,0.302);',
+        '  float x=fract(t)*3.0; float f=smoothstep(0.0,1.0,fract(x));',
+        '  if(x<1.0) return mix(a0,a1,f);',
+        '  if(x<2.0) return mix(a1,a2,f);',
+        '  return mix(a2,a0,f);',
+        '}',
+        'vec3 palSereneEmerald(float t){',
+        '  vec3 e0=vec3(0.020,0.588,0.412);',
+        '  vec3 e1=vec3(0.063,0.725,0.506);',
+        '  vec3 e2=vec3(0.431,0.906,0.718);',
+        '  float x=fract(t)*3.0; float f=smoothstep(0.0,1.0,fract(x));',
+        '  if(x<1.0) return mix(e0,e1,f);',
+        '  if(x<2.0) return mix(e1,e2,f);',
+        '  return mix(e2,e0,f);',
+        '}',
+        'void main(){',
+        '  if(uAlpha<=0.001){fragColor=vec4(0.0);return;}',
+        '  vec2 px=vUv*uRes;',
+        '  float dLeft=px.x; float dRight=uRes.x-px.x; float dTop=uRes.y-px.y; float dBottom=px.y;',
+        '  float edgeDist=min(min(dLeft,dRight),min(dTop,dBottom));',
+        '  vec2 centered=(vUv-0.5)*vec2(uRes.x/max(1.0,uRes.y),1.0);',
+        '  float perimAngle=atan(centered.y,centered.x)/6.2831853+0.5;',
+        '  float slowT=uTime*0.087;',
+        '  float n1=fbm(vUv*vec2(3.2,2.2)+vec2(slowT*1.1,-slowT*0.8));',
+        '  float n2=fbm(vUv*vec2(5.4,3.8)-vec2(slowT*0.9,slowT*0.7)+n1*0.8);',
+        '  float colT=perimAngle-slowT+n1*0.24;',
+        '  vec3 col=palIndigoVeil(colT)*uStageMix.x+palChampagneAmber(colT+slowT*0.4)*uStageMix.y+palSereneEmerald(colT)*uStageMix.z;',
+        '  float breath=0.92+0.08*sin(uTime*1.15);',
+        '  float glassRim=exp(-pow(edgeDist/1.1,1.6))*0.18;',
+        '  float topSilk=pow(clamp(1.0-max(0.0,dTop-(n1-0.5)*5.0)/25.0,0.0,1.0),3.3);',
+        '  float yTopDown=1.0-vUv.y;',
+        '  float rightFocus=0.58+0.42*exp(-pow((yTopDown-uFocusY)/0.34,2.0));',
+        '  float rightSilk=pow(clamp(1.0-max(0.0,dRight-(n2-0.5)*5.0)/28.0,0.0,1.0),3.2)*rightFocus;',
+        '  float trSeam=max(exp(-pow(dTop/1.9,1.45)),exp(-pow(dRight/2.1,1.45))*rightFocus);',
+        '  float waveDiag=(1.0-vUv.x)*0.45+(1.0-vUv.y)*0.55;',
+        '  float exhaleBand=exp(-pow((waveDiag-uDoneWave*1.15)/0.14,2.0))*sin(uDoneWave*3.14159);',
+        '  float exhaleBoost=exhaleBand*(topSilk+rightSilk+trSeam*0.8)*0.85;',
+        '  float silkMod=0.84+0.16*n1;',
+        '  vec3 outCol=mix(col,vec3(0.94,0.97,1.0),trSeam*0.34);',
+        '  float alpha=(glassRim+trSeam*0.72+(topSilk*0.44+rightSilk*0.52)*silkMod+exhaleBoost)*breath;',
+        '  alpha*=mix(0.92,1.14,uDark);',
+        '  float safety=smoothstep(32.0,14.0,edgeDist);',
+        '  alpha=clamp(alpha*safety*uAlpha,0.0,0.94);',
+        '  fragColor=vec4(outCol*alpha,alpha);',
+        '}',
+      ].join('\\n');
+
+      function initWebGL(el) {
+        let gl = null;
+        try {
+          gl = el.getContext('webgl2', {
+            alpha: true,
+            antialias: false,
+            depth: false,
+            stencil: false,
+            premultipliedAlpha: true,
+            preserveDrawingBuffer: false,
+            powerPreference: 'low-power',
+          });
+        } catch {
+          gl = null;
+        }
+        if (!gl) return null;
+        function compile(type, src) {
+          const sh = gl.createShader(type);
+          if (!sh) return null;
+          gl.shaderSource(sh, src);
+          gl.compileShader(sh);
+          if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) {
+            gl.deleteShader(sh);
+            return null;
+          }
+          return sh;
+        }
+        const vs = compile(gl.VERTEX_SHADER, VERT_SRC);
+        const fs = compile(gl.FRAGMENT_SHADER, FRAG_SRC);
+        if (!vs || !fs) return null;
+        const prog = gl.createProgram();
+        if (!prog) return null;
+        gl.attachShader(prog, vs);
+        gl.attachShader(prog, fs);
+        gl.linkProgram(prog);
+        gl.deleteShader(vs);
+        gl.deleteShader(fs);
+        if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) {
+          gl.deleteProgram(prog);
+          return null;
+        }
+        const vao = gl.createVertexArray();
+        const u = {
+          uRes: gl.getUniformLocation(prog, 'uRes'),
+          uTime: gl.getUniformLocation(prog, 'uTime'),
+          uAlpha: gl.getUniformLocation(prog, 'uAlpha'),
+          uDark: gl.getUniformLocation(prog, 'uDark'),
+          uFocusY: gl.getUniformLocation(prog, 'uFocusY'),
+          uDoneWave: gl.getUniformLocation(prog, 'uDoneWave'),
+          uStageMix: gl.getUniformLocation(prog, 'uStageMix'),
+        };
+        gl.useProgram(prog);
+        gl.clearColor(0, 0, 0, 0);
+        return { gl, prog, vao, u };
+      }
+
+      const glState = initWebGL(canvas);
+      const ctx2d = glState ? null : canvas.getContext('2d');
+
+      function parseBgLuminance(el) {
+        if (!el) return null;
+        try {
+          const bg = window.getComputedStyle(el).backgroundColor;
+          const m = bg && bg.match(/rgba?\\((\\d+),\\s*(\\d+),\\s*(\\d+)(?:,\\s*([\\d.]+))?\\)/);
+          if (!m) return null;
+          const a = m[4] === undefined ? 1 : parseFloat(m[4]);
+          if (a < 0.25) return null;
+          const r = parseInt(m[1], 10);
+          const g = parseInt(m[2], 10);
+          const b = parseInt(m[3], 10);
+          return (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255;
+        } catch {
+          return null;
+        }
+      }
+
+      function detectDarkPage() {
+        const bLum = parseBgLuminance(document.body);
+        if (bLum !== null) return bLum < 0.42;
+        const hLum = parseBgLuminance(document.documentElement);
+        if (hLum !== null) return hLum < 0.42;
+        return false;
+      }
+
+      let stage = initPayload.stage || 'observe';
+      let fadingOut = false;
+      let destroyed = false;
+      let rafId = 0;
+      let hardCleanupTimer = 0;
+      let doneFadeTimer = 0;
+      let isDark = detectDarkPage();
+      let lastDarkCheck = performance.now();
+
+      let alphaCur = 0;
+      let wCool = stage === 'human' || stage === 'done' ? 0 : 1;
+      let wAmb = stage === 'human' ? 1 : 0;
+      let wEm = stage === 'done' ? 1 : 0;
+      let doneWaveProg = 0;
+      let doneWaveActive = stage === 'done';
+
+      function clearTimers() {
+        if (hardCleanupTimer) {
+          clearTimeout(hardCleanupTimer);
+          hardCleanupTimer = 0;
+        }
+        if (doneFadeTimer) {
+          clearTimeout(doneFadeTimer);
+          doneFadeTimer = 0;
+        }
+      }
+
+      function applyCapsule(nextStage, label, progress) {
+        capsule.classList.toggle('dark', isDark);
+        if (nextStage === 'idle' || fadingOut) {
+          capsule.classList.remove('visible');
+          capsule.classList.add('hidden');
+          return;
+        }
+        const text = (label && String(label).trim()) || DEFAULT_LABELS[nextStage] || 'AI 运行中';
+        const prog = progress ? String(progress).trim() : '';
+        labelEl.textContent = text;
+        if (prog) {
+          sepEl.style.display = 'block';
+          progEl.style.display = 'inline';
+          progEl.textContent = prog;
+        } else {
+          sepEl.style.display = 'none';
+          progEl.style.display = 'none';
+          progEl.textContent = '';
+        }
+        if (nextStage === 'human') {
+          dotCore.style.background = '#d97706';
+          dotRing.style.borderColor = 'rgba(217, 119, 6, 0.45)';
+          dotRing.style.display = 'block';
+        } else if (nextStage === 'done') {
+          dotCore.style.background = '#059669';
+          dotRing.style.borderColor = 'rgba(5, 150, 105, 0.35)';
+          dotRing.style.display = 'none';
+        } else {
+          dotCore.style.background = '#4F46E5';
+          dotRing.style.borderColor = 'rgba(99, 102, 241, 0.40)';
+          dotRing.style.display = 'block';
+        }
+        capsule.classList.remove('hidden');
+        capsule.classList.add('visible');
+      }
+
+      function teardown() {
+        if (destroyed) return;
+        destroyed = true;
+        clearTimers();
+        if (rafId) {
+          cancelAnimationFrame(rafId);
+          rafId = 0;
+        }
+        window.removeEventListener('resize', onResize);
+        if (glState) {
+          try {
+            const { gl, prog, vao } = glState;
+            if (vao) gl.deleteVertexArray(vao);
+            if (prog) gl.deleteProgram(prog);
+            const loseExt = gl.getExtension('WEBGL_lose_context');
+            if (loseExt) loseExt.loseContext();
+          } catch {}
+        }
+        try {
+          if (host.parentNode) host.parentNode.removeChild(host);
+        } catch {}
+        try {
+          if (window.__cucAiVeilCtrl === ctrl) {
+            delete window.__cucAiVeilCtrl;
+          }
+        } catch {}
+      }
+
+      function scheduleStageTimers(nextStage) {
+        clearTimers();
+        if (nextStage === 'done') {
+          doneFadeTimer = setTimeout(() => {
+            if (destroyed || stage !== 'done') return;
+            fadingOut = true;
+            capsule.classList.remove('visible');
+            capsule.classList.add('hidden');
+          }, 1480);
+          // Hard fallback in case rAF is throttled when browser view is hidden
+          hardCleanupTimer = setTimeout(() => {
+            if (!destroyed && stage === 'done') teardown();
+          }, 2200);
+        } else if (nextStage === 'idle') {
+          fadingOut = true;
+          capsule.classList.remove('visible');
+          capsule.classList.add('hidden');
+          hardCleanupTimer = setTimeout(() => {
+            if (!destroyed && stage === 'idle') teardown();
+          }, 420);
+        }
+      }
+
+      let vpW = Math.max(1, window.innerWidth || 1);
+      let vpH = Math.max(1, window.innerHeight || 1);
+      function onResize() {
+        vpW = Math.max(1, window.innerWidth || 1);
+        vpH = Math.max(1, window.innerHeight || 1);
+      }
+      window.addEventListener('resize', onResize, { passive: true });
+
+      function drawCanvas2DFallback(w, h, dpr, elapsed, focusY) {
+        if (!ctx2d) return;
+        ctx2d.setTransform(dpr, 0, 0, dpr, 0, 0);
+        ctx2d.clearRect(0, 0, w, h);
+        if (alphaCur <= 0.004) return;
+
+        const breath = (0.92 + 0.08 * Math.sin(elapsed * 1.15)) * (isDark ? 1.12 : 0.94);
+        const a = Math.min(0.94, alphaCur * breath);
+        const mixColor = (cool, amb, em) => [
+          Math.round(cool[0] * wCool + amb[0] * wAmb + em[0] * wEm),
+          Math.round(cool[1] * wCool + amb[1] * wAmb + em[1] * wEm),
+          Math.round(cool[2] * wCool + amb[2] * wAmb + em[2] * wEm),
+        ];
+        const phase = 0.5 + 0.5 * Math.sin(elapsed * 0.55);
+        const cA = mixColor(
+          [37 + Math.round(62 * phase), 99 + Math.round(3 * phase), 235 + Math.round(6 * phase)],
+          [217, 119, 6],
+          [5, 150, 105]
+        );
+        const cB = mixColor(
+          [129 + Math.round(57 * (1 - phase)), 140 + Math.round(90 * (1 - phase)), 248],
+          [245, 158, 11],
+          [16, 185, 129]
+        );
+        const rgba = (c, op) => 'rgba(' + c[0] + ',' + c[1] + ',' + c[2] + ',' + (op * a).toFixed(4) + ')';
+
+        // 1px full-perimeter optical glass rim
+        ctx2d.save();
+        ctx2d.strokeStyle = rgba(cA, 0.16);
+        ctx2d.lineWidth = 1;
+        ctx2d.strokeRect(0.5, 0.5, w - 1, h - 1);
+
+        // Top 26px feathered silk mist
+        const topG = ctx2d.createLinearGradient(0, 0, 0, 26);
+        topG.addColorStop(0, rgba(cA, 0.52));
+        topG.addColorStop(0.18, rgba(cB, 0.24));
+        topG.addColorStop(0.52, rgba(cB, 0.06));
+        topG.addColorStop(1, rgba(cB, 0));
+        ctx2d.fillStyle = topG;
+        ctx2d.fillRect(0, 0, w, 26);
+
+        // Right 28px feathered silk bridge toward AI sidebar
+        const rightG = ctx2d.createLinearGradient(w, 0, Math.max(0, w - 28), 0);
+        rightG.addColorStop(0, rgba(cA, 0.58));
+        rightG.addColorStop(0.2, rgba(cB, 0.26));
+        rightG.addColorStop(0.56, rgba(cB, 0.06));
+        rightG.addColorStop(1, rgba(cB, 0));
+        ctx2d.fillStyle = rightG;
+        ctx2d.fillRect(Math.max(0, w - 28), 0, 28, h);
+
+        // Right soft focus swell
+        const fy = focusY * h;
+        const rad = ctx2d.createRadialGradient(w, fy, 0, w, fy, 130);
+        rad.addColorStop(0, rgba(cB, 0.22));
+        rad.addColorStop(0.35, rgba(cA, 0.08));
+        rad.addColorStop(1, rgba(cA, 0));
+        ctx2d.fillStyle = rad;
+        ctx2d.fillRect(Math.max(0, w - 30), Math.max(0, fy - 140), 30, 280);
+
+        // Crisp 1.8px luminous top & right seam
+        const topLine = ctx2d.createLinearGradient(0, 0, w, 0);
+        topLine.addColorStop(0, rgba(cA, 0.35));
+        topLine.addColorStop(0.55, rgba(cB, 0.78));
+        topLine.addColorStop(1, rgba([240, 247, 255], 0.82));
+        ctx2d.fillStyle = topLine;
+        ctx2d.fillRect(0, 0, w, 1.8);
+
+        const rightLine = ctx2d.createLinearGradient(0, 0, 0, h);
+        rightLine.addColorStop(0, rgba([240, 247, 255], 0.8));
+        rightLine.addColorStop(Math.max(0.1, Math.min(0.9, focusY)), rgba(cB, 0.85));
+        rightLine.addColorStop(1, rgba(cA, 0.32));
+        ctx2d.fillStyle = rightLine;
+        ctx2d.fillRect(Math.max(0, w - 2), 0, 2, h);
+
+        // Emerald exhale wave on done
+        if (doneWaveActive && doneWaveProg > 0 && doneWaveProg < 1) {
+          const ex = Math.sin(doneWaveProg * Math.PI) * 0.42;
+          const diagG = ctx2d.createLinearGradient(w, 0, w - 32, h);
+          diagG.addColorStop(Math.max(0, doneWaveProg - 0.14), 'rgba(110,231,183,0)');
+          diagG.addColorStop(doneWaveProg, 'rgba(110,231,183,' + (ex * a).toFixed(4) + ')');
+          diagG.addColorStop(Math.min(1, doneWaveProg + 0.14), 'rgba(110,231,183,0)');
+          ctx2d.fillStyle = diagG;
+          ctx2d.fillRect(Math.max(0, w - 30), 0, 30, h);
+        }
+        ctx2d.restore();
+      }
+
+      const tStart = performance.now();
+      let tPrev = tStart;
+
+      function renderFrame(now) {
+        if (destroyed) return;
+        rafId = requestAnimationFrame(renderFrame);
+
+        const dt = Math.min(0.05, Math.max(0.001, (now - tPrev) / 1000));
+        tPrev = now;
+        const elapsed = (now - tStart) / 1000;
+
+        if (now - lastDarkCheck > 2000) {
+          lastDarkCheck = now;
+          const nextDark = detectDarkPage();
+          if (nextDark !== isDark) {
+            isDark = nextDark;
+            capsule.classList.toggle('dark', isDark);
+          }
+        }
+
+        const targetAlpha = fadingOut || stage === 'idle' ? 0.0 : stage === 'done' ? 0.68 : 1.0;
+        const fadeSpeed = fadingOut ? 6.2 : 3.8;
+        alphaCur += (targetAlpha - alphaCur) * Math.min(1, dt * fadeSpeed);
+
+        if ((fadingOut || stage === 'idle') && alphaCur <= 0.006) {
+          teardown();
+          return;
+        }
+
+        if (doneWaveActive) {
+          doneWaveProg = Math.min(1, doneWaveProg + dt * 0.72);
+          if (doneWaveProg >= 1) doneWaveActive = false;
+        }
+
+        const isHuman = stage === 'human';
+        const isDone = stage === 'done';
+        wCool += ((isHuman || isDone ? 0 : 1) - wCool) * Math.min(1, dt * 3.2);
+        wAmb += ((isHuman ? 1 : 0) - wAmb) * Math.min(1, dt * 3.2);
+        wEm += ((isDone ? 1 : 0) - wEm) * Math.min(1, dt * 3.2);
+
+        const focusY = 0.44 + 0.22 * Math.sin(elapsed * 0.36);
+
+        const dpr = Math.min(window.devicePixelRatio || 1, 2);
+        const w = vpW;
+        const h = vpH;
+        const pw = Math.max(1, Math.round(w * dpr));
+        const ph = Math.max(1, Math.round(h * dpr));
+        if (canvas.width !== pw || canvas.height !== ph) {
+          canvas.width = pw;
+          canvas.height = ph;
+        }
+
+        if (glState) {
+          const { gl, vao, u } = glState;
+          gl.viewport(0, 0, pw, ph);
+          gl.clear(gl.COLOR_BUFFER_BIT);
+          gl.uniform2f(u.uRes, w, h);
+          gl.uniform1f(u.uTime, elapsed);
+          gl.uniform1f(u.uAlpha, alphaCur);
+          gl.uniform1f(u.uDark, isDark ? 1.0 : 0.0);
+          gl.uniform1f(u.uFocusY, focusY);
+          gl.uniform1f(u.uDoneWave, doneWaveProg);
+          gl.uniform3f(u.uStageMix, wCool, wAmb, wEm);
+          gl.bindVertexArray(vao);
+          gl.drawArrays(gl.TRIANGLES, 0, 3);
+          gl.bindVertexArray(null);
+        } else {
+          drawCanvas2DFallback(w, h, dpr, elapsed, focusY);
+        }
+      }
+
+      const ctrl = {
+        update(next) {
+          if (destroyed || !next) return;
+          const nextStage = next.stage || 'idle';
+          if (typeof next.tempHidden === 'boolean') {
+            host.style.display = next.tempHidden ? 'none' : '';
+          }
+          if (nextStage === 'idle') {
+            stage = 'idle';
+            scheduleStageTimers('idle');
+            return;
+          }
+          const wasDone = stage === 'done';
+          stage = nextStage;
+          fadingOut = false;
+          if (nextStage === 'done') {
+            if (!wasDone) {
+              doneWaveProg = 0;
+              doneWaveActive = true;
+            }
+            scheduleStageTimers('done');
+          } else {
+            doneWaveActive = false;
+            doneWaveProg = 0;
+            clearTimers();
+          }
+          applyCapsule(nextStage, next.label, next.progress);
+        },
+        setTempHidden(hidden) {
+          if (destroyed) return;
+          host.style.display = hidden ? 'none' : '';
+        },
+        teardown,
+      };
+
+      try {
+        Object.defineProperty(window, '__cucAiVeilCtrl', {
+          value: ctrl,
+          configurable: true,
+          writable: true,
+          enumerable: false,
+        });
+      } catch {
+        window.__cucAiVeilCtrl = ctrl;
+      }
+
+      if (stage === 'done') {
+        scheduleStageTimers('done');
+      }
+      applyCapsule(stage, initPayload.label, initPayload.progress);
+      rafId = requestAnimationFrame(renderFrame);
+      return true;
+    } catch {
+      return false;
+    }
+  })(${payloadJson})`;
+}
 
 export interface PluginExtractResult {
   pageType: 'list' | 'article';
@@ -206,6 +829,12 @@ export class BrowserEngine {
   private isLoading = false;
   private zoomFactor = 1.0;
   private readonly pickerPrefix = `__WH_PICK_${crypto.randomBytes(6).toString('hex')}__:`;
+  private currentVeilState: { stage: AiVeilStage; label?: string; progress?: string } = {
+    stage: 'idle',
+  };
+  private veilCleanupTimer: ReturnType<typeof setTimeout> | null = null;
+  private regionCaptureActive = false;
+  private veilTempHiddenDepth = 0;
 
   attach(win: BrowserWindow): void {
     this.win = win;
@@ -276,6 +905,9 @@ export class BrowserEngine {
       if (this.pickerActive) {
         void this.applyElementPickerInPage(true).catch(() => {});
       }
+      if (this.isAiVeilActive()) {
+        void this.applyAiVeilToCurrentPage().catch(() => {});
+      }
     });
 
     wc.on('did-navigate', () => {
@@ -318,6 +950,12 @@ export class BrowserEngine {
         } catch {
           // Ignore malformed region payload
         }
+        return;
+      }
+
+      if (msg.startsWith(REGION_CAPTURE_CANCEL_PREFIX)) {
+        this.regionCaptureActive = false;
+        void this.syncAiVeilTempHidden().catch(() => {});
       }
     });
 
@@ -327,6 +965,13 @@ export class BrowserEngine {
   }
 
   destroy(): void {
+    if (this.veilCleanupTimer) {
+      clearTimeout(this.veilCleanupTimer);
+      this.veilCleanupTimer = null;
+    }
+    this.currentVeilState = { stage: 'idle' };
+    this.regionCaptureActive = false;
+    this.veilTempHiddenDepth = 0;
     if (this.view) {
       try {
         if (this.win && !this.win.isDestroyed()) {
@@ -540,6 +1185,95 @@ export class BrowserEngine {
     });
 
     this.emitState();
+    if (this.isAiVeilActive()) {
+      void this.applyAiVeilToCurrentPage().catch(() => {});
+    }
+  }
+
+  isAiVeilActive(): boolean {
+    return (
+      this.currentVeilState.stage === 'observe' ||
+      this.currentVeilState.stage === 'list' ||
+      this.currentVeilState.stage === 'detail' ||
+      this.currentVeilState.stage === 'human'
+    );
+  }
+
+  async setAiVeilState(stage: AiVeilStage, label?: string, progress?: string): Promise<void> {
+    if (this.veilCleanupTimer) {
+      clearTimeout(this.veilCleanupTimer);
+      this.veilCleanupTimer = null;
+    }
+
+    this.currentVeilState = { stage, label, progress };
+
+    if (stage === 'done') {
+      this.veilCleanupTimer = setTimeout(() => {
+        this.veilCleanupTimer = null;
+        if (this.currentVeilState.stage === 'done') {
+          this.currentVeilState = { stage: 'idle' };
+        }
+      }, 2200);
+    }
+
+    await this.applyAiVeilToCurrentPage();
+  }
+
+  private async applyAiVeilToCurrentPage(): Promise<void> {
+    if (!this.view || this.view.webContents.isDestroyed()) return;
+    const wc = this.view.webContents;
+    const url = wc.getURL() || '';
+
+    if (this.currentVeilState.stage === 'idle') {
+      await wc
+        .executeJavaScript(
+          `(() => {
+            try {
+              const ctrl = window.__cucAiVeilCtrl;
+              if (ctrl && typeof ctrl.update === 'function') {
+                ctrl.update({ stage: 'idle' });
+              } else {
+                const h = document.getElementById(${JSON.stringify(AI_VEIL_HOST_ID)});
+                if (h) h.remove();
+              }
+            } catch {}
+          })()`,
+          true
+        )
+        .catch(() => {});
+      return;
+    }
+
+    if (!url || url === 'about:blank') return;
+
+    const script = buildAiVeilInjectScript({
+      stage: this.currentVeilState.stage,
+      label: this.currentVeilState.label,
+      progress: this.currentVeilState.progress,
+      tempHidden: this.regionCaptureActive || this.veilTempHiddenDepth > 0,
+    });
+    await wc.executeJavaScript(script, true).catch(() => {});
+  }
+
+  private async syncAiVeilTempHidden(): Promise<void> {
+    if (!this.view || this.view.webContents.isDestroyed()) return;
+    const shouldHide = this.regionCaptureActive || this.veilTempHiddenDepth > 0;
+    await this.view.webContents
+      .executeJavaScript(
+        `((hide) => {
+          try {
+            const ctrl = window.__cucAiVeilCtrl;
+            if (ctrl && typeof ctrl.setTempHidden === 'function') {
+              ctrl.setTempHidden(hide);
+            } else {
+              const h = document.getElementById(${JSON.stringify(AI_VEIL_HOST_ID)});
+              if (h) h.style.display = hide ? 'none' : '';
+            }
+          } catch {}
+        })(${shouldHide ? 'true' : 'false'})`,
+        true
+      )
+      .catch(() => {});
   }
 
   async goBack(): Promise<void> {
@@ -596,6 +1330,12 @@ export class BrowserEngine {
   async captureScreenshotBase64(): Promise<string | undefined> {
 
     if (!this.view || this.view.webContents.isDestroyed()) return undefined;
+    const shouldTemporarilyHideVeil = this.currentVeilState.stage !== 'idle';
+    if (shouldTemporarilyHideVeil) {
+      this.veilTempHiddenDepth++;
+      await this.syncAiVeilTempHidden();
+      await sleep(28);
+    }
     try {
       const image = await this.view.webContents.capturePage();
       if (image.isEmpty()) return undefined;
@@ -607,6 +1347,11 @@ export class BrowserEngine {
       return jpegBuf.toString('base64');
     } catch {
       return undefined;
+    } finally {
+      if (shouldTemporarilyHideVeil) {
+        this.veilTempHiddenDepth = Math.max(0, this.veilTempHiddenDepth - 1);
+        await this.syncAiVeilTempHidden();
+      }
     }
   }
 
@@ -4741,12 +5486,15 @@ export class BrowserEngine {
     if (this.pickerActive) {
       await this.setElementPicker(false);
     }
+    this.regionCaptureActive = true;
+    await this.syncAiVeilTempHidden();
     this.view.webContents.focus();
 
     const prefixJson = JSON.stringify(REGION_CAPTURE_PREFIX);
+    const cancelPrefixJson = JSON.stringify(REGION_CAPTURE_CANCEL_PREFIX);
     await this.view.webContents
       .executeJavaScript(
-        `((prefix) => {
+        `((prefix, cancelPrefix) => {
           if (window.__whRegionCaptureController && typeof window.__whRegionCaptureController.disable === 'function') {
             window.__whRegionCaptureController.disable();
           }
@@ -5088,6 +5836,15 @@ export class BrowserEngine {
               e.preventDefault();
               e.stopPropagation();
               cleanup();
+              try {
+                if (window.__cucAiVeilCtrl && typeof window.__cucAiVeilCtrl.setTempHidden === 'function') {
+                  window.__cucAiVeilCtrl.setTempHidden(false);
+                }
+                const cancelMsg = cancelPrefix + '1';
+                window.__whEventQueue = Array.isArray(window.__whEventQueue) ? window.__whEventQueue : [];
+                window.__whEventQueue.push(cancelMsg);
+                console.info(cancelMsg);
+              } catch {}
             }
           };
 
@@ -5099,13 +5856,14 @@ export class BrowserEngine {
           window.__whRegionCaptureController = {
             disable: cleanup,
           };
-        })(${prefixJson})`,
+        })(${prefixJson}, ${cancelPrefixJson})`,
         true
       )
       .catch(() => {});
   }
 
   async cancelRegionCapture(): Promise<void> {
+    this.regionCaptureActive = false;
     if (!this.view || this.view.webContents.isDestroyed()) return;
     await this.view.webContents
       .executeJavaScript(
@@ -5118,14 +5876,21 @@ export class BrowserEngine {
         true
       )
       .catch(() => {});
+    await this.syncAiVeilTempHidden();
   }
 
   private async handleRegionCaptured(regionContext: RegionDomContext): Promise<void> {
-    if (!this.view || this.view.webContents.isDestroyed()) return;
+    if (!this.view || this.view.webContents.isDestroyed()) {
+      this.regionCaptureActive = false;
+      return;
+    }
     // Brief wait for compositor frame after overlay teardown
     await sleep(45);
     const wc = this.view.webContents;
-    if (wc.isDestroyed()) return;
+    if (wc.isDestroyed()) {
+      this.regionCaptureActive = false;
+      return;
+    }
 
     try {
       const r = regionContext.rect;
@@ -5161,6 +5926,9 @@ export class BrowserEngine {
       }
     } catch {
       // Ignore transient capture failure
+    } finally {
+      this.regionCaptureActive = false;
+      await this.syncAiVeilTempHidden();
     }
   }
 }

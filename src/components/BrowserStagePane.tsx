@@ -14,7 +14,7 @@ import type {
   WebHarvesterPlugin,
 } from '@shared/types';
 import { findMatchingPlugins } from '@shared/pluginSchema';
-import { isImeComposingKeyEvent, normalizeUrlInput } from './types';
+import { isImeComposingKeyEvent, normalizeUrlInput, type AiVeilStage } from './types';
 
 interface BrowserStagePaneProps {
   browserState: BrowserState;
@@ -22,6 +22,7 @@ interface BrowserStagePaneProps {
   plugins: WebHarvesterPlugin[];
   regionCaptureActive: boolean;
   isBusy: boolean;
+  aiVeilStage?: AiVeilStage;
   onSyncBounds: (bounds: BrowserBounds) => void;
   onNavigate: (url: string) => void;
   onBack: () => void;
@@ -46,6 +47,7 @@ export const BrowserStagePane: React.FC<BrowserStagePaneProps> = ({
   plugins,
   regionCaptureActive,
   isBusy,
+  aiVeilStage = 'idle',
   onSyncBounds,
   onNavigate,
   onBack,
@@ -142,15 +144,31 @@ export const BrowserStagePane: React.FC<BrowserStagePaneProps> = ({
 
   const isHttps = hasRealPage && /^https:\/\//i.test(effectiveUrl);
   const zoomPercent = Math.round((browserState.zoomFactor || 1) * 100);
+  const showVeilChrome = aiVeilStage !== 'idle';
 
   return (
-    <div className="flex-1 min-w-0 min-h-0 flex flex-col bg-white overflow-hidden">
+    <div className="relative flex-1 min-w-0 min-h-0 flex flex-col bg-white overflow-hidden">
+      {/* Right-Edge Luminous 2px Silk Bridge (connects browser pane smoothly into AgentChatPane) */}
+      {showVeilChrome && (
+        <div
+          aria-hidden="true"
+          className={`ai-veil-bridge-y ai-veil-bridge-y--right ai-veil-bridge-y--${aiVeilStage}`}
+        />
+      )}
+
       {/* Minimal 42px Browser Address Bar (hidden on blank home to avoid duplicate URL inputs) */}
       {hasRealPage && (
         <div
-          className="h-[42px] shrink-0 bg-white px-2.5 flex items-center gap-1"
+          className="relative h-[42px] shrink-0 bg-white px-2.5 flex items-center gap-1"
           style={{ borderBottom: '1px solid var(--semi-color-border, rgba(28, 31, 35, 0.08))' }}
         >
+          {/* Razor-thin 1.5px Scheme D Editorial Indigo silk hairline along bottom of address bar */}
+          {showVeilChrome && (
+            <div
+              aria-hidden="true"
+              className={`ai-veil-hairline-x ai-veil-hairline-x--${aiVeilStage}`}
+            />
+          )}
           <Tooltip content="后退" position="top">
             <Button
               theme="borderless"
@@ -330,7 +348,20 @@ export const BrowserStagePane: React.FC<BrowserStagePaneProps> = ({
 
       {/* Stage Body: Clean Launch Home OR Embedded Native Browser Viewport */}
       {!hasRealPage ? (
-        <div className="flex-1 min-h-0 flex flex-col items-center justify-center px-8 bg-[#fafafa]">
+        <div className="relative flex-1 min-h-0 flex flex-col items-center justify-center px-8 bg-[#fafafa]">
+          {/* Seamless Scheme D Editorial Indigo Veil during brief blank-page navigation transition */}
+          {showVeilChrome && (
+            <>
+              <div
+                aria-hidden="true"
+                className={`ai-veil-hairline-x ai-veil-hairline-x--top ai-veil-hairline-x--${aiVeilStage}`}
+              />
+              <div
+                aria-hidden="true"
+                className={`ai-veil-stage-mist ai-veil-stage-mist--${aiVeilStage}`}
+              />
+            </>
+          )}
           <div className="w-full max-w-[540px] space-y-6 animate-subtle-in">
             <div className="text-center space-y-2">
               <div className="text-[19px] font-semibold tracking-[-0.015em] text-[#1c1f23]">
