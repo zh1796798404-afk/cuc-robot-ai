@@ -181,6 +181,7 @@ export async function initTauriBridgeIfNeeded(): Promise<void> {
     getSettings: () => callRpc('getSettings'),
     saveSettings: (patch) => callRpc('saveSettings', patch),
     testAiConnection: (settings) => callRpc('testAiConnection', settings),
+    openExternalUrl: (url) => callRpc('openExternalUrl', url),
     refineRows: (params) => callRpc('refineRows', params),
 
     // Browser

@@ -26,6 +26,7 @@ import {
 } from '@shared/dateNormalizer';
 import {
   callHarnessStep,
+  computeContextBudgets,
   toImageDataUrl,
   type HarnessMessage,
   type HarnessToolDefinition,
@@ -839,11 +840,16 @@ async function runWorkerAiAgentLoop(params: {
   let workerBatchDetailCalls = 0;
   let workerDeliveryGuardUsed = false;
 
+  const ctxBudgets = computeContextBudgets(settings.contextWindowTokens);
+
   for (let step = 0; step < MAX_STEPS; step += 1) {
     if (checkAborted()) break;
     updateStage(`AI 第 ${step + 1} 步思考与规划...`, { tokenUsed: tokenUsage.totalTokens });
 
-    const compacted = pruneOldWorkerScreenshots(compactOldWorkerSnapshots(harnessMessages, 1), 2);
+    const compacted = pruneOldWorkerScreenshots(
+      compactOldWorkerSnapshots(harnessMessages, ctxBudgets.maxSnapshots),
+      ctxBudgets.maxScreenshots
+    );
     const stepRes = await callHarnessStep({
       settings,
       messages: compacted,

@@ -31,10 +31,18 @@ export const TopBar: React.FC<TopBarProps> = ({
   onOpenSettings,
   disableDrag = false,
 }) => {
+  const isMac =
+    typeof window !== 'undefined' &&
+    (window.__CUC_ENGINE_BOOTSTRAP__?.platform
+      ? window.__CUC_ENGINE_BOOTSTRAP__.platform === 'macos'
+      : /Mac/i.test(navigator.platform || ''));
+
   return (
     <header
       data-tauri-drag-region={disableDrag ? undefined : ''}
-      className={`h-[46px] shrink-0 bg-white pl-[80px] pr-3.5 flex items-center justify-between gap-3 select-none ${
+      className={`h-[46px] shrink-0 bg-white ${
+        isMac ? 'pl-[80px]' : 'pl-3.5'
+      } pr-3.5 flex items-center justify-between gap-3 select-none ${
         disableDrag ? 'app-no-drag' : 'app-drag'
       }`}
       style={{ borderBottom: '1px solid var(--semi-color-border, rgba(28, 31, 35, 0.08))' }}

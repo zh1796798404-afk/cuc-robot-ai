@@ -120,10 +120,15 @@ export interface WebHarvesterPlugin {
   builtin?: boolean;
 }
 
+export type ApiProtocol = 'openai' | 'anthropic';
+
 export interface AppSettings {
+  apiProtocol: ApiProtocol;
   apiBaseUrl: string;
   apiKey: string;
   model: string;
+  contextWindowTokens: number;
+  onboardingCompleted: boolean;
   useVision: boolean;
   defaultMaxPages: number;
   delayMsMin: number;

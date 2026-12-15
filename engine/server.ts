@@ -15,7 +15,7 @@ import type {
   StartHarvestRequest,
   WebHarvesterPlugin,
 } from '@shared/types';
-import { BrowserWindow, setRendererEventBroadcaster } from './electronRuntimeShim';
+import { BrowserWindow, setRendererEventBroadcaster, shell } from './electronRuntimeShim';
 import { BrowserEngine } from '../electron/browserEngine';
 import { HarvestOrchestrator } from '../electron/harvestOrchestrator';
 import { SchedulerService } from '../electron/schedulerService';
@@ -146,6 +146,14 @@ const handlers: Record<string, ApiHandler> = {
   getSettings: () => localStore.getSettings(),
   saveSettings: ([patch]) => localStore.saveSettings(patch as Partial<AppSettings>),
   testAiConnection: ([settings]) => testAiConnection(settings as AppSettings),
+  openExternalUrl: async ([rawUrl]) => {
+    const url = String(rawUrl || '').trim();
+    if (!/^https?:\/\//i.test(url)) {
+      return { ok: false, error: '仅允许打开 http/https 外部链接' };
+    }
+    await shell.openExternal(url);
+    return { ok: true };
+  },
   refineRows: async ([params]) => {
     try {
       const p = params as {

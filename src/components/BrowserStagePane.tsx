@@ -173,7 +173,17 @@ export const BrowserStagePane: React.FC<BrowserStagePaneProps> = ({
               aria-label="前进"
             />
           </Tooltip>
-          <Tooltip content="刷新网页 (Cmd+R)" position="top">
+          <Tooltip
+            content={`刷新网页 (${
+              typeof window !== 'undefined' &&
+              (window.__CUC_ENGINE_BOOTSTRAP__?.platform
+                ? window.__CUC_ENGINE_BOOTSTRAP__.platform === 'macos'
+                : /Mac/i.test(navigator.platform || ''))
+                ? 'Cmd'
+                : 'Ctrl'
+            }+R)`}
+            position="top"
+          >
             <Button
               theme="borderless"
               type="tertiary"
@@ -227,10 +237,27 @@ export const BrowserStagePane: React.FC<BrowserStagePaneProps> = ({
               value={zoomPercent}
               onChange={(e) => onSetZoom(Number(e.target.value) / 100)}
               aria-label="网页缩放比例"
-              title="无极缩放网页（支持 Cmd +/-）"
+              title={`无极缩放网页（支持 ${
+                typeof window !== 'undefined' &&
+                (window.__CUC_ENGINE_BOOTSTRAP__?.platform
+                  ? window.__CUC_ENGINE_BOOTSTRAP__.platform === 'macos'
+                  : /Mac/i.test(navigator.platform || ''))
+                  ? 'Cmd'
+                  : 'Ctrl'
+              } +/-）`}
               className="w-[58px] h-[3px] accent-[#0064fa] cursor-pointer"
             />
-            <Tooltip content="点击重置 100%（Cmd 0 / Cmd ±）" position="top">
+            <Tooltip
+              content={`点击重置 100%（${
+                typeof window !== 'undefined' &&
+                (window.__CUC_ENGINE_BOOTSTRAP__?.platform
+                  ? window.__CUC_ENGINE_BOOTSTRAP__.platform === 'macos'
+                  : /Mac/i.test(navigator.platform || ''))
+                  ? 'Cmd'
+                  : 'Ctrl'
+              } 0 / ±）`}
+              position="top"
+            >
               <button
                 type="button"
                 onClick={() => onSetZoom(1.0)}

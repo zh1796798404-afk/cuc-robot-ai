@@ -128,6 +128,14 @@ function registerIpcHandlers(): void {
   ipcMain.handle(IPC_CHANNELS.AI_TEST_CONNECTION, (_event, settings: AppSettings) =>
     testAiConnection(settings)
   );
+  ipcMain.handle(IPC_CHANNELS.OS_OPEN_EXTERNAL, async (_event, rawUrl: string) => {
+    const url = String(rawUrl || '').trim();
+    if (!/^https?:\/\//i.test(url)) {
+      return { ok: false, error: '仅允许打开 http/https 外部链接' };
+    }
+    await shell.openExternal(url);
+    return { ok: true };
+  });
   ipcMain.handle(
     IPC_CHANNELS.AI_REFINE_ROWS,
     async (

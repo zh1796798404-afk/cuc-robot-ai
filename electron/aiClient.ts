@@ -92,11 +92,262 @@ export interface AiAnalysisPlan {
   usage: TokenUsage;
 }
 
-function normalizeEndpoint(baseUrl: string): string {
+export interface ContextBudgets {
+  maxScreenshots: number;
+  maxSnapshots: number;
+  maxPriorHistoryTurns: number;
+  maxBodySampleChars: number;
+}
+
+export function computeContextBudgets(contextWindowTokens?: number): ContextBudgets {
+  const ctx =
+    typeof contextWindowTokens === 'number' && Number.isFinite(contextWindowTokens)
+      ? contextWindowTokens
+      : 131072;
+  if (ctx <= 70_000) {
+    return {
+      maxScreenshots: 1,
+      maxSnapshots: 1,
+      maxPriorHistoryTurns: 4,
+      maxBodySampleChars: 3600,
+    };
+  }
+  if (ctx <= 180_000) {
+    return {
+      maxScreenshots: 2,
+      maxSnapshots: 1,
+      maxPriorHistoryTurns: 6,
+      maxBodySampleChars: 4800,
+    };
+  }
+  return {
+    maxScreenshots: 3,
+    maxSnapshots: 2,
+    maxPriorHistoryTurns: 10,
+    maxBodySampleChars: 8000,
+  };
+}
+
+function isAnthropicProtocol(settings: AppSettings): boolean {
+  return settings.apiProtocol === 'anthropic';
+}
+
+function normalizeOpenAiEndpoint(baseUrl: string): string {
   const clean = baseUrl.trim().replace(/\/+$/, '');
   if (clean.endsWith('/chat/completions')) return clean;
   if (clean.endsWith('/v1')) return `${clean}/chat/completions`;
   return `${clean}/v1/chat/completions`;
+}
+
+function normalizeAnthropicEndpoint(baseUrl: string): string {
+  const clean = baseUrl.trim().replace(/\/+$/, '');
+  if (clean.endsWith('/messages')) return clean;
+  if (clean.endsWith('/v1')) return `${clean}/messages`;
+  return `${clean}/v1/messages`;
+}
+
+function parseDataUrlToAnthropicImage(rawUrl: string): Record<string, unknown> | null {
+  const m = /^data:(image\/[a-zA-Z0-9.+-]+);base64,([\s\S]+)$/i.exec((rawUrl || '').trim());
+  if (!m) return null;
+  const mediaType = m[1].toLowerCase();
+  const safeMediaType =
+    mediaType === 'image/jpg'
+      ? 'image/jpeg'
+      : mediaType === 'image/png' ||
+          mediaType === 'image/jpeg' ||
+          mediaType === 'image/gif' ||
+          mediaType === 'image/webp'
+        ? mediaType
+        : 'image/jpeg';
+  return {
+    type: 'image',
+    source: {
+      type: 'base64',
+      media_type: safeMediaType,
+      data: m[2].trim(),
+    },
+  };
+}
+
+function convertContentToAnthropicBlocks(content: unknown): Array<Record<string, unknown>> {
+  if (typeof content === 'string') {
+    const t = content.trim();
+    return t ? [{ type: 'text', text: content }] : [];
+  }
+  if (!Array.isArray(content)) return [];
+  const blocks: Array<Record<string, unknown>> = [];
+  for (const part of content) {
+    if (!part || typeof part !== 'object') continue;
+    const p = part as Record<string, unknown>;
+    if (p.type === 'text' && typeof p.text === 'string' && p.text.length > 0) {
+      blocks.push({ type: 'text', text: p.text });
+    } else if (p.type === 'image_url') {
+      const imgUrl =
+        typeof (p.image_url as { url?: unknown } | undefined)?.url === 'string'
+          ? String((p.image_url as { url: string }).url)
+          : '';
+      const imgBlock = parseDataUrlToAnthropicImage(imgUrl);
+      if (imgBlock) blocks.push(imgBlock);
+    }
+  }
+  return blocks;
+}
+
+function safeParseToolArgs(raw: string): Record<string, unknown> {
+  if (!raw || !raw.trim()) return {};
+  try {
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : { value: parsed };
+  } catch {
+    return {};
+  }
+}
+
+export function buildAnthropicMessagesPayload(params: {
+  messages: Array<
+    | { role: 'system' | 'user' | 'assistant'; content: unknown; tool_calls?: HarnessToolCall[] }
+    | { role: 'tool'; tool_call_id: string; content: string }
+  >;
+  tools?: HarnessToolDefinition[];
+  model: string;
+  maxTokens: number;
+  temperature: number;
+}): Record<string, unknown> {
+  const systemParts: string[] = [];
+  const anthropicMsgs: Array<{ role: 'user' | 'assistant'; content: Array<Record<string, unknown>> }> = [];
+
+  const pushMerged = (role: 'user' | 'assistant', blocks: Array<Record<string, unknown>>) => {
+    if (blocks.length === 0) return;
+    const prev = anthropicMsgs[anthropicMsgs.length - 1];
+    if (prev && prev.role === role) {
+      prev.content.push(...blocks);
+    } else {
+      anthropicMsgs.push({ role, content: [...blocks] });
+    }
+  };
+
+  for (const m of params.messages) {
+    if (m.role === 'system') {
+      const text = typeof m.content === 'string' ? m.content.trim() : '';
+      if (text) systemParts.push(text);
+    } else if (m.role === 'user') {
+      const blocks = convertContentToAnthropicBlocks(m.content);
+      pushMerged('user', blocks.length > 0 ? blocks : [{ type: 'text', text: ' ' }]);
+    } else if (m.role === 'tool') {
+      pushMerged('user', [
+        {
+          type: 'tool_result',
+          tool_use_id: m.tool_call_id,
+          content: m.content || '',
+        },
+      ]);
+    } else if (m.role === 'assistant') {
+      const blocks = convertContentToAnthropicBlocks(m.content);
+      const tcs = Array.isArray(m.tool_calls) ? m.tool_calls : [];
+      for (const tc of tcs) {
+        blocks.push({
+          type: 'tool_use',
+          id: tc.id,
+          name: tc.function.name,
+          input: safeParseToolArgs(tc.function.arguments),
+        });
+      }
+      pushMerged('assistant', blocks.length > 0 ? blocks : [{ type: 'text', text: ' ' }]);
+    }
+  }
+
+  if (anthropicMsgs.length === 0 || anthropicMsgs[0].role !== 'user') {
+    anthropicMsgs.unshift({ role: 'user', content: [{ type: 'text', text: '请开始处理。' }] });
+  }
+
+  const payload: Record<string, unknown> = {
+    model: params.model,
+    max_tokens: params.maxTokens,
+    temperature: params.temperature,
+    messages: anthropicMsgs,
+  };
+  if (systemParts.length > 0) {
+    payload.system = systemParts.join('\n\n');
+  }
+  if (params.tools && params.tools.length > 0) {
+    payload.tools = params.tools.map((t) => ({
+      name: t.function.name,
+      description: t.function.description,
+      input_schema: t.function.parameters || { type: 'object', properties: {} },
+    }));
+  }
+  return payload;
+}
+
+interface AnthropicRawResponse {
+  content?: Array<{
+    type?: string;
+    text?: string;
+    thinking?: string;
+    id?: string;
+    name?: string;
+    input?: unknown;
+  }>;
+  stop_reason?: string;
+  usage?: {
+    input_tokens?: number;
+    output_tokens?: number;
+  };
+}
+
+export function parseAnthropicResponseToHarness(parsed: AnthropicRawResponse): HarnessStepResult {
+  const blocks = Array.isArray(parsed.content) ? parsed.content : [];
+  const textParts: string[] = [];
+  const thinkingParts: string[] = [];
+  const toolCalls: HarnessToolCall[] = [];
+
+  for (const b of blocks) {
+    if (!b || typeof b !== 'object') continue;
+    if (b.type === 'text' && typeof b.text === 'string') {
+      textParts.push(b.text);
+    } else if (b.type === 'thinking' && typeof b.thinking === 'string') {
+      thinkingParts.push(b.thinking);
+    } else if (b.type === 'tool_use' && b.name) {
+      toolCalls.push({
+        id: b.id || `toolu_${Math.random().toString(36).slice(2, 10)}`,
+        type: 'function',
+        function: {
+          name: b.name,
+          arguments: JSON.stringify(b.input ?? {}),
+        },
+      });
+    }
+  }
+
+  const joinedText = textParts.join('\n').trim();
+  const assistantMessage: HarnessAssistantMessage = {
+    role: 'assistant',
+    content: joinedText || null,
+    ...(thinkingParts.length > 0 ? { reasoning_content: thinkingParts.join('\n') } : {}),
+    ...(toolCalls.length > 0 ? { tool_calls: toolCalls } : {}),
+  };
+
+  const promptTokens = parsed.usage?.input_tokens ?? 0;
+  const completionTokens = parsed.usage?.output_tokens ?? 0;
+  const finishReason =
+    parsed.stop_reason === 'tool_use'
+      ? 'tool_calls'
+      : parsed.stop_reason === 'max_tokens'
+        ? 'length'
+        : parsed.stop_reason || 'stop';
+
+  return {
+    assistantMessage,
+    usage: {
+      promptTokens,
+      completionTokens,
+      totalTokens: promptTokens + completionTokens,
+      aiCalls: 1,
+    },
+    finishReason,
+  };
 }
 
 function extractJsonObject(rawText: string): unknown {
@@ -141,16 +392,41 @@ async function callChatCompletion(
   options?: { maxTokens?: number; temperature?: number }
 ): Promise<ChatCompletionResult> {
   if (!settings.apiBaseUrl || !settings.apiKey) {
-    throw new Error('尚未配置大模型 Base URL 或 API Key，请先在左侧「设置」中填写。');
+    throw new Error('尚未配置大模型 Base URL 或 API Key，请先在右上角「设置」中填写。');
   }
 
-  const endpoint = normalizeEndpoint(settings.apiBaseUrl);
-  const body = {
-    model: settings.model || 'deepseek-v4.1-flash',
-    messages,
-    max_tokens: options?.maxTokens ?? 4096,
-    temperature: options?.temperature ?? 0.1,
-  };
+  const useAnthropic = isAnthropicProtocol(settings);
+  const endpoint = useAnthropic
+    ? normalizeAnthropicEndpoint(settings.apiBaseUrl)
+    : normalizeOpenAiEndpoint(settings.apiBaseUrl);
+  const modelName = settings.model || 'deepseek-flash';
+  const maxTokens = options?.maxTokens ?? 4096;
+  const temperature = options?.temperature ?? 0.1;
+
+  const body = useAnthropic
+    ? buildAnthropicMessagesPayload({
+        messages,
+        model: modelName,
+        maxTokens,
+        temperature,
+      })
+    : {
+        model: modelName,
+        messages,
+        max_tokens: maxTokens,
+        temperature,
+      };
+
+  const headers: Record<string, string> = useAnthropic
+    ? {
+        'Content-Type': 'application/json',
+        'x-api-key': settings.apiKey,
+        'anthropic-version': '2023-06-01',
+      }
+    : {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${settings.apiKey}`,
+      };
 
   const invokeOnce = async (): Promise<ChatCompletionResult> => {
     const controller = new AbortController();
@@ -159,10 +435,7 @@ async function callChatCompletion(
     try {
       const resp = await fetch(endpoint, {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${settings.apiKey}`,
-        },
+        headers,
         body: JSON.stringify(body),
         signal: controller.signal,
       });
@@ -174,6 +447,16 @@ async function callChatCompletion(
         };
         err.status = resp.status;
         throw err;
+      }
+
+      if (useAnthropic) {
+        const parsed = JSON.parse(text) as AnthropicRawResponse;
+        const step = parseAnthropicResponseToHarness(parsed);
+        const content = step.assistantMessage.content || '';
+        if (!content.trim()) {
+          throw new Error('模型返回内容为空，请重试或增大 max_tokens。');
+        }
+        return { content, usage: step.usage };
       }
 
       const parsed = JSON.parse(text) as {
@@ -1123,17 +1406,40 @@ export async function callHarnessStep(params: {
     throw new Error('尚未配置大模型 Base URL 或 API Key，请先在右上角「设置」中填写。');
   }
 
-  const endpoint = normalizeEndpoint(settings.apiBaseUrl);
+  const useAnthropic = isAnthropicProtocol(settings);
+  const endpoint = useAnthropic
+    ? normalizeAnthropicEndpoint(settings.apiBaseUrl)
+    : normalizeOpenAiEndpoint(settings.apiBaseUrl);
+  const modelName = settings.model || 'deepseek-flash';
+
+  const headers: Record<string, string> = useAnthropic
+    ? {
+        'Content-Type': 'application/json',
+        'x-api-key': settings.apiKey,
+        'anthropic-version': '2023-06-01',
+      }
+    : {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${settings.apiKey}`,
+      };
 
   const invokeOnce = async (payloadMessages: HarnessMessage[]): Promise<HarnessStepResult> => {
-    const body = {
-      model: settings.model || 'deepseek-v4.1-flash',
-      messages: payloadMessages,
-      tools,
-      tool_choice: 'auto',
-      max_tokens: maxTokens,
-      temperature,
-    };
+    const body = useAnthropic
+      ? buildAnthropicMessagesPayload({
+          messages: payloadMessages,
+          tools,
+          model: modelName,
+          maxTokens,
+          temperature,
+        })
+      : {
+          model: modelName,
+          messages: payloadMessages,
+          tools,
+          tool_choice: 'auto',
+          max_tokens: maxTokens,
+          temperature,
+        };
 
     if (signal?.aborted) {
       throw new Error('USER_ABORTED');
@@ -1147,10 +1453,7 @@ export async function callHarnessStep(params: {
     try {
       const resp = await fetch(endpoint, {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${settings.apiKey}`,
-        },
+        headers,
         body: JSON.stringify(body),
         signal: controller.signal,
       });
@@ -1162,6 +1465,11 @@ export async function callHarnessStep(params: {
         };
         err.status = resp.status;
         throw err;
+      }
+
+      if (useAnthropic) {
+        const parsed = JSON.parse(text) as AnthropicRawResponse;
+        return parseAnthropicResponseToHarness(parsed);
       }
 
       const parsed = JSON.parse(text) as {

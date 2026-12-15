@@ -77,17 +77,36 @@ class LocalStore {
 
   getSettings(): AppSettings {
     this.ensureDir();
+    const envApiKey = process.env.DEFAULT_API_KEY || this.envDefaults.DEFAULT_API_KEY || '';
+    const envProtocolRaw = (
+      process.env.DEFAULT_API_PROTOCOL ||
+      this.envDefaults.DEFAULT_API_PROTOCOL ||
+      'openai'
+    ).toLowerCase();
+    const envProtocol: AppSettings['apiProtocol'] =
+      envProtocolRaw === 'anthropic' ? 'anthropic' : 'openai';
+    const envContextWindow = Number(
+      process.env.DEFAULT_CONTEXT_WINDOW_TOKENS ||
+        this.envDefaults.DEFAULT_CONTEXT_WINDOW_TOKENS ||
+        131072
+    );
+
     const defaults: AppSettings = {
+      apiProtocol: envProtocol,
       apiBaseUrl:
         process.env.DEFAULT_API_BASE_URL ||
         this.envDefaults.DEFAULT_API_BASE_URL ||
-        'https://api.iiiiitoken.com/v1',
-      apiKey:
-        process.env.DEFAULT_API_KEY || this.envDefaults.DEFAULT_API_KEY || '',
+        'https://api.deepseek.com',
+      apiKey: envApiKey,
       model:
         process.env.DEFAULT_MODEL ||
         this.envDefaults.DEFAULT_MODEL ||
-        'deepseek-v4.1-flash',
+        'deepseek-flash',
+      contextWindowTokens:
+        Number.isFinite(envContextWindow) && envContextWindow >= 16384
+          ? Math.min(2_097_152, Math.round(envContextWindow))
+          : 131072,
+      onboardingCompleted: Boolean(envApiKey.trim()),
       useVision: true,
       defaultMaxPages: 3,
       delayMsMin: 1200,
@@ -101,17 +120,41 @@ class LocalStore {
       saved.model === 'Deepseek-v4.1-Flash-1017'
         ? 'deepseek-v4.1-flash'
         : saved.model || defaults.model;
+    const resolvedApiKey = saved.apiKey !== undefined ? saved.apiKey : defaults.apiKey;
+    const resolvedProtocol: AppSettings['apiProtocol'] =
+      saved.apiProtocol === 'anthropic' || saved.apiProtocol === 'openai'
+        ? saved.apiProtocol
+        : defaults.apiProtocol;
+    const rawCtx = Number(saved.contextWindowTokens);
+    const resolvedContextWindow =
+      Number.isFinite(rawCtx) && rawCtx >= 16384
+        ? Math.min(2_097_152, Math.round(rawCtx))
+        : defaults.contextWindowTokens;
+    const resolvedOnboarding =
+      typeof saved.onboardingCompleted === 'boolean'
+        ? saved.onboardingCompleted
+        : Boolean(resolvedApiKey.trim());
+
     const merged: AppSettings = {
       ...defaults,
       ...saved,
+      apiProtocol: resolvedProtocol,
       apiBaseUrl: saved.apiBaseUrl || defaults.apiBaseUrl,
-      apiKey: saved.apiKey !== undefined ? saved.apiKey : defaults.apiKey,
+      apiKey: resolvedApiKey,
       model: migratedModel,
+      contextWindowTokens: resolvedContextWindow,
+      onboardingCompleted: resolvedOnboarding,
     };
 
     // Persist initial seeded config or legacy model auto-migration
     const settingsPath = path.join(this.ensureDir(), 'settings.json');
-    if (!fs.existsSync(settingsPath) || saved.model === 'Deepseek-v4.1-Flash-1017') {
+    if (
+      !fs.existsSync(settingsPath) ||
+      saved.model === 'Deepseek-v4.1-Flash-1017' ||
+      saved.apiProtocol === undefined ||
+      saved.contextWindowTokens === undefined ||
+      saved.onboardingCompleted === undefined
+    ) {
       this.writeJson('settings.json', merged);
     }
     return merged;
@@ -119,11 +162,29 @@ class LocalStore {
 
   saveSettings(patch: Partial<AppSettings>): AppSettings {
     const current = this.getSettings();
+    const rawProtocol = patch.apiProtocol ?? current.apiProtocol;
+    const apiProtocol: AppSettings['apiProtocol'] =
+      rawProtocol === 'anthropic' ? 'anthropic' : 'openai';
+    const rawCtx = Number(patch.contextWindowTokens ?? current.contextWindowTokens);
+    const contextWindowTokens =
+      Number.isFinite(rawCtx) && rawCtx >= 16384
+        ? Math.min(2_097_152, Math.round(rawCtx))
+        : 131072;
+    const nextApiKey = (patch.apiKey ?? current.apiKey).trim();
+    const onboardingCompleted =
+      typeof patch.onboardingCompleted === 'boolean'
+        ? patch.onboardingCompleted
+        : current.onboardingCompleted || Boolean(nextApiKey);
+
     const next: AppSettings = {
       ...current,
       ...patch,
+      apiProtocol,
       apiBaseUrl: (patch.apiBaseUrl ?? current.apiBaseUrl).trim().replace(/\/+$/, ''),
+      apiKey: nextApiKey,
       model: (patch.model ?? current.model).trim(),
+      contextWindowTokens,
+      onboardingCompleted,
     };
     this.writeJson('settings.json', next);
     return next;

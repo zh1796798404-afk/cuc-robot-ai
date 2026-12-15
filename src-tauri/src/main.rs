@@ -119,6 +119,11 @@ fn spawn_engine_sidecar(
                     .env("CUC_RESOURCE_DIR", &resource_dir)
                     .env("CUC_PARENT_PID", std::process::id().to_string())
                     .stdin(Stdio::null());
+                #[cfg(target_os = "windows")]
+                {
+                    use std::os::windows::process::CommandExt;
+                    cmd.creation_flags(0x0800_0000);
+                }
                 if let Ok(child) = cmd.spawn() {
                     return Some(child);
                 }
@@ -153,6 +158,11 @@ fn spawn_engine_sidecar(
             .env("CUC_RESOURCE_DIR", &resource_dir)
             .env("CUC_PARENT_PID", std::process::id().to_string())
             .stdin(Stdio::null());
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x0800_0000);
+        }
         if let Ok(child) = cmd.spawn() {
             return Some(child);
         }

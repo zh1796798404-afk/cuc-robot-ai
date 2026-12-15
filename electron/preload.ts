@@ -25,6 +25,8 @@ const api: HarvesterAPI = {
     ipcRenderer.invoke(IPC_CHANNELS.SETTINGS_SAVE, patch),
   testAiConnection: (settings: AppSettings) =>
     ipcRenderer.invoke(IPC_CHANNELS.AI_TEST_CONNECTION, settings),
+  openExternalUrl: (url: string) =>
+    ipcRenderer.invoke(IPC_CHANNELS.OS_OPEN_EXTERNAL, url),
   refineRows: (params: {
     instruction: string;
     columns: ColumnDef[];

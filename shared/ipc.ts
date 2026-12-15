@@ -23,6 +23,7 @@ export const IPC_CHANNELS = {
   SETTINGS_SAVE: 'settings:save',
   AI_TEST_CONNECTION: 'ai:testConnection',
   AI_REFINE_ROWS: 'ai:refineRows',
+  OS_OPEN_EXTERNAL: 'os:openExternal',
 
   // Browser control
   BROWSER_SET_BOUNDS: 'browser:setBounds',
@@ -96,6 +97,7 @@ export interface HarvesterAPI {
   testAiConnection: (
     settings: AppSettings
   ) => Promise<{ ok: boolean; message: string; latencyMs: number }>;
+  openExternalUrl: (url: string) => Promise<{ ok: boolean; error?: string }>;
   refineRows: (params: {
     instruction: string;
     columns: ColumnDef[];

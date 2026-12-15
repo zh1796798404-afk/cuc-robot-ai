@@ -1767,7 +1767,14 @@ export const AgentChatPane: React.FC<AgentChatPaneProps> = ({
           onChange={(e) => setInputText(e.target.value)}
           onPaste={(e) => void handlePaste(e)}
           onKeyDown={handleKeyDown}
-          placeholder="输入采集需求，支持 Cmd+V 粘贴截图（Enter 发送）"
+          placeholder={`输入采集需求，支持 ${
+            typeof window !== 'undefined' &&
+            (window.__CUC_ENGINE_BOOTSTRAP__?.platform
+              ? window.__CUC_ENGINE_BOOTSTRAP__.platform === 'macos'
+              : /Mac/i.test(navigator.platform || ''))
+              ? 'Cmd'
+              : 'Ctrl'
+          }+V 粘贴截图（Enter 发送）`}
           className="w-full resize-none rounded-[7px] border border-[rgba(28,31,35,0.12)] bg-[#f9fafb] px-2.5 py-2 text-[13px] leading-[1.5] text-[#1c1f23] placeholder:text-[rgba(28,31,35,0.42)] focus:border-[#0064fa] focus:bg-white focus:outline-none transition-colors"
         />
 
@@ -1813,7 +1820,17 @@ export const AgentChatPane: React.FC<AgentChatPaneProps> = ({
                 </Button>
               </Tooltip>
             )}
-            <Tooltip content="上传本地参考图（或直接 Cmd+V 粘贴）" position="top">
+            <Tooltip
+              content={`上传本地参考图（或直接 ${
+                typeof window !== 'undefined' &&
+                (window.__CUC_ENGINE_BOOTSTRAP__?.platform
+                  ? window.__CUC_ENGINE_BOOTSTRAP__.platform === 'macos'
+                  : /Mac/i.test(navigator.platform || ''))
+                  ? 'Cmd'
+                  : 'Ctrl'
+              }+V 粘贴）`}
+              position="top"
+            >
               <Button
                 size="small"
                 theme="borderless"

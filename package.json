@@ -15,6 +15,8 @@
     "build:tauri-assets": "npm run build:renderer && npm run build:engine-sidecar",
     "tauri:dev": "tauri dev",
     "tauri:build": "tauri build",
+    "tauri:build:mac": "tauri build --bundles app,dmg",
+    "tauri:build:win": "tauri build --bundles nsis",
     "start": "npm run build && electron .",
     "typecheck": "tsc --noEmit",
     "pack:mac": "npm run build && electron-builder --mac --dir",

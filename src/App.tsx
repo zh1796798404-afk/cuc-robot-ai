@@ -24,6 +24,7 @@ import { PluginCenterView } from './components/PluginCenterView';
 import { ScheduleView } from './components/ScheduleView';
 import { AgentChatPane } from './components/AgentChatPane';
 import { SettingsView } from './components/SettingsView';
+import { OnboardingView } from './components/OnboardingView';
 import { PackagePluginModal } from './components/PackagePluginModal';
 import { ImportPluginJsonModal } from './components/ImportPluginJsonModal';
 import { ToastStack } from './components/Toast';
@@ -144,6 +145,7 @@ export const App: React.FC = () => {
 
   // All Modals & SideSheets (strictly tracked for native browser view anti-occlusion)
   const [showSettingsSheet, setShowSettingsSheet] = useState(false);
+  const [manualOnboardingOpen, setManualOnboardingOpen] = useState(false);
   const [packagingDraft, setPackagingDraft] = useState<WebHarvesterPlugin | null>(null);
   const [showImportJsonModal, setShowImportJsonModal] = useState(false);
   const [enrichModalOpen, setEnrichModalOpen] = useState(false);
@@ -365,8 +367,14 @@ export const App: React.FC = () => {
 
   const canOperateBrowser = hasRealPage;
 
+  const showFirstRunOnboarding = Boolean(
+    settings && !settings.onboardingCompleted && !settings.apiKey?.trim()
+  );
+  const showOnboarding = showFirstRunOnboarding || manualOnboardingOpen;
+
   const hasAnyModalOpen = Boolean(
-    showSettingsSheet ||
+    showOnboarding ||
+      showSettingsSheet ||
       scheduleModalOpen ||
       packagingDraft ||
       showImportJsonModal ||
@@ -1016,6 +1024,42 @@ export const App: React.FC = () => {
     pushToast('success', '已清理浏览器登录态', '站点 Cookie 与缓存已清空');
   }, [pushToast]);
 
+  const handleOpenExternalUrl = useCallback(
+    async (url: string) => {
+      const api = window.harvesterAPI;
+      if (api?.openExternalUrl) {
+        await api.openExternalUrl(url).catch(() => {});
+      } else {
+        window.open(url, '_blank', 'noopener,noreferrer');
+      }
+    },
+    []
+  );
+
+  const handleCompleteOnboarding = useCallback(
+    async (patch: Partial<AppSettings>) => {
+      const api = window.harvesterAPI;
+      if (!api) return;
+      const updated = await api.saveSettings({ ...patch, onboardingCompleted: true });
+      setSettings(updated);
+      setManualOnboardingOpen(false);
+      pushToast('success', 'AI 配置完成，可以开始采集了', `当前模型：${updated.model}`);
+    },
+    [pushToast]
+  );
+
+  const handleSkipOnboarding = useCallback(async () => {
+    const api = window.harvesterAPI;
+    if (!api) {
+      setManualOnboardingOpen(false);
+      return;
+    }
+    const updated = await api.saveSettings({ onboardingCompleted: true });
+    setSettings(updated);
+    setManualOnboardingOpen(false);
+    pushToast('info', '已进入工作台', '可先导入 0-Token 本地插件，随时点击右上角设置配置 AI Key');
+  }, [pushToast]);
+
   // Unified deduplicated reverse-chronological multi-task results list (live run overrides same runId in history)
   const resultItems: ResultSnapshot[] = useMemo(() => {
     const map = new Map<string, ResultSnapshot>();
@@ -1280,7 +1324,7 @@ export const App: React.FC = () => {
         visible={showSettingsSheet}
         motion={false}
         onCancel={() => setShowSettingsSheet(false)}
-        width={560}
+        width={580}
         bodyStyle={{ padding: '16px 20px' }}
       >
         <SettingsView
@@ -1289,8 +1333,26 @@ export const App: React.FC = () => {
           onSaveSettings={handleSaveSettings}
           onTestAiConnection={handleTestAiConnection}
           onClearBrowserSession={handleClearBrowserSession}
+          onOpenOnboarding={() => {
+            setShowSettingsSheet(false);
+            setManualOnboardingOpen(true);
+          }}
+          onOpenExternalUrl={handleOpenExternalUrl}
         />
       </SideSheet>
+
+      {/* First-Run Novice Onboarding / Manual Re-Open Guide */}
+      {showOnboarding && (
+        <OnboardingView
+          settings={settings}
+          canDismiss={!showFirstRunOnboarding}
+          onDismiss={() => setManualOnboardingOpen(false)}
+          onComplete={handleCompleteOnboarding}
+          onSkip={handleSkipOnboarding}
+          onTestAiConnection={handleTestAiConnection}
+          onOpenExternalUrl={handleOpenExternalUrl}
+        />
+      )}
 
       {/* Package Plugin Modal */}
       {packagingDraft && (

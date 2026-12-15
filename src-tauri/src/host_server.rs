@@ -619,7 +619,21 @@ async fn handle_open_external(
     #[cfg(target_os = "macos")]
     let _ = std::process::Command::new("open").arg(&target).spawn();
     #[cfg(target_os = "windows")]
-    let _ = std::process::Command::new("cmd").args(["/c", "start", "", &target]).spawn();
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        if target.starts_with("http://") || target.starts_with("https://") {
+            let _ = std::process::Command::new("rundll32")
+                .args(["url.dll,FileProtocolHandler", &target])
+                .creation_flags(CREATE_NO_WINDOW)
+                .spawn();
+        } else {
+            let _ = std::process::Command::new("explorer")
+                .arg(&target)
+                .creation_flags(CREATE_NO_WINDOW)
+                .spawn();
+        }
+    }
     #[cfg(target_os = "linux")]
     let _ = std::process::Command::new("xdg-open").arg(&target).spawn();
     Ok(Json(OkResp { ok: true }))

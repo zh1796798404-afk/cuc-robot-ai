@@ -34,6 +34,7 @@ import {
 } from './harvestOrchestrator';
 import {
   callHarnessStep,
+  computeContextBudgets,
   refineRowsWithAi,
   toImageDataUrl,
   type HarnessMessage,
@@ -1460,10 +1461,11 @@ export class ChatAgent {
       currentRun: prevRunState,
     });
 
+    const ctxBudgets = computeContextBudgets(settings.contextWindowTokens);
     const harnessMessages: HarnessMessage[] = [{ role: 'system', content: systemPrompt }];
 
-    // Include concise recent conversation context (text only) for follow-up understanding
-    for (const prev of priorHistory.slice(-4)) {
+    // Include concise recent conversation context (text only) scaled by configured context window
+    for (const prev of priorHistory.slice(-ctxBudgets.maxPriorHistoryTurns)) {
       if (prev.role === 'user') {
         harnessMessages.push({ role: 'user', content: prev.text.slice(0, 600) });
       } else if (prev.role === 'assistant' && prev.text) {
@@ -1520,10 +1522,10 @@ export class ChatAgent {
       assistantMsg.status = step === 0 ? 'thinking' : 'running';
       this.emitMessages(sessionId, false);
 
-      // Compact older screenshots & older large snapshots before each turn (saves 75% prompt tokens)
+      // Compact older screenshots & older large snapshots dynamically based on contextWindowTokens
       const payloadMessages = pruneOldToolSnapshots(
-        pruneOldScreenshots(harnessMessages, 2),
-        1
+        pruneOldScreenshots(harnessMessages, ctxBudgets.maxScreenshots),
+        ctxBudgets.maxSnapshots
       );
       if (step === MAX_HARNESS_STEPS - 1) {
         payloadMessages.push({

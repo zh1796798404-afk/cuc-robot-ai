@@ -92,6 +92,7 @@ pub fn process_screenshot_bytes(
     Ok((format!("data:{mime};base64,{b64}"), final_w, final_h))
 }
 
+#[cfg(target_os = "macos")]
 fn wrap_js_for_json_return(script: &str) -> String {
     // Strip trailing semicolons so IIFEs like `(() => {...})();` remain valid expressions inside `return (...)`.
     // Executed via WKWebView.callAsyncJavaScript (macOS) or ICoreWebView2.ExecuteScript (Windows) — 100% CSP-proof.
@@ -490,18 +491,14 @@ pub async fn clear_session(webview: &Webview) -> Result<(), String> {
 // =============================================================================
 
 #[cfg(target_os = "windows")]
-pub async fn eval_js(
+async fn eval_js_raw_win(
     webview: &Webview,
-    script: &str,
+    wrapped: String,
     timeout_ms: u64,
-) -> Result<serde_json::Value, String> {
+) -> Result<String, String> {
     use webview2_com::ExecuteScriptCompletedHandler;
     use windows::core::HSTRING;
 
-    let clean = script.trim().trim_end_matches(';');
-    let wrapped = format!(
-        r#"(() => {{ try {{ const v = ({clean}); return JSON.stringify({{ __ok: true, value: v === undefined ? null : v }}); }} catch (e) {{ return JSON.stringify({{ __ok: false, error: String(e && e.message || e) }}); }} }})()"#
-    );
     let (tx, rx) = tokio::sync::oneshot::channel::<Result<String, String>>();
     let tx_shared = std::sync::Arc::new(std::sync::Mutex::new(Some(tx)));
 
@@ -520,27 +517,90 @@ pub async fn eval_js(
                     Ok(())
                 }));
                 let _ = core.ExecuteScript(&HSTRING::from(wrapped), &handler);
+            } else if let Some(tx) = tx_shared.lock().ok().and_then(|mut g| g.take()) {
+                let _ = tx.send(Err("CoreWebView2 not initialized".to_string()));
             }
         })
         .map_err(|e| format!("with_webview failed: {e}"))?;
 
-    let raw = tokio::time::timeout(std::time::Duration::from_millis(timeout_ms.max(1500)), rx)
+    tokio::time::timeout(std::time::Duration::from_millis(timeout_ms.max(1500)), rx)
         .await
         .map_err(|_| format!("WebView2 eval timed out after {timeout_ms}ms"))?
-        .map_err(|_| "WebView2 eval channel closed".to_string())??;
+        .map_err(|_| "WebView2 eval channel closed".to_string())?
+}
 
-    // WebView2 returns JSON-encoded string literal when script returns string
-    let inner_str: String = serde_json::from_str(&raw).unwrap_or(raw);
-    let parsed: serde_json::Value = serde_json::from_str(&inner_str)
-        .map_err(|e| format!("Invalid WebView2 eval JSON: {e}"))?;
-    if parsed.get("__ok").and_then(|v| v.as_bool()) == Some(true) {
-        Ok(parsed.get("value").cloned().unwrap_or(serde_json::Value::Null))
-    } else {
-        Err(parsed
+#[cfg(target_os = "windows")]
+pub async fn eval_js(
+    webview: &Webview,
+    script: &str,
+    timeout_ms: u64,
+) -> Result<serde_json::Value, String> {
+    let clean = script.trim().trim_end_matches(';');
+    let async_id = format!(
+        "cuc_{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    );
+    let wrapped = format!(
+        r#"(() => {{
+  try {{
+    const v = ({clean});
+    if (v && typeof v.then === 'function') {{
+      const store = (window.__cucAsyncRes = window.__cucAsyncRes || {{}});
+      store['{async_id}'] = {{ done: false }};
+      Promise.resolve(v).then(
+        (res) => {{ store['{async_id}'] = {{ done: true, json: JSON.stringify({{ __ok: true, value: res === undefined ? null : res }}) }}; }},
+        (err) => {{ store['{async_id}'] = {{ done: true, json: JSON.stringify({{ __ok: false, error: String(err && err.message || err) }}) }}; }}
+      );
+      return JSON.stringify({{ __pending: '{async_id}' }});
+    }}
+    return JSON.stringify({{ __ok: true, value: v === undefined ? null : v }});
+  }} catch (e) {{
+    return JSON.stringify({{ __ok: false, error: String(e && e.message || e) }});
+  }}
+}})()"#
+    );
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms.max(1500));
+    let mut raw = eval_js_raw_win(webview, wrapped, timeout_ms).await?;
+
+    loop {
+        // WebView2 returns JSON-encoded string literal when script returns string
+        let inner_str: String = serde_json::from_str(&raw).unwrap_or(raw);
+        let parsed: serde_json::Value = serde_json::from_str(&inner_str)
+            .map_err(|e| format!("Invalid WebView2 eval JSON: {e}"))?;
+
+        if let Some(pending_id) = parsed.get("__pending").and_then(|v| v.as_str()) {
+            if std::time::Instant::now() >= deadline {
+                return Err(format!("WebView2 async eval timed out after {timeout_ms}ms"));
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            let poll_script = format!(
+                r#"(() => {{
+  const s = window.__cucAsyncRes && window.__cucAsyncRes['{pending_id}'];
+  if (!s || !s.done) return JSON.stringify({{ __pending: '{pending_id}' }});
+  const out = s.json;
+  delete window.__cucAsyncRes['{pending_id}'];
+  return out;
+}})()"#
+            );
+            let remaining = deadline
+                .saturating_duration_since(std::time::Instant::now())
+                .as_millis() as u64;
+            raw = eval_js_raw_win(webview, poll_script, remaining.max(1500)).await?;
+            continue;
+        }
+
+        if parsed.get("__ok").and_then(|v| v.as_bool()) == Some(true) {
+            return Ok(parsed.get("value").cloned().unwrap_or(serde_json::Value::Null));
+        }
+        return Err(parsed
             .get("error")
             .and_then(|v| v.as_str())
             .unwrap_or("Unknown WebView2 JS error")
-            .to_string())
+            .to_string());
     }
 }
 
@@ -553,6 +613,7 @@ pub async fn capture_screenshot(
 ) -> Result<(String, u32, u32), String> {
     use webview2_com::CapturePreviewCompletedHandler;
     use webview2_com::Microsoft::Web::WebView2::Win32::COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT_PNG;
+    use windows::Win32::Foundation::HGLOBAL;
     use windows::Win32::System::Com::StructuredStorage::CreateStreamOnHGlobal;
     use windows::Win32::System::Com::{IStream, STREAM_SEEK_SET};
 
@@ -562,7 +623,7 @@ pub async fn capture_screenshot(
     webview
         .with_webview(move |platform_wv| unsafe {
             if let Ok(core) = platform_wv.controller().CoreWebView2() {
-                if let Ok(stream) = CreateStreamOnHGlobal(None, true) {
+                if let Ok(stream) = CreateStreamOnHGlobal(HGLOBAL::default(), true) {
                     let stream_clone: IStream = stream.clone();
                     let tx_cb = tx_shared.clone();
                     let handler = CapturePreviewCompletedHandler::create(Box::new(move |hr| {
@@ -603,12 +664,21 @@ pub async fn capture_screenshot(
         })
         .map_err(|e| format!("with_webview capture failed: {e}"))?;
 
+    let logical_w = webview
+        .size()
+        .ok()
+        .and_then(|phys| {
+            let scale = webview.window().scale_factor().unwrap_or(1.0).max(0.5);
+            let lw = (phys.width as f64) / scale;
+            if lw > 10.0 { Some(lw) } else { None }
+        });
+
     let png_bytes = tokio::time::timeout(std::time::Duration::from_secs(15), rx)
         .await
         .map_err(|_| "WebView2 screenshot timed out".to_string())?
         .map_err(|_| "WebView2 screenshot channel closed".to_string())??;
 
-    process_screenshot_bytes(&png_bytes, rect.as_ref(), None, max_width, jpeg_quality)
+    process_screenshot_bytes(&png_bytes, rect.as_ref(), logical_w, max_width, jpeg_quality)
 }
 
 #[cfg(target_os = "windows")]
@@ -641,8 +711,8 @@ pub async fn get_cookies(
                                         let mut val = PWSTR::null();
                                         let mut dom = PWSTR::null();
                                         let mut pth = PWSTR::null();
-                                        let mut sec = windows::Win32::Foundation::BOOL(0);
-                                        let mut http = windows::Win32::Foundation::BOOL(0);
+                                        let mut sec = windows::core::BOOL(0);
+                                        let mut http = windows::core::BOOL(0);
                                         let _ = c.Name(&mut name);
                                         let _ = c.Value(&mut val);
                                         let _ = c.Domain(&mut dom);
@@ -650,10 +720,10 @@ pub async fn get_cookies(
                                         let _ = c.IsSecure(&mut sec);
                                         let _ = c.IsHttpOnly(&mut http);
                                         out.push(NativeCookie {
-                                            name: name.to_string().unwrap_or_default(),
-                                            value: val.to_string().unwrap_or_default(),
-                                            domain: dom.to_string().unwrap_or_default(),
-                                            path: pth.to_string().unwrap_or_default(),
+                                            name: webview2_com::take_pwstr(name),
+                                            value: webview2_com::take_pwstr(val),
+                                            domain: webview2_com::take_pwstr(dom),
+                                            path: webview2_com::take_pwstr(pth),
                                             secure: sec.as_bool(),
                                             http_only: http.as_bool(),
                                         });
@@ -696,14 +766,14 @@ pub async fn get_nav_state(webview: &Webview) -> Result<NativeNavState, String> 
             if let Ok(core) = platform_wv.controller().CoreWebView2() {
                 let mut src = PWSTR::null();
                 let mut title = PWSTR::null();
-                let mut back = windows::Win32::Foundation::BOOL(0);
-                let mut fwd = windows::Win32::Foundation::BOOL(0);
+                let mut back = windows::core::BOOL(0);
+                let mut fwd = windows::core::BOOL(0);
                 let _ = core.Source(&mut src);
                 let _ = core.DocumentTitle(&mut title);
                 let _ = core.CanGoBack(&mut back);
                 let _ = core.CanGoForward(&mut fwd);
-                state.url = src.to_string().unwrap_or_default();
-                state.title = title.to_string().unwrap_or_default();
+                state.url = webview2_com::take_pwstr(src);
+                state.title = webview2_com::take_pwstr(title);
                 state.can_go_back = back.as_bool();
                 state.can_go_forward = fwd.as_bool();
             }
