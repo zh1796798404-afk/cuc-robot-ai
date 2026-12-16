@@ -363,7 +363,22 @@ function applyTransform(value: string, transform: string | undefined, baseUrl: s
     const t = raw.trim();
     if (!t) return '';
     try {
-      return new URL(t, baseUrl).href;
+      const resolved = new URL(t, baseUrl);
+      if (/^\/(?:url|redirect|out|link|goto)\b/i.test(resolved.pathname)) {
+        const inner =
+          resolved.searchParams.get('q') ||
+          resolved.searchParams.get('url') ||
+          resolved.searchParams.get('target') ||
+          resolved.searchParams.get('u');
+        if (inner && /^https?:\/\//i.test(inner.trim())) {
+          try {
+            return new URL(inner.trim()).href;
+          } catch {
+            // Fall through to resolved.href
+          }
+        }
+      }
+      return resolved.href;
     } catch {
       return t;
     }

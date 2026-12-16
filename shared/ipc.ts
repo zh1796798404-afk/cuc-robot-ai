@@ -3,6 +3,7 @@ import type {
   AppSettings,
   BrowserBounds,
   BrowserState,
+  BrowserTabsState,
   ChatImageAttachment,
   ChatSessionsState,
   ColumnDef,
@@ -40,6 +41,13 @@ export const IPC_CHANNELS = {
   BROWSER_START_REGION_CAPTURE: 'browser:startRegionCapture',
   BROWSER_CANCEL_REGION_CAPTURE: 'browser:cancelRegionCapture',
   BROWSER_CAPTURE_VIEWPORT: 'browser:captureViewport',
+  BROWSER_TABS_LIST: 'browser:listTabs',
+  BROWSER_TABS_CREATE: 'browser:createTab',
+  BROWSER_TABS_SWITCH: 'browser:switchTab',
+  BROWSER_TABS_CLOSE: 'browser:closeTab',
+  BROWSER_TABS_RESUME_HUMAN: 'browser:resumeTabHuman',
+  BROWSER_TABS_STOP: 'browser:stopTab',
+  BROWSER_TABS_EVENT: 'browser:tabsEvent',
   BROWSER_STATE_EVENT: 'browser:stateEvent',
   BROWSER_ELEMENT_PICKED: 'browser:elementPicked',
   BROWSER_REGION_CAPTURED: 'browser:regionCaptured',
@@ -126,6 +134,13 @@ export interface HarvesterAPI {
   startRegionCapture: () => Promise<void>;
   cancelRegionCapture: () => Promise<void>;
   captureViewportScreenshot: () => Promise<ChatImageAttachment | null>;
+  listBrowserTabs: () => Promise<BrowserTabsState>;
+  createBrowserTab: (url?: string) => Promise<BrowserTabsState>;
+  switchBrowserTab: (tabId: string) => Promise<BrowserTabsState>;
+  closeBrowserTab: (tabId: string) => Promise<BrowserTabsState>;
+  resumeBrowserTabHuman: (tabId: string) => Promise<BrowserTabsState>;
+  stopBrowserTab: (tabId: string) => Promise<BrowserTabsState>;
+  onBrowserTabs: (cb: (state: BrowserTabsState) => void) => () => void;
   onBrowserState: (cb: (state: BrowserState) => void) => () => void;
   onElementPicked: (cb: (info: PickedElementInfo) => void) => () => void;
   onRegionCaptured: (cb: (attachment: ChatImageAttachment) => void) => () => void;

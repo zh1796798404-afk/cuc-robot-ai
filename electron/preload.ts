@@ -5,6 +5,7 @@ import type {
   AppSettings,
   BrowserBounds,
   BrowserState,
+  BrowserTabsState,
   ChatImageAttachment,
   ChatSessionsState,
   ColumnDef,
@@ -52,6 +53,20 @@ const api: HarvesterAPI = {
   startRegionCapture: () => ipcRenderer.invoke(IPC_CHANNELS.BROWSER_START_REGION_CAPTURE),
   cancelRegionCapture: () => ipcRenderer.invoke(IPC_CHANNELS.BROWSER_CANCEL_REGION_CAPTURE),
   captureViewportScreenshot: () => ipcRenderer.invoke(IPC_CHANNELS.BROWSER_CAPTURE_VIEWPORT),
+  listBrowserTabs: () => ipcRenderer.invoke(IPC_CHANNELS.BROWSER_TABS_LIST),
+  createBrowserTab: (url?: string) => ipcRenderer.invoke(IPC_CHANNELS.BROWSER_TABS_CREATE, url),
+  switchBrowserTab: (tabId: string) => ipcRenderer.invoke(IPC_CHANNELS.BROWSER_TABS_SWITCH, tabId),
+  closeBrowserTab: (tabId: string) => ipcRenderer.invoke(IPC_CHANNELS.BROWSER_TABS_CLOSE, tabId),
+  resumeBrowserTabHuman: (tabId: string) =>
+    ipcRenderer.invoke(IPC_CHANNELS.BROWSER_TABS_RESUME_HUMAN, tabId),
+  stopBrowserTab: (tabId: string) => ipcRenderer.invoke(IPC_CHANNELS.BROWSER_TABS_STOP, tabId),
+  onBrowserTabs: (cb: (state: BrowserTabsState) => void) => {
+    const listener = (_event: Electron.IpcRendererEvent, state: BrowserTabsState) => cb(state);
+    ipcRenderer.on(IPC_CHANNELS.BROWSER_TABS_EVENT, listener);
+    return () => {
+      ipcRenderer.removeListener(IPC_CHANNELS.BROWSER_TABS_EVENT, listener);
+    };
+  },
   onBrowserState: (cb: (state: BrowserState) => void) => {
     const listener = (_event: Electron.IpcRendererEvent, state: BrowserState) => cb(state);
     ipcRenderer.on(IPC_CHANNELS.BROWSER_STATE_EVENT, listener);

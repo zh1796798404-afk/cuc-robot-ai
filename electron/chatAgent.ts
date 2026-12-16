@@ -3,6 +3,7 @@ import crypto from 'node:crypto';
 import type {
   AgentChatMessage,
   AgentTraceStep,
+  BrowserTabsState,
   ChatSession,
   ChatSessionSummary,
   ChatSessionsState,
@@ -40,6 +41,7 @@ import {
   normalizeTargetUrl,
   type AiVeilStage,
 } from './browserEngine';
+import type { BrowserTabManager } from './browserTabManager';
 import {
   detectLinkFieldKey,
   HarvestOrchestrator,
@@ -894,6 +896,10 @@ const HARNESS_TOOLS: HarnessToolDefinition[] = [
                   description: '如已安装对应 0-Token 插件可传 plugin_id（可选）',
                 },
                 url: { type: 'string', description: '目标网址（https://...）' },
+                tab_id: {
+                  type: 'string',
+                  description: '可选：若要直接采集左侧浏览器已打开的某个标签页，传入其 tabId（如 tab_a1b2c3d4 或 main_stage）',
+                },
                 prompt: { type: 'string', description: '该网页的采集要求（如“前5条新闻和正文”）' },
                 max_items: { type: 'integer', description: '最多采集条数（默认 10）' },
                 fetch_detail: { type: 'boolean', description: '是否同时抓详情正文（默认 false）' },
@@ -960,6 +966,7 @@ function buildHarnessSystemPrompt(params: {
   todayDate: string;
   browserUrl: string;
   browserTitle: string;
+  openTabs?: BrowserTabsState;
   plugins: WebHarvesterPlugin[];
   recentResults: HarvestHistoryItem[];
   schedules: ScheduleTask[];
@@ -971,6 +978,7 @@ function buildHarnessSystemPrompt(params: {
     todayDate,
     browserUrl,
     browserTitle,
+    openTabs,
     plugins,
     recentResults,
     schedules,
@@ -1046,13 +1054,30 @@ function buildHarnessSystemPrompt(params: {
           .join(', ')}]`
       : '当前尚无活跃采集任务。';
 
+  const openTabsLines =
+    openTabs && openTabs.tabs.length > 0
+      ? openTabs.tabs
+          .map(
+            (t, idx) =>
+              `- #${idx + 1} tabId="${t.id}"${t.isActive ? ' [当前激活]' : ''} | title="${
+                t.agentLabel || t.title || '新标签页'
+              }" | url="${t.url || 'about:blank'}" | agent=${t.agentStatus}${
+                t.agentStage ? `(${t.agentStage})` : ''
+              }`
+          )
+          .join('\n')
+      : `- #1 tabId="main_stage" [当前激活] | title="${browserTitle || '新标签页'}" | url="${
+          browserUrl || 'about:blank'
+        }" | agent=idle`;
+
   return `你是「cuc robot AI版」的全能智能工作台助手（通用型 AI Agent，基于 DeepSeek Tool-Calling Harness）。
-你既能像通用大模型一样自然对话、回答任何问题、分析总结内容、翻译写作、排错答疑，也能按需调用工作台工具管理「结果 / 插件 / 定时任务」，以及操控左侧内置原厂真实浏览器（macOS Safari 内核 / Windows Edge 内核）完成多步网页采集与 0-Token 插件沉淀。
+你既能像通用大模型一样自然对话、回答任何问题、分析总结内容、翻译写作、排错答疑，也能按需调用工作台工具管理「结果 / 插件 / 定时任务」，以及操控左侧内置原厂真实浏览器（macOS Safari 内核 / Windows Edge 内核，支持多标签页并行采集）完成多步网页采集与 0-Token 插件沉淀。
 
 当前实时工作台上下文：
 - 今天本地日期：${todayDate}
 - ${uiViewLine}
-- 左侧浏览器标签页：url="${browserUrl || 'about:blank'}"，title="${browserTitle || ''}"
+- 左侧浏览器当前已打开的标签页（若用户说“把我开着的几个标签页都采一下”，可直接调用 run_parallel_harvest 并为每个目标传对应的 tab_id 与 url）：
+${openTabsLines}
 - ${currentRunLine}
 - 最近保存的采集结果（可用 inspect_result / delete_result / refine_current_data / export_current_data 操作）：
 ${recentResultLines}
@@ -1161,6 +1186,7 @@ function toSessionSummary(session: ChatSession): ChatSessionSummary {
 
 export class ChatAgent {
   private win: BrowserWindow | null = null;
+  private tabManager: BrowserTabManager | null = null;
   private initialized = false;
   private sessions = new Map<string, ChatSession>();
   private activeSessionId = '';
@@ -1171,7 +1197,7 @@ export class ChatAgent {
   private persistTimers = new Map<string, NodeJS.Timeout>();
 
   constructor(
-    private readonly browserEngine: BrowserEngine,
+    private browserEngine: BrowserEngine,
     private readonly orchestrator: HarvestOrchestrator,
     private readonly schedulerService?: SchedulerService
   ) {
@@ -1182,6 +1208,14 @@ export class ChatAgent {
 
   attachWindow(win: BrowserWindow): void {
     this.win = win;
+  }
+
+  attachTabManager(tabManager: BrowserTabManager): void {
+    this.tabManager = tabManager;
+  }
+
+  setBrowserEngine(engine: BrowserEngine): void {
+    this.browserEngine = engine;
   }
 
   private emitWorkspaceSync(payload: WorkspaceSyncPayload): void {
@@ -1198,6 +1232,8 @@ export class ChatAgent {
       }
       this.activeRunAborts.delete(id);
     }
+    this.schedulerService?.stopAdhocParallelRuns();
+    this.tabManager?.stopAllAgentTabs();
     if (typeof this.browserEngine.isAiVeilActive === 'function' && this.browserEngine.isAiVeilActive()) {
       void this.browserEngine.setAiVeilState?.('idle').catch(() => {});
     }
@@ -1694,10 +1730,18 @@ export class ChatAgent {
     sessionId: string,
     uiContext?: ChatUiContext
   ): Promise<void> {
+    if (this.tabManager) {
+      const interactiveEng = this.tabManager.getInteractiveEngineForChat();
+      if (interactiveEng !== this.browserEngine) {
+        this.browserEngine = interactiveEng;
+        this.orchestrator.setBrowserEngine(interactiveEng);
+      }
+    }
     const settings = localStore.getSettings();
     const plugins = localStore.getPlugins();
     const recentResults = localStore.getHistory();
     const schedules = this.schedulerService?.listTasks() || localStore.getSchedules();
+    const openTabs = this.tabManager?.getTabsState();
     const regionHint = userMsg.images?.find((img) => img.regionContext)?.regionContext;
     const browserUrl = this.browserEngine.getCurrentUrl() || regionHint?.pageUrl || '';
     const browserTitle = this.browserEngine.getCurrentTitle() || regionHint?.pageTitle || '';
@@ -1943,6 +1987,7 @@ export class ChatAgent {
       todayDate: formatLocalDateYMD(new Date()),
       browserUrl,
       browserTitle,
+      openTabs,
       plugins,
       recentResults,
       schedules,
@@ -3796,11 +3841,11 @@ export class ChatAgent {
             const concurrency =
               typeof args.concurrency === 'number' && args.concurrency >= 1
                 ? Math.min(4, Math.floor(args.concurrency))
-                : Math.min(3, Math.max(1, rawTargets.length));
+                : Math.min(4, Math.max(1, rawTargets.length));
             const stepId = this.pushTraceStep(assistantMsg, {
               tool: 'extract_list',
               title: `多标签页并行采集（${rawTargets.length} 站点 · ${concurrency} 路并发）`,
-              detail: '正在启动独立标签页...',
+              detail: '正在主浏览器中开启多标签页并行采集...',
               status: 'running',
             });
 
@@ -3813,6 +3858,7 @@ export class ChatAgent {
                 const obj = (rt && typeof rt === 'object' ? rt : {}) as Record<string, unknown>;
                 const pid = typeof obj.plugin_id === 'string' && obj.plugin_id.trim() ? obj.plugin_id.trim() : undefined;
                 const url = typeof obj.url === 'string' ? obj.url.trim() : '';
+                const tid = typeof obj.tab_id === 'string' && obj.tab_id.trim() ? obj.tab_id.trim() : undefined;
                 return {
                   id: `adhoc_t_${idx + 1}`,
                   label:
@@ -3822,6 +3868,7 @@ export class ChatAgent {
                   mode: pid ? 'plugin' : 'ai_url',
                   pluginId: pid,
                   url: url || undefined,
+                  tabId: tid,
                   prompt: typeof obj.prompt === 'string' ? obj.prompt.trim() : undefined,
                   maxItems:
                     typeof obj.max_items === 'number' && obj.max_items >= 1
@@ -3831,10 +3878,14 @@ export class ChatAgent {
                 };
               });
 
+              // Switch main UI to browser view so the user watches all live tabs + Scheme D veil immediately!
+              this.emitWorkspaceSync({ switchView: 'browser' });
+
               const batchRes = await this.schedulerService.runAdhocParallel({
                 title: batchTitle,
                 targets: parsedTargets,
                 concurrency,
+                signal: runAbortCtrl.signal,
                 onProgress: (ws) => {
                   const summary = ws
                     .map((w) => `${w.label}:${w.status === 'completed' ? `${w.rowCount}条` : w.stage.slice(0, 14)}`)

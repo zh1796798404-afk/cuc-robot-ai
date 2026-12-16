@@ -44,7 +44,6 @@ import {
   openExternalLinkSafe,
   resolvePluginHealUrl,
   stripThinkingBlocks,
-  type AiVeilStage,
 } from './types';
 
 function formatRelativeSessionTime(iso?: string): string {
@@ -229,7 +228,6 @@ interface AgentChatPaneProps {
   isSending: boolean;
   isHealing: boolean;
   hasRealPage: boolean;
-  aiVeilStage?: AiVeilStage;
   width?: number;
   collapsed?: boolean;
   onChangeWidth?: (nextWidth: number) => void;
@@ -639,7 +637,6 @@ export const AgentChatPane: React.FC<AgentChatPaneProps> = ({
   isSending,
   isHealing,
   hasRealPage,
-  aiVeilStage = 'idle',
   width = 380,
   collapsed = false,
   onChangeWidth,
@@ -1104,15 +1101,9 @@ export const AgentChatPane: React.FC<AgentChatPaneProps> = ({
   if (collapsed) {
     return (
       <aside
-        className="relative w-[40px] shrink-0 bg-[#fafafa] flex flex-col items-center py-2.5 gap-3 select-none app-no-drag"
+        className="w-[40px] shrink-0 bg-[#fafafa] flex flex-col items-center py-2.5 gap-3 select-none app-no-drag"
         style={{ borderLeft: '1px solid var(--semi-color-border, rgba(28, 31, 35, 0.08))' }}
       >
-        {aiVeilStage !== 'idle' && (
-          <div
-            aria-hidden="true"
-            className={`ai-veil-bridge-y ai-veil-bridge-y--left ai-veil-bridge-y--${aiVeilStage}`}
-          />
-        )}
         <Tooltip content="展开 AI 采集助手" position="topRight">
           <Button
             size="small"
@@ -1155,13 +1146,6 @@ export const AgentChatPane: React.FC<AgentChatPaneProps> = ({
         borderLeft: '1px solid var(--semi-color-border, rgba(28, 31, 35, 0.08))',
       }}
     >
-      {/* Synchronized 2px Scheme D Silk Bridge along left seam (always visible alongside native WebView) */}
-      {aiVeilStage !== 'idle' && !isDraggingWidth && (
-        <div
-          aria-hidden="true"
-          className={`ai-veil-bridge-y ai-veil-bridge-y--left ai-veil-bridge-y--${aiVeilStage}`}
-        />
-      )}
       {/* Smooth Left-Edge Resizer Handle (kept inside aside so mouseDown never hits native WebContentsView; double-click resets to 380px) */}
       {onChangeWidth && (
         <div

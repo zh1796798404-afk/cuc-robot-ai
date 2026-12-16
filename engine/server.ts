@@ -17,6 +17,7 @@ import type {
 } from '@shared/types';
 import { BrowserWindow, setRendererEventBroadcaster, shell } from './electronRuntimeShim';
 import { BrowserEngine } from '../electron/browserEngine';
+import { BrowserTabManager } from '../electron/browserTabManager';
 import { HarvestOrchestrator } from '../electron/harvestOrchestrator';
 import { SchedulerService } from '../electron/schedulerService';
 import { ChatAgent } from '../electron/chatAgent';
@@ -129,14 +130,21 @@ const mainWindow = new BrowserWindow({
   __isMainAppWindow: true,
 });
 const browserEngine = new BrowserEngine();
+const browserTabManager = new BrowserTabManager(browserEngine);
 const orchestrator = new HarvestOrchestrator(browserEngine);
 const schedulerService = new SchedulerService();
 const chatAgent = new ChatAgent(browserEngine, orchestrator, schedulerService);
 
-browserEngine.attach(mainWindow as never);
+browserTabManager.onMainEngineChanged((nextMain) => {
+  orchestrator.setBrowserEngine(nextMain);
+  chatAgent.setBrowserEngine(nextMain);
+});
+browserTabManager.attachWindow(mainWindow as never);
 orchestrator.attachWindow(mainWindow as never);
 schedulerService.attachWindow(mainWindow as never);
+schedulerService.attachTabManager(browserTabManager);
 chatAgent.attachWindow(mainWindow as never);
+chatAgent.attachTabManager(browserTabManager);
 schedulerService.start();
 
 type ApiHandler = (args: unknown[]) => unknown | Promise<unknown>;
@@ -174,50 +182,62 @@ const handlers: Record<string, ApiHandler> = {
     }
   },
 
-  // Browser
+  // Browser (proxied cleanly to active tab via BrowserTabManager)
   setBrowserBounds: ([bounds]) => {
-    browserEngine.setBounds(bounds as BrowserBounds);
+    browserTabManager.setBounds(bounds as BrowserBounds);
     return { ok: true };
   },
   setBrowserVisible: ([visible]) => {
-    browserEngine.setVisible(Boolean(visible));
+    browserTabManager.setVisible(Boolean(visible));
     return { ok: true };
   },
   navigateBrowser: async ([url]) => {
-    await browserEngine.navigate(String(url || ''));
+    await browserTabManager.getActiveEngine().navigate(String(url || ''));
   },
-  getBrowserState: () => browserEngine.getState(),
+  getBrowserState: () => browserTabManager.getBrowserState(),
   browserBack: async () => {
-    await browserEngine.goBack();
+    await browserTabManager.getActiveEngine().goBack();
   },
   browserForward: async () => {
-    await browserEngine.goForward();
+    await browserTabManager.getActiveEngine().goForward();
   },
   browserReload: async () => {
-    await browserEngine.reload();
+    await browserTabManager.getActiveEngine().reload();
   },
-  setBrowserZoom: ([factor]) => browserEngine.setZoomFactor(Number(factor) || 1),
+  setBrowserZoom: ([factor]) => browserTabManager.getActiveEngine().setZoomFactor(Number(factor) || 1),
   clearBrowserSession: async () => {
-    await browserEngine.clearSessionData();
+    await browserTabManager.getActiveEngine().clearSessionData();
     return { ok: true };
   },
   setElementPicker: async ([enabled]) => {
-    await browserEngine.setElementPicker(Boolean(enabled));
+    await browserTabManager.getActiveEngine().setElementPicker(Boolean(enabled));
     return { ok: true };
   },
   clearHighlights: async () => {
-    await browserEngine.clearHighlights();
+    await browserTabManager.getActiveEngine().clearHighlights();
     return { ok: true };
   },
   startRegionCapture: async () => {
-    await browserEngine.startRegionCapture();
+    await browserTabManager.getActiveEngine().startRegionCapture();
     return { ok: true };
   },
   cancelRegionCapture: async () => {
-    await browserEngine.cancelRegionCapture();
+    await browserTabManager.getActiveEngine().cancelRegionCapture();
     return { ok: true };
   },
-  captureViewportScreenshot: () => browserEngine.captureViewportScreenshot(),
+  captureViewportScreenshot: () => browserTabManager.getActiveEngine().captureViewportScreenshot(),
+
+  // In-app Multi-Tab Browser RPCs
+  listBrowserTabs: () => browserTabManager.getTabsState(),
+  createBrowserTab: async ([rawUrl]) => {
+    const url = typeof rawUrl === 'string' && rawUrl.trim() ? rawUrl.trim() : undefined;
+    const created = await browserTabManager.createTab({ url, activate: true });
+    return created.state;
+  },
+  switchBrowserTab: ([tabId]) => browserTabManager.switchTab(String(tabId || '')),
+  closeBrowserTab: ([tabId]) => browserTabManager.closeTab(String(tabId || '')),
+  resumeBrowserTabHuman: ([tabId]) => browserTabManager.resumeTabHuman(String(tabId || '')),
+  stopBrowserTab: ([tabId]) => browserTabManager.stopTab(String(tabId || '')),
 
   // Conversational Agent
   sendChatMessage: ([req]) => chatAgent.sendMessage(req as SendChatMessageRequest),
@@ -235,13 +255,18 @@ const handlers: Record<string, ApiHandler> = {
   },
 
   // Harvest
-  startHarvest: ([req]) => orchestrator.startHarvest(req as StartHarvestRequest),
+  startHarvest: ([req]) => {
+    orchestrator.setBrowserEngine(browserTabManager.getInteractiveEngineForChat());
+    return orchestrator.startHarvest(req as StartHarvestRequest);
+  },
   getHarvestState: () => orchestrator.getState(),
   pauseForHuman: ([reason]) =>
     orchestrator.pauseForHuman(typeof reason === 'string' ? reason : undefined),
   resumeFromHuman: () => orchestrator.resumeFromHuman(),
   stopHarvest: () => {
     chatAgent.stopActiveRun();
+    schedulerService.stopAdhocParallelRuns();
+    browserTabManager.stopAllAgentTabs();
     return orchestrator.stopHarvest();
   },
   healPluginAndRetry: ([pluginId, url]) =>
@@ -379,7 +404,8 @@ const server = http.createServer(async (req, res) => {
     logEngine(`SSE client connected (total=${sseClients.size})`);
 
     // Push immediate state snapshots so freshly connected or reconnected UI is always in sync
-    writeSseEvent(res, IPC_CHANNELS.BROWSER_STATE_EVENT, browserEngine.getState());
+    writeSseEvent(res, IPC_CHANNELS.BROWSER_TABS_EVENT, browserTabManager.getTabsState());
+    writeSseEvent(res, IPC_CHANNELS.BROWSER_STATE_EVENT, browserTabManager.getBrowserState());
     const currentHarvest = orchestrator.getState();
     if (currentHarvest) {
       writeSseEvent(res, IPC_CHANNELS.HARVEST_UPDATE_EVENT, currentHarvest);
@@ -479,7 +505,7 @@ function shutdown() {
     // Ignore
   }
   schedulerService.stop();
-  browserEngine.destroy();
+  browserTabManager.destroyAll();
   server.close();
   process.exit(0);
 }

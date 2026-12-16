@@ -6,7 +6,7 @@ mod native_webview;
 use host_server::HostState;
 use rand::Rng;
 use serde::Serialize;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::TcpListener;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
@@ -376,8 +376,10 @@ fn main() {
                 app: handle.clone(),
                 auth_token: auth_token.clone(),
                 webviews: Arc::new(Mutex::new(HashMap::new())),
+                main_child_ids: Arc::new(Mutex::new(HashSet::new())),
                 loading_flags: Arc::new(Mutex::new(HashMap::new())),
                 last_bounds: Arc::new(Mutex::new(HashMap::new())),
+                shared_stage_bounds: Arc::new(Mutex::new(None)),
                 ensure_lock: Arc::new(tokio::sync::Mutex::new(())),
             };
             let host_state_for_events = host_state.clone();
@@ -385,16 +387,9 @@ fn main() {
                 tauri::async_runtime::block_on(host_server::start_host_server(host_state))
                     .expect("failed to start native host server");
 
-            // 2. Spawn bundled TS core engine sidecar
-            if let Some(child) =
-                spawn_engine_sidecar(&handle, host_port, engine_port, &auth_token, &user_data_dir)
-            {
-                if let Ok(mut guard) = app.state::<ManagedSidecar>().0.lock() {
-                    *guard = Some(child);
-                }
-            }
-
-            // 3. Create main window + full-bleed UI child webview (child browser stage mounts on top when visible!)
+            // 2. Create main window + full-bleed UI child webview BEFORE spawning sidecar so:
+            //    - `main` window is guaranteed ready before the first `/webview/ensure` RPC arrives
+            //    - `ui` webview is always Z-order index 0 (strictly beneath all `main_stage` / `tab_*` children)
             let mut win_builder = tauri::window::WindowBuilder::new(&handle, "main")
                 .title("cuc robot AI版")
                 .inner_size(1360.0, 860.0)
@@ -431,6 +426,15 @@ fn main() {
             let _ = main_win.show();
             let _ = main_win.set_focus();
 
+            // 3. Spawn bundled TS core engine sidecar now that `main` + `ui` are live
+            if let Some(child) =
+                spawn_engine_sidecar(&handle, host_port, engine_port, &auth_token, &user_data_dir)
+            {
+                if let Ok(mut guard) = app.state::<ManagedSidecar>().0.lock() {
+                    *guard = Some(child);
+                }
+            }
+
             // Keep UI child webview locked to 100% of main window logical bounds on resize & DPI change,
             // cancel attention bounce/flash on focus, and tear down hidden worker windows + sidecar on close.
             let ui_for_events = ui_wv.clone();
@@ -464,16 +468,18 @@ fn main() {
                             size: LogicalSize::new(lw, lh).into(),
                         });
                     }
-                    // Re-apply last logical bounds to main_stage so Windows WebView2 recomputes physical pixels for new DPI
-                    host_state_for_events.reapply_main_stage_bounds();
+                    // Re-apply cached logical bounds to ALL attached main-child tabs so Windows WebView2
+                    // and macOS WKWebView recompute physical coordinates cleanly on DPI change.
+                    host_state_for_events.reapply_main_child_bounds();
                 }
                 WindowEvent::Focused(true) => {
                     // Stop Dock bounce (macOS) / Taskbar flash (Windows) cleanly as soon as user switches back
                     host_server::cancel_user_attention(&app_for_events);
                 }
                 WindowEvent::Destroyed => {
-                    // Tear down any lingering hidden parallel-harvest worker windows so closing `main`
-                    // never leaves an invisible ghost app + orphan `cuc-engine` running!
+                    // Clean up all attached in-app child tabs, any standalone worker windows, and sidecar
+                    // so closing `main` never leaves an invisible ghost app or orphan `cuc-engine`!
+                    host_state_for_events.close_all_main_children();
                     for (label, wvw) in app_for_events.webview_windows() {
                         if label != "main" {
                             let _ = wvw.destroy();

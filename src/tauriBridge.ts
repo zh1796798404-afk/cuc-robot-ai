@@ -91,17 +91,19 @@ export async function initTauriBridgeIfNeeded(): Promise<void> {
   // Re-sync live snapshots after SSE reconnect so UI can never stay stuck spinning across sleep/wake
   const resyncSnapshots = async () => {
     try {
-      const [messages, chatSessions, harvest, browser, schedules] = await Promise.all([
+      const [messages, chatSessions, harvest, browser, browserTabs, schedules] = await Promise.all([
         callRpc('getChatMessages').catch(() => null),
         callRpc('listChatSessions').catch(() => null),
         callRpc('getHarvestState').catch(() => null),
         callRpc('getBrowserState').catch(() => null),
+        callRpc('listBrowserTabs').catch(() => null),
         callRpc('listSchedules').catch(() => null),
       ]);
       if (messages) dispatchEvent(IPC_CHANNELS.CHAT_MESSAGES_EVENT, messages);
       if (chatSessions) dispatchEvent(IPC_CHANNELS.CHAT_SESSIONS_EVENT, chatSessions);
       if (harvest) dispatchEvent(IPC_CHANNELS.HARVEST_UPDATE_EVENT, harvest);
       if (browser) dispatchEvent(IPC_CHANNELS.BROWSER_STATE_EVENT, browser);
+      if (browserTabs) dispatchEvent(IPC_CHANNELS.BROWSER_TABS_EVENT, browserTabs);
       if (schedules) dispatchEvent(IPC_CHANNELS.SCHEDULES_UPDATE_EVENT, schedules);
     } catch {
       // Ignore silent resync error
@@ -208,6 +210,13 @@ export async function initTauriBridgeIfNeeded(): Promise<void> {
     startRegionCapture: () => callRpc('startRegionCapture'),
     cancelRegionCapture: () => callRpc('cancelRegionCapture'),
     captureViewportScreenshot: () => callRpc('captureViewportScreenshot'),
+    listBrowserTabs: () => callRpc('listBrowserTabs'),
+    createBrowserTab: (url) => callRpc('createBrowserTab', url),
+    switchBrowserTab: (tabId) => callRpc('switchBrowserTab', tabId),
+    closeBrowserTab: (tabId) => callRpc('closeBrowserTab', tabId),
+    resumeBrowserTabHuman: (tabId) => callRpc('resumeBrowserTabHuman', tabId),
+    stopBrowserTab: (tabId) => callRpc('stopBrowserTab', tabId),
+    onBrowserTabs: (cb) => addListener(IPC_CHANNELS.BROWSER_TABS_EVENT, cb as (p: unknown) => void),
     onBrowserState: (cb) => addListener(IPC_CHANNELS.BROWSER_STATE_EVENT, cb as (p: unknown) => void),
     onElementPicked: (cb) =>
       addListener(IPC_CHANNELS.BROWSER_ELEMENT_PICKED, cb as (p: unknown) => void),

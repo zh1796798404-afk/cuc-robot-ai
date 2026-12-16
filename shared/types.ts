@@ -365,6 +365,37 @@ export interface BrowserState {
   zoomFactor: number;
 }
 
+export type BrowserTabAgentStatus =
+  | 'idle'
+  | 'running'
+  | 'paused_human'
+  | 'completed'
+  | 'failed';
+
+export interface BrowserTabInfo {
+  id: string;
+  title: string;
+  url: string;
+  isLoading: boolean;
+  canGoBack: boolean;
+  canGoForward: boolean;
+  zoomFactor: number;
+  isMain: boolean;
+  isActive: boolean;
+  agentStatus: BrowserTabAgentStatus;
+  agentLabel?: string;
+  agentStage?: string;
+  humanReason?: string;
+  rowCount?: number;
+  detailCount?: number;
+  runId?: string;
+}
+
+export interface BrowserTabsState {
+  activeTabId: string;
+  tabs: BrowserTabInfo[];
+}
+
 export interface PickedElementInfo {
   selector: string;
   text: string;
@@ -399,6 +430,7 @@ export interface ScheduleTarget {
   prompt?: string;
   maxItems?: number;
   fetchDetail?: boolean;
+  tabId?: string;
 }
 
 export interface ScheduleWorkerProgress {
@@ -406,6 +438,7 @@ export interface ScheduleWorkerProgress {
   label: string;
   url: string;
   tabLabel: string;
+  tabId?: string;
   status: 'queued' | 'running' | 'paused_human' | 'completed' | 'failed';
   stage: string;
   humanReason?: string;

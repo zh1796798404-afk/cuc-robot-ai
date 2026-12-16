@@ -16,6 +16,7 @@ import type {
 } from '@shared/types';
 import { applyStealthAppSwitches } from './browserStealth';
 import { BrowserEngine } from './browserEngine';
+import { BrowserTabManager } from './browserTabManager';
 import { HarvestOrchestrator } from './harvestOrchestrator';
 import { ChatAgent } from './chatAgent';
 import { SchedulerService } from './schedulerService';
@@ -32,10 +33,16 @@ applyStealthAppSwitches();
 
 let mainWindow: BrowserWindow | null = null;
 const browserEngine = new BrowserEngine();
+const browserTabManager = new BrowserTabManager(browserEngine);
 const orchestrator = new HarvestOrchestrator(browserEngine);
 const schedulerService = new SchedulerService();
 const chatAgent = new ChatAgent(browserEngine, orchestrator, schedulerService);
 let ipcRegistered = false;
+
+browserTabManager.onMainEngineChanged((nextMain) => {
+  orchestrator.setBrowserEngine(nextMain);
+  chatAgent.setBrowserEngine(nextMain);
+});
 
 function resolveAppIcon(): Electron.NativeImage | undefined {
   const candidates = [
@@ -84,10 +91,12 @@ function createMainWindow(): BrowserWindow {
   });
 
   mainWindow = win;
-  browserEngine.attach(win);
+  browserTabManager.attachWindow(win);
   orchestrator.attachWindow(win);
   schedulerService.attachWindow(win);
+  schedulerService.attachTabManager(browserTabManager);
   chatAgent.attachWindow(win);
+  chatAgent.attachTabManager(browserTabManager);
 
   win.once('ready-to-show', () => {
     win.show();
@@ -169,46 +178,66 @@ function registerIpcHandlers(): void {
     }
   );
 
-  // Browser control
+  // Browser control (proxied cleanly via BrowserTabManager)
   ipcMain.handle(IPC_CHANNELS.BROWSER_SET_BOUNDS, (_event, bounds: BrowserBounds) => {
-    browserEngine.setBounds(bounds);
+    browserTabManager.setBounds(bounds);
   });
   ipcMain.handle(IPC_CHANNELS.BROWSER_SET_VISIBLE, (_event, visible: boolean) => {
-    browserEngine.setVisible(visible);
+    browserTabManager.setVisible(visible);
   });
   ipcMain.handle(IPC_CHANNELS.BROWSER_NAVIGATE, async (_event, url: string) => {
-    await browserEngine.navigate(url);
+    await browserTabManager.getActiveEngine().navigate(url);
   });
   ipcMain.handle(IPC_CHANNELS.BROWSER_BACK, async () => {
-    await browserEngine.goBack();
+    await browserTabManager.getActiveEngine().goBack();
   });
   ipcMain.handle(IPC_CHANNELS.BROWSER_FORWARD, async () => {
-    await browserEngine.goForward();
+    await browserTabManager.getActiveEngine().goForward();
   });
   ipcMain.handle(IPC_CHANNELS.BROWSER_RELOAD, async () => {
-    await browserEngine.reload();
+    await browserTabManager.getActiveEngine().reload();
   });
   ipcMain.handle(IPC_CHANNELS.BROWSER_SET_ZOOM, async (_event, factor: number) =>
-    browserEngine.setZoomFactor(factor)
+    browserTabManager.getActiveEngine().setZoomFactor(factor)
   );
   ipcMain.handle(IPC_CHANNELS.BROWSER_CLEAR_SESSION, async () => {
-    await browserEngine.clearSessionData();
+    await browserTabManager.getActiveEngine().clearSessionData();
     return { ok: true };
   });
   ipcMain.handle(IPC_CHANNELS.BROWSER_SET_PICKER, async (_event, enabled: boolean) => {
-    await browserEngine.setElementPicker(enabled);
+    await browserTabManager.getActiveEngine().setElementPicker(enabled);
   });
   ipcMain.handle(IPC_CHANNELS.BROWSER_CLEAR_HIGHLIGHTS, async () => {
-    await browserEngine.clearHighlights();
+    await browserTabManager.getActiveEngine().clearHighlights();
   });
   ipcMain.handle(IPC_CHANNELS.BROWSER_START_REGION_CAPTURE, async () => {
-    await browserEngine.startRegionCapture();
+    await browserTabManager.getActiveEngine().startRegionCapture();
   });
   ipcMain.handle(IPC_CHANNELS.BROWSER_CANCEL_REGION_CAPTURE, async () => {
-    await browserEngine.cancelRegionCapture();
+    await browserTabManager.getActiveEngine().cancelRegionCapture();
   });
   ipcMain.handle(IPC_CHANNELS.BROWSER_CAPTURE_VIEWPORT, async () =>
-    browserEngine.captureViewportScreenshot()
+    browserTabManager.getActiveEngine().captureViewportScreenshot()
+  );
+
+  // In-app Multi-Tab Browser IPCs
+  ipcMain.handle(IPC_CHANNELS.BROWSER_TABS_LIST, () => browserTabManager.getTabsState());
+  ipcMain.handle(IPC_CHANNELS.BROWSER_TABS_CREATE, async (_event, rawUrl?: string) => {
+    const url = typeof rawUrl === 'string' && rawUrl.trim() ? rawUrl.trim() : undefined;
+    const created = await browserTabManager.createTab({ url, activate: true });
+    return created.state;
+  });
+  ipcMain.handle(IPC_CHANNELS.BROWSER_TABS_SWITCH, (_event, tabId: string) =>
+    browserTabManager.switchTab(tabId)
+  );
+  ipcMain.handle(IPC_CHANNELS.BROWSER_TABS_CLOSE, (_event, tabId: string) =>
+    browserTabManager.closeTab(tabId)
+  );
+  ipcMain.handle(IPC_CHANNELS.BROWSER_TABS_RESUME_HUMAN, (_event, tabId: string) =>
+    browserTabManager.resumeTabHuman(tabId)
+  );
+  ipcMain.handle(IPC_CHANNELS.BROWSER_TABS_STOP, (_event, tabId: string) =>
+    browserTabManager.stopTab(tabId)
   );
 
   // Conversational multimodal Agent (persisted multi-session)
@@ -232,9 +261,10 @@ function registerIpcHandlers(): void {
   );
 
   // Harvest orchestration
-  ipcMain.handle(IPC_CHANNELS.HARVEST_START, (_event, req: StartHarvestRequest) =>
-    orchestrator.startHarvest(req)
-  );
+  ipcMain.handle(IPC_CHANNELS.HARVEST_START, (_event, req: StartHarvestRequest) => {
+    orchestrator.setBrowserEngine(browserTabManager.getInteractiveEngineForChat());
+    return orchestrator.startHarvest(req);
+  });
   ipcMain.handle(IPC_CHANNELS.HARVEST_GET_STATE, () => orchestrator.getState());
   ipcMain.handle(IPC_CHANNELS.HARVEST_PAUSE_HUMAN, (_event, reason?: string) =>
     orchestrator.pauseForHuman(reason)
@@ -244,6 +274,8 @@ function registerIpcHandlers(): void {
   );
   ipcMain.handle(IPC_CHANNELS.HARVEST_STOP, () => {
     chatAgent.stopActiveRun();
+    schedulerService.stopAdhocParallelRuns();
+    browserTabManager.stopAllAgentTabs();
     return orchestrator.stopHarvest();
   });
   ipcMain.handle(
@@ -406,6 +438,7 @@ app.on('before-quit', () => {
     // Ignore
   }
   schedulerService.stop();
+  browserTabManager.destroyAll();
 });
 
 app.on('window-all-closed', () => {

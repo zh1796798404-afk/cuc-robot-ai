@@ -216,7 +216,11 @@ export class HarvestOrchestrator {
     { sampleDetailUrl?: string; browserDetailPlainLen?: number }
   >();
 
-  constructor(private readonly browserEngine: BrowserEngine) {}
+  constructor(private browserEngine: BrowserEngine) {}
+
+  setBrowserEngine(engine: BrowserEngine): void {
+    this.browserEngine = engine;
+  }
 
   attachWindow(win: BrowserWindow): void {
     this.win = win;

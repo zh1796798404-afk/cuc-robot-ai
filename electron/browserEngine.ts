@@ -211,21 +211,19 @@ function buildAiVeilInjectScript(payload: {
         '  float colT=perimAngle-slowT+n1*0.24;',
         '  vec3 col=palIndigoVeil(colT)*uStageMix.x+palChampagneAmber(colT+slowT*0.4)*uStageMix.y+palSereneEmerald(colT)*uStageMix.z;',
         '  float breath=0.92+0.08*sin(uTime*1.15);',
-        '  float glassRim=exp(-pow(edgeDist/1.1,1.6))*0.18;',
-        '  float topSilk=pow(clamp(1.0-max(0.0,dTop-(n1-0.5)*5.0)/25.0,0.0,1.0),3.3);',
-        '  float yTopDown=1.0-vUv.y;',
-        '  float rightFocus=0.58+0.42*exp(-pow((yTopDown-uFocusY)/0.34,2.0));',
-        '  float rightSilk=pow(clamp(1.0-max(0.0,dRight-(n2-0.5)*5.0)/28.0,0.0,1.0),3.2)*rightFocus;',
-        '  float trSeam=max(exp(-pow(dTop/1.9,1.45)),exp(-pow(dRight/2.1,1.45))*rightFocus);',
-        '  float waveDiag=(1.0-vUv.x)*0.45+(1.0-vUv.y)*0.55;',
-        '  float exhaleBand=exp(-pow((waveDiag-uDoneWave*1.15)/0.14,2.0))*sin(uDoneWave*3.14159);',
-        '  float exhaleBoost=exhaleBand*(topSilk+rightSilk+trSeam*0.8)*0.85;',
-        '  float silkMod=0.84+0.16*n1;',
-        '  vec3 outCol=mix(col,vec3(0.94,0.97,1.0),trSeam*0.34);',
-        '  float alpha=(glassRim+trSeam*0.72+(topSilk*0.44+rightSilk*0.52)*silkMod+exhaleBoost)*breath;',
+        '  float dMod=max(0.0,edgeDist-(n1-0.5)*3.2);',
+        '  float opticalRim=exp(-pow(edgeDist/1.35,1.65));',
+        '  float perimSilk=pow(clamp(1.0-dMod/18.0,0.0,1.0),3.6);',
+        '  float glint=pow(0.5+0.5*sin((perimAngle-slowT*1.1)*6.2831853*2.0+n2*1.8),2.8);',
+        '  float waveDiag=vUv.x*0.5+(1.0-vUv.y)*0.5;',
+        '  float exhaleBand=exp(-pow((waveDiag-uDoneWave*1.15)/0.16,2.0))*sin(uDoneWave*3.14159);',
+        '  float exhaleBoost=exhaleBand*(perimSilk+opticalRim*0.65)*0.78;',
+        '  float silkMod=0.86+0.14*n1;',
+        '  vec3 outCol=mix(col,vec3(0.95,0.975,1.0),opticalRim*(0.20+0.34*glint));',
+        '  float alpha=(opticalRim*0.66+perimSilk*0.36*silkMod+exhaleBoost)*breath;',
         '  alpha*=mix(0.92,1.14,uDark);',
-        '  float safety=smoothstep(32.0,14.0,edgeDist);',
-        '  alpha=clamp(alpha*safety*uAlpha,0.0,0.94);',
+        '  float safety=smoothstep(24.0,10.0,edgeDist);',
+        '  alpha=clamp(alpha*safety*uAlpha,0.0,0.90);',
         '  fragColor=vec4(outCol*alpha,alpha);',
         '}',
       ].join('\\n');
@@ -462,63 +460,38 @@ function buildAiVeilInjectScript(payload: {
         );
         const rgba = (c, op) => 'rgba(' + c[0] + ',' + c[1] + ',' + c[2] + ',' + (op * a).toFixed(4) + ')';
 
-        // 1px full-perimeter optical glass rim
         ctx2d.save();
-        ctx2d.strokeStyle = rgba(cA, 0.16);
-        ctx2d.lineWidth = 1;
-        ctx2d.strokeRect(0.5, 0.5, w - 1, h - 1);
+        const mist = 17;
+        const fillEdge = (g, rx, ry, rw, rh) => {
+          g.addColorStop(0, rgba(cA, 0.36));
+          g.addColorStop(0.22, rgba(cB, 0.16));
+          g.addColorStop(0.58, rgba(cB, 0.035));
+          g.addColorStop(1, rgba(cB, 0));
+          ctx2d.fillStyle = g;
+          ctx2d.fillRect(rx, ry, rw, rh);
+        };
+        // Flush 4-edge symmetric silk mist (strictly 17px, zero text haze)
+        fillEdge(ctx2d.createLinearGradient(0, 0, 0, mist), 0, 0, w, mist);
+        fillEdge(ctx2d.createLinearGradient(0, h, 0, Math.max(0, h - mist)), 0, Math.max(0, h - mist), w, mist);
+        fillEdge(ctx2d.createLinearGradient(0, 0, mist, 0), 0, 0, mist, h);
+        fillEdge(ctx2d.createLinearGradient(w, 0, Math.max(0, w - mist), 0), Math.max(0, w - mist), 0, mist, h);
 
-        // Top 26px feathered silk mist
-        const topG = ctx2d.createLinearGradient(0, 0, 0, 26);
-        topG.addColorStop(0, rgba(cA, 0.52));
-        topG.addColorStop(0.18, rgba(cB, 0.24));
-        topG.addColorStop(0.52, rgba(cB, 0.06));
-        topG.addColorStop(1, rgba(cB, 0));
-        ctx2d.fillStyle = topG;
-        ctx2d.fillRect(0, 0, w, 26);
+        // Flush 1.2px optical rim around all 4 viewport edges
+        const rimG = ctx2d.createLinearGradient(0, 0, w, h);
+        rimG.addColorStop(0, rgba(cA, 0.62));
+        rimG.addColorStop(0.45, rgba(cB, 0.72));
+        rimG.addColorStop(0.75, rgba([240, 247, 255], 0.78));
+        rimG.addColorStop(1, rgba(cA, 0.62));
+        ctx2d.strokeStyle = rimG;
+        ctx2d.lineWidth = 1.3;
+        ctx2d.strokeRect(0.65, 0.65, Math.max(0, w - 1.3), Math.max(0, h - 1.3));
 
-        // Right 28px feathered silk bridge toward AI sidebar
-        const rightG = ctx2d.createLinearGradient(w, 0, Math.max(0, w - 28), 0);
-        rightG.addColorStop(0, rgba(cA, 0.58));
-        rightG.addColorStop(0.2, rgba(cB, 0.26));
-        rightG.addColorStop(0.56, rgba(cB, 0.06));
-        rightG.addColorStop(1, rgba(cB, 0));
-        ctx2d.fillStyle = rightG;
-        ctx2d.fillRect(Math.max(0, w - 28), 0, 28, h);
-
-        // Right soft focus swell
-        const fy = focusY * h;
-        const rad = ctx2d.createRadialGradient(w, fy, 0, w, fy, 130);
-        rad.addColorStop(0, rgba(cB, 0.22));
-        rad.addColorStop(0.35, rgba(cA, 0.08));
-        rad.addColorStop(1, rgba(cA, 0));
-        ctx2d.fillStyle = rad;
-        ctx2d.fillRect(Math.max(0, w - 30), Math.max(0, fy - 140), 30, 280);
-
-        // Crisp 1.8px luminous top & right seam
-        const topLine = ctx2d.createLinearGradient(0, 0, w, 0);
-        topLine.addColorStop(0, rgba(cA, 0.35));
-        topLine.addColorStop(0.55, rgba(cB, 0.78));
-        topLine.addColorStop(1, rgba([240, 247, 255], 0.82));
-        ctx2d.fillStyle = topLine;
-        ctx2d.fillRect(0, 0, w, 1.8);
-
-        const rightLine = ctx2d.createLinearGradient(0, 0, 0, h);
-        rightLine.addColorStop(0, rgba([240, 247, 255], 0.8));
-        rightLine.addColorStop(Math.max(0.1, Math.min(0.9, focusY)), rgba(cB, 0.85));
-        rightLine.addColorStop(1, rgba(cA, 0.32));
-        ctx2d.fillStyle = rightLine;
-        ctx2d.fillRect(Math.max(0, w - 2), 0, 2, h);
-
-        // Emerald exhale wave on done
+        // Gentle emerald exhale pulse on done
         if (doneWaveActive && doneWaveProg > 0 && doneWaveProg < 1) {
           const ex = Math.sin(doneWaveProg * Math.PI) * 0.42;
-          const diagG = ctx2d.createLinearGradient(w, 0, w - 32, h);
-          diagG.addColorStop(Math.max(0, doneWaveProg - 0.14), 'rgba(110,231,183,0)');
-          diagG.addColorStop(doneWaveProg, 'rgba(110,231,183,' + (ex * a).toFixed(4) + ')');
-          diagG.addColorStop(Math.min(1, doneWaveProg + 0.14), 'rgba(110,231,183,0)');
-          ctx2d.fillStyle = diagG;
-          ctx2d.fillRect(Math.max(0, w - 30), 0, 30, h);
+          ctx2d.strokeStyle = 'rgba(110,231,183,' + (ex * a).toFixed(4) + ')';
+          ctx2d.lineWidth = 2.2;
+          ctx2d.strokeRect(1.1, 1.1, Math.max(0, w - 2.2), Math.max(0, h - 2.2));
         }
         ctx2d.restore();
       }
@@ -835,13 +808,35 @@ export class BrowserEngine {
   private veilCleanupTimer: ReturnType<typeof setTimeout> | null = null;
   private regionCaptureActive = false;
   private veilTempHiddenDepth = 0;
+  private emitWindowEvents = true;
+  private onStateChangeCb: ((state: BrowserState) => void) | null = null;
+  private webviewId = 'main_stage';
 
-  attach(win: BrowserWindow): void {
+  getWebviewId(): string {
+    return this.webviewId;
+  }
+
+  setEmitWindowEvents(enabled: boolean): void {
+    this.emitWindowEvents = Boolean(enabled);
+  }
+
+  attach(
+    win: BrowserWindow,
+    options?: {
+      webviewId?: string;
+      emitWindowEvents?: boolean;
+      manageWindowClose?: boolean;
+      onStateChange?: (state: BrowserState) => void;
+    }
+  ): void {
     this.win = win;
+    this.webviewId = options?.webviewId?.trim() || 'main_stage';
+    this.emitWindowEvents = options?.emitWindowEvents !== false;
+    this.onStateChangeCb = options?.onStateChange || null;
     const userSession = session.fromPartition(USER_PARTITION);
     const chromeProfile = applyStealthToSession(userSession);
 
-    this.view = new WebContentsView({
+    const viewOpts: Record<string, unknown> = {
       webPreferences: {
         session: userSession,
         contextIsolation: true,
@@ -849,7 +844,9 @@ export class BrowserEngine {
         sandbox: true,
         spellcheck: false,
       },
-    });
+      ...(options?.webviewId ? { __webviewId: this.webviewId } : {}),
+    };
+    this.view = new WebContentsView(viewOpts as ConstructorParameters<typeof WebContentsView>[0]);
 
     const wc = this.view.webContents;
     const desktopUa = chromeProfile.userAgent || cleanUserAgent(wc.getUserAgent());
@@ -959,9 +956,11 @@ export class BrowserEngine {
       }
     });
 
-    win.on('closed', () => {
-      this.destroy();
-    });
+    if (options?.manageWindowClose !== false) {
+      win.on('closed', () => {
+        this.destroy();
+      });
+    }
   }
 
   destroy(): void {
@@ -1036,9 +1035,11 @@ export class BrowserEngine {
   }
 
   private emitState(): void {
-    if (this.win && !this.win.isDestroyed()) {
-      this.win.webContents.send(IPC_CHANNELS.BROWSER_STATE_EVENT, this.getState());
+    const state = this.getState();
+    if (this.emitWindowEvents && this.win && !this.win.isDestroyed()) {
+      this.win.webContents.send(IPC_CHANNELS.BROWSER_STATE_EVENT, state);
     }
+    this.onStateChangeCb?.(state);
   }
 
   setBounds(bounds: BrowserBounds): void {
@@ -2273,7 +2274,20 @@ export class BrowserEngine {
           const t = raw.trim();
           if (!t) return '';
           try {
-            return new URL(t, window.location.href).href;
+            const resolved = new URL(t, window.location.href);
+            if (/^\\/(?:url|redirect|out|link|goto)\\b/i.test(resolved.pathname)) {
+              const inner =
+                resolved.searchParams.get('q') ||
+                resolved.searchParams.get('url') ||
+                resolved.searchParams.get('target') ||
+                resolved.searchParams.get('u');
+              if (inner && /^https?:\\/\\//i.test(inner.trim())) {
+                try {
+                  return new URL(inner.trim()).href;
+                } catch {}
+              }
+            }
+            return resolved.href;
           } catch {
             return t;
           }
@@ -3092,7 +3106,24 @@ export class BrowserEngine {
         if (transform === 'absolute_url') {
           const t = raw.trim();
           if (!t) return '';
-          try { return new URL(t, window.location.href).href; } catch { return t; }
+          try {
+            const resolved = new URL(t, window.location.href);
+            if (/^\\/(?:url|redirect|out|link|goto)\\b/i.test(resolved.pathname)) {
+              const inner =
+                resolved.searchParams.get('q') ||
+                resolved.searchParams.get('url') ||
+                resolved.searchParams.get('target') ||
+                resolved.searchParams.get('u');
+              if (inner && /^https?:\\/\\//i.test(inner.trim())) {
+                try {
+                  return new URL(inner.trim()).href;
+                } catch {}
+              }
+            }
+            return resolved.href;
+          } catch {
+            return t;
+          }
         }
         return raw.trim();
       }

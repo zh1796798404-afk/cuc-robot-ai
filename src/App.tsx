@@ -5,6 +5,8 @@ import type {
   AppSettings,
   BrowserBounds,
   BrowserState,
+  BrowserTabAgentStatus,
+  BrowserTabsState,
   ChatImageAttachment,
   ChatSessionSummary,
   ChatUiContext,
@@ -91,6 +93,10 @@ export const App: React.FC = () => {
     useState<WebHarvesterPlugin | null>(null);
   const [harvestState, setHarvestState] = useState<HarvestRunState | null>(null);
   const [browserState, setBrowserState] = useState<BrowserState>(INITIAL_BROWSER_STATE);
+  const [browserTabsState, setBrowserTabsState] = useState<BrowserTabsState>({
+    activeTabId: 'main_stage',
+    tabs: [],
+  });
 
   // Conversational multimodal Agent state (persisted multi-session)
   const [chatMessages, setChatMessages] = useState<AgentChatMessage[]>([]);
@@ -164,13 +170,13 @@ export const App: React.FC = () => {
   const [isStarting, setIsStarting] = useState(false);
   const [isHealing, setIsHealing] = useState(false);
 
-  // Brief 1.6s serene emerald exhale after harvest transitions running/human -> completed
+  // Brief 1.6s serene emerald exhale after active harvest or active tab transitions -> completed
   const [veilDoneActive, setVeilDoneActive] = useState(false);
   const veilDoneTimerRef = useRef<number | null>(null);
-  const prevVeilHarvestRef = useRef<{
-    runId: string | null;
-    status: HarvestRunState['status'];
-  }>({ runId: null, status: 'idle' });
+  const prevVeilSignalRef = useRef<{
+    key: string;
+    active: boolean;
+  }>({ key: '', active: false });
 
   // Toasts (docked exclusively inside right chat zone)
   const [toasts, setToasts] = useState<ToastItem[]>([]);
@@ -181,6 +187,8 @@ export const App: React.FC = () => {
   const prevBrowserUrlRef = useRef<string>('');
   const lastLiveRunIdRef = useRef<string | null>(null);
   const pausedScheduleWorkersRef = useRef<Set<string>>(new Set());
+  const pausedTabsRef = useRef<Set<string>>(new Set());
+  const prevTabStatusesRef = useRef<Map<string, BrowserTabAgentStatus>>(new Map());
 
   const pushToast = useCallback((level: ToastLevel, title: string, detail?: string) => {
     const id = `toast-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
@@ -217,6 +225,71 @@ export const App: React.FC = () => {
     }
   }, []);
 
+  const applyBrowserTabsState = useCallback(
+    (nextTabs: BrowserTabsState | null | undefined, isInitialHydrate = false) => {
+      if (!nextTabs || !Array.isArray(nextTabs.tabs)) return;
+      setBrowserTabsState(nextTabs);
+
+      const activeTab =
+        nextTabs.tabs.find((t) => t.id === nextTabs.activeTabId) ||
+        nextTabs.tabs.find((t) => t.isActive) ||
+        nextTabs.tabs[0];
+
+      if (activeTab) {
+        setBrowserState((prev) => ({
+          ...prev,
+          url: activeTab.url || '',
+          title: activeTab.title || '',
+          isLoading: Boolean(activeTab.isLoading),
+          canGoBack: Boolean(activeTab.canGoBack),
+          canGoForward: Boolean(activeTab.canGoForward),
+          zoomFactor: activeTab.zoomFactor || 1.0,
+        }));
+        if (prevBrowserUrlRef.current && prevBrowserUrlRef.current !== (activeTab.url || '')) {
+          setRegionCaptureActive(false);
+        }
+        prevBrowserUrlRef.current = activeTab.url || '';
+      }
+
+      const nextPaused = new Set<string>();
+      const nextStatuses = new Map<string, BrowserTabAgentStatus>();
+      let anyNewlyCompleted = false;
+
+      for (const tab of nextTabs.tabs) {
+        const prevStatus = prevTabStatusesRef.current.get(tab.id);
+        nextStatuses.set(tab.id, tab.agentStatus);
+
+        if (tab.agentStatus === 'paused_human') {
+          nextPaused.add(tab.id);
+          if (!isInitialHydrate && !pausedTabsRef.current.has(tab.id)) {
+            setShowSettingsSheet(false);
+            pushToast(
+              'warning',
+              `标签页「${tab.agentLabel || tab.title || '采集页'}」需要你协助`,
+              tab.humanReason || '请在左侧浏览器完成登录或验证后点击「我已完成，继续本页」'
+            );
+          }
+        }
+
+        if (
+          !isInitialHydrate &&
+          (prevStatus === 'running' || prevStatus === 'paused_human') &&
+          tab.agentStatus === 'completed'
+        ) {
+          anyNewlyCompleted = true;
+        }
+      }
+
+      pausedTabsRef.current = nextPaused;
+      prevTabStatusesRef.current = nextStatuses;
+
+      if (anyNewlyCompleted) {
+        void refreshHistory();
+      }
+    },
+    [pushToast, refreshHistory]
+  );
+
   // Hydrate initial state and subscribe to Electron IPC push events
   useEffect(() => {
     const api = window.harvesterAPI;
@@ -231,6 +304,7 @@ export const App: React.FC = () => {
       api.getHarvestState().catch(() => null),
       api.listChatSessions().catch(() => null),
       api.listSchedules().catch(() => []),
+      api.listBrowserTabs?.().catch(() => null) ?? Promise.resolve(null),
     ]).then(
       ([
         loadedSettings,
@@ -239,6 +313,7 @@ export const App: React.FC = () => {
         loadedHarvest,
         loadedChatSessions,
         loadedSchedules,
+        loadedBrowserTabs,
       ]) => {
         if (!mounted) return;
         if (loadedSettings) setSettings(loadedSettings);
@@ -257,6 +332,9 @@ export const App: React.FC = () => {
         }
         if (loadedSchedules) {
           setSchedules(loadedSchedules);
+        }
+        if (loadedBrowserTabs) {
+          applyBrowserTabsState(loadedBrowserTabs, true);
         }
       }
     );
@@ -318,6 +396,11 @@ export const App: React.FC = () => {
       }
       prevBrowserUrlRef.current = nextBrowser.url;
     });
+
+    const unsubBrowserTabs =
+      api.onBrowserTabs?.((nextTabs) => {
+        applyBrowserTabsState(nextTabs, false);
+      }) ?? (() => {});
 
     const unsubChat = api.onChatMessages((nextMessages) => {
       setChatMessages(nextMessages);
@@ -389,6 +472,7 @@ export const App: React.FC = () => {
       mounted = false;
       unsubHarvest();
       unsubBrowser();
+      unsubBrowserTabs();
       unsubChat();
       unsubChatSessions();
       unsubSchedules();
@@ -396,22 +480,69 @@ export const App: React.FC = () => {
       unsubWorkspaceSync?.();
       api.setBrowserVisible(false).catch(() => {});
     };
-  }, [pushToast, refreshHistory, refreshPlugins]);
+  }, [applyBrowserTabsState, pushToast, refreshHistory, refreshPlugins]);
+
+  const activeBrowserTab = useMemo(
+    () =>
+      browserTabsState.tabs.find((t) => t.id === browserTabsState.activeTabId) ||
+      browserTabsState.tabs.find((t) => t.isActive) ||
+      null,
+    [browserTabsState]
+  );
+
+  // Derive unified live status for the currently active browser tab (combining per-tab Sub-Agent & single-tab harvestState)
+  const effectiveActiveTabLiveStatus:
+    | 'idle'
+    | 'running'
+    | 'paused_human'
+    | 'completed'
+    | 'stopped'
+    | 'failed' = useMemo(() => {
+    if (activeBrowserTab) {
+      if (activeBrowserTab.agentStatus === 'paused_human') return 'paused_human';
+      if (activeBrowserTab.agentStatus === 'running') return 'running';
+      if (activeBrowserTab.isMain) {
+        if (harvestState?.status === 'paused_human') return 'paused_human';
+        if (harvestState?.status === 'running') return 'running';
+        if (activeBrowserTab.agentStatus === 'completed' || harvestState?.status === 'completed') {
+          return 'completed';
+        }
+        if (activeBrowserTab.agentStatus === 'failed' || harvestState?.status === 'failed') {
+          return 'failed';
+        }
+        if (harvestState?.status === 'stopped') return 'stopped';
+        return 'idle';
+      }
+      return activeBrowserTab.agentStatus;
+    }
+    return harvestState?.status ?? 'idle';
+  }, [activeBrowserTab, harvestState?.status]);
+
+  const activeVeilSignalKey = `${activeBrowserTab?.id || 'main_stage'}:${
+    activeBrowserTab?.runId || (activeBrowserTab?.isMain !== false ? harvestState?.runId || '' : '')
+  }`;
 
   // Synchronize Scheme D AI Veil stage (running / human / brief 1.6s emerald exhale on completion / idle)
   useEffect(() => {
-    const status: HarvestRunState['status'] = harvestState?.status ?? 'idle';
-    const runId = harvestState?.runId ?? null;
-    const prev = prevVeilHarvestRef.current;
-    const wasActive = prev.status === 'running' || prev.status === 'paused_human';
+    const prev = prevVeilSignalRef.current;
+    const switchedTab = prev.key.split(':')[0] !== activeVeilSignalKey.split(':')[0];
+    const isNowActive =
+      effectiveActiveTabLiveStatus === 'running' ||
+      effectiveActiveTabLiveStatus === 'paused_human';
 
-    if (status === 'running' || status === 'paused_human') {
+    if (switchedTab) {
       if (veilDoneTimerRef.current !== null) {
         window.clearTimeout(veilDoneTimerRef.current);
         veilDoneTimerRef.current = null;
       }
       setVeilDoneActive(false);
-    } else if (status === 'completed' && wasActive) {
+    } else if (isNowActive) {
+      if (veilDoneTimerRef.current !== null) {
+        window.clearTimeout(veilDoneTimerRef.current);
+        veilDoneTimerRef.current = null;
+      }
+      setVeilDoneActive(false);
+    } else if (effectiveActiveTabLiveStatus === 'completed' && prev.active) {
       if (veilDoneTimerRef.current !== null) {
         window.clearTimeout(veilDoneTimerRef.current);
       }
@@ -420,7 +551,7 @@ export const App: React.FC = () => {
         veilDoneTimerRef.current = null;
         setVeilDoneActive(false);
       }, 1600);
-    } else if (status === 'stopped' || status === 'failed' || status === 'idle') {
+    } else {
       if (veilDoneTimerRef.current !== null) {
         window.clearTimeout(veilDoneTimerRef.current);
         veilDoneTimerRef.current = null;
@@ -428,8 +559,8 @@ export const App: React.FC = () => {
       setVeilDoneActive(false);
     }
 
-    prevVeilHarvestRef.current = { runId, status };
-  }, [harvestState?.runId, harvestState?.status]);
+    prevVeilSignalRef.current = { key: activeVeilSignalKey, active: isNowActive };
+  }, [activeVeilSignalKey, effectiveActiveTabLiveStatus]);
 
   useEffect(() => {
     return () => {
@@ -441,9 +572,9 @@ export const App: React.FC = () => {
   }, []);
 
   const aiVeilStage: AiVeilStage =
-    harvestState?.status === 'running'
+    effectiveActiveTabLiveStatus === 'running'
       ? 'running'
-      : harvestState?.status === 'paused_human'
+      : effectiveActiveTabLiveStatus === 'paused_human'
         ? 'human'
         : veilDoneActive
           ? 'done'
@@ -459,14 +590,24 @@ export const App: React.FC = () => {
   }, [activeView, refreshPlugins, refreshHistory]);
 
   // Strict Native Browser View Anti-Occlusion Guard:
-  // Visible ONLY when activeView === 'browser', a real page is loaded, AND zero Modal/SideSheet is open.
-  const effectiveBrowserUrl = browserState.url || '';
+  // Visible ONLY when activeView === 'browser', active tab has a real page OR active sub-agent, AND zero Modal/SideSheet is open.
+  const effectiveBrowserUrl = activeBrowserTab
+    ? activeBrowserTab.url || ''
+    : browserState.url || '';
 
-  const hasRealPage = Boolean(
+  const hasRealUrl = Boolean(
     effectiveBrowserUrl &&
       effectiveBrowserUrl !== 'about:blank' &&
       !effectiveBrowserUrl.startsWith('chrome://')
   );
+
+  const activeTabHasActiveAgent = Boolean(
+    activeBrowserTab &&
+      (activeBrowserTab.agentStatus === 'running' ||
+        activeBrowserTab.agentStatus === 'paused_human')
+  );
+
+  const hasRealPage = hasRealUrl || activeTabHasActiveAgent;
 
   const canOperateBrowser = hasRealPage;
 
@@ -555,6 +696,99 @@ export const App: React.FC = () => {
     setBrowserState((prev) => ({ ...prev, zoomFactor: clamped }));
     window.harvesterAPI?.setBrowserZoom(clamped).catch(() => {});
   }, []);
+
+  const handleCreateBrowserTab = useCallback(
+    async (url?: string) => {
+      const api = window.harvesterAPI;
+      if (!api?.createBrowserTab) return;
+      setActiveView('browser');
+      try {
+        const next = await api.createBrowserTab(url);
+        applyBrowserTabsState(next, false);
+      } catch (err) {
+        pushToast(
+          'error',
+          '新建标签页失败',
+          err instanceof Error ? err.message : String(err)
+        );
+      }
+    },
+    [applyBrowserTabsState, pushToast]
+  );
+
+  const handleSwitchBrowserTab = useCallback(
+    async (tabId: string) => {
+      const api = window.harvesterAPI;
+      if (!api?.switchBrowserTab) return;
+      try {
+        const next = await api.switchBrowserTab(tabId);
+        applyBrowserTabsState(next, false);
+      } catch (err) {
+        pushToast(
+          'error',
+          '切换标签页失败',
+          err instanceof Error ? err.message : String(err)
+        );
+      }
+    },
+    [applyBrowserTabsState, pushToast]
+  );
+
+  const handleCloseBrowserTab = useCallback(
+    async (tabId: string) => {
+      const api = window.harvesterAPI;
+      if (!api?.closeBrowserTab) return;
+      try {
+        const next = await api.closeBrowserTab(tabId);
+        applyBrowserTabsState(next, false);
+      } catch (err) {
+        pushToast(
+          'error',
+          '关闭标签页失败',
+          err instanceof Error ? err.message : String(err)
+        );
+      }
+    },
+    [applyBrowserTabsState, pushToast]
+  );
+
+  const handleResumeBrowserTabHuman = useCallback(
+    async (tabId: string) => {
+      const api = window.harvesterAPI;
+      if (!api?.resumeBrowserTabHuman) return;
+      try {
+        const next = await api.resumeBrowserTabHuman(tabId);
+        applyBrowserTabsState(next, false);
+        pushToast('info', '已继续该标签页采集');
+      } catch (err) {
+        pushToast(
+          'error',
+          '继续采集失败',
+          err instanceof Error ? err.message : String(err)
+        );
+      }
+    },
+    [applyBrowserTabsState, pushToast]
+  );
+
+  const handleStopBrowserTab = useCallback(
+    async (tabId: string) => {
+      const api = window.harvesterAPI;
+      if (!api?.stopBrowserTab) return;
+      try {
+        const next = await api.stopBrowserTab(tabId);
+        applyBrowserTabsState(next, false);
+        pushToast('info', '已停止该标签页任务');
+      } catch (err) {
+        pushToast(
+          'error',
+          '停止标签页任务失败',
+          err instanceof Error ? err.message : String(err)
+        );
+      }
+    },
+    [applyBrowserTabsState, pushToast]
+  );
 
   // Browser zoom & refresh keyboard shortcuts (Cmd/Ctrl +, -, 0, R)
   useEffect(() => {
@@ -1552,8 +1786,21 @@ export const App: React.FC = () => {
     [handleExportData]
   );
 
+  const anyTabPausedHuman = browserTabsState.tabs.some((t) => t.agentStatus === 'paused_human');
+  const anyTabRunning = browserTabsState.tabs.some((t) => t.agentStatus === 'running');
+
   const isLiveActive =
-    harvestState?.status === 'running' || harvestState?.status === 'paused_human';
+    harvestState?.status === 'running' ||
+    harvestState?.status === 'paused_human' ||
+    anyTabRunning ||
+    anyTabPausedHuman;
+
+  const topBarHarvestStatus: HarvestRunState['status'] =
+    anyTabPausedHuman || harvestState?.status === 'paused_human'
+      ? 'paused_human'
+      : anyTabRunning || harvestState?.status === 'running'
+        ? 'running'
+        : (harvestState?.status ?? 'idle');
 
   const runningRunId =
     harvestState &&
@@ -1572,7 +1819,7 @@ export const App: React.FC = () => {
       <TopBar
         activeView={activeView}
         onChangeView={setActiveView}
-        harvestStatus={harvestState?.status ?? 'idle'}
+        harvestStatus={topBarHarvestStatus}
         resultCount={resultItems.length}
         pluginCount={plugins.length}
         scheduleCount={schedules.length}
@@ -1592,6 +1839,7 @@ export const App: React.FC = () => {
           {activeView === 'browser' && (
             <BrowserStagePane
               browserState={browserState}
+              browserTabsState={browserTabsState}
               browserVisible={shouldShowBrowser}
               plugins={plugins}
               regionCaptureActive={regionCaptureActive}
@@ -1605,6 +1853,11 @@ export const App: React.FC = () => {
               onSetZoom={handleSetBrowserZoom}
               onCancelRegionCapture={handleCancelRegionCapture}
               onRunPlugin={handleRunPlugin}
+              onCreateTab={handleCreateBrowserTab}
+              onSwitchTab={handleSwitchBrowserTab}
+              onCloseTab={handleCloseBrowserTab}
+              onResumeTabHuman={handleResumeBrowserTabHuman}
+              onStopTab={handleStopBrowserTab}
             />
           )}
 
@@ -1682,7 +1935,6 @@ export const App: React.FC = () => {
           isSending={isSendingChat}
           isHealing={isHealing}
           hasRealPage={canOperateBrowser}
-          aiVeilStage={browserChromeVeilStage}
           width={chatWidth}
           collapsed={chatCollapsed}
           onChangeWidth={handleChangeChatWidth}

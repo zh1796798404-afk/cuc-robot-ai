@@ -133,6 +133,7 @@ export const nativeImage = {
 // Active Webview tracking for Session cookies / clearStorageData
 // =============================================================================
 let primaryStageWebviewId = 'main_stage';
+const activeMainChildWebviewIds = new Set<string>();
 let workerSeq = 0;
 
 interface NativeCookiePayload {
@@ -252,7 +253,10 @@ class NativeWebContents extends EventEmitter {
     this.isMainChild = isMainChild;
     if (title) this.winTitle = title;
     if (isMainChild) {
-      primaryStageWebviewId = webviewId;
+      activeMainChildWebviewIds.add(webviewId);
+      if (webviewId === 'main_stage' || !activeMainChildWebviewIds.has(primaryStageWebviewId)) {
+        primaryStageWebviewId = webviewId;
+      }
     }
   }
 
@@ -264,7 +268,15 @@ class NativeWebContents extends EventEmitter {
   }): void {
     if (opts.isMainChild !== undefined) {
       this.isMainChild = opts.isMainChild;
-      if (opts.isMainChild) primaryStageWebviewId = this.webviewId;
+      if (opts.isMainChild) {
+        activeMainChildWebviewIds.add(this.webviewId);
+        if (
+          this.webviewId === 'main_stage' ||
+          !activeMainChildWebviewIds.has(primaryStageWebviewId)
+        ) {
+          primaryStageWebviewId = this.webviewId;
+        }
+      }
     }
     if (opts.bounds) this.lastBounds = opts.bounds;
     if (opts.visible !== undefined) this.lastVisible = opts.visible;
@@ -354,8 +366,13 @@ class NativeWebContents extends EventEmitter {
       this.emit('did-finish-load');
     }
 
-    // Drain any region-capture / element-picker payloads queued by page scripts
-    if (this.isMainChild && this.cachedUrl && /^https?:\/\//i.test(this.cachedUrl)) {
+    // Drain any region-capture / element-picker payloads queued by the currently visible active tab
+    if (
+      this.isMainChild &&
+      this.lastVisible &&
+      this.cachedUrl &&
+      /^https?:\/\//i.test(this.cachedUrl)
+    ) {
       const drained = await hostCall<{ ok: boolean; value?: string[] }>('/webview/eval', {
         id: this.webviewId,
         script: `(() => {
@@ -520,6 +537,11 @@ class NativeWebContents extends EventEmitter {
   close(): void {
     if (this.destroyed) return;
     this.destroyed = true;
+    activeMainChildWebviewIds.delete(this.webviewId);
+    if (primaryStageWebviewId === this.webviewId) {
+      const next = activeMainChildWebviewIds.values().next().value;
+      primaryStageWebviewId = next || 'main_stage';
+    }
     if (this.pollTimer) {
       clearInterval(this.pollTimer);
       this.pollTimer = null;
@@ -535,15 +557,22 @@ export class WebContentsView {
   private isMainChild = false;
   private visible = false;
   private bounds = { x: 0, y: 88, width: 960, height: 720 };
+  private readonly preferredWebviewId?: string;
 
-  constructor(_opts?: unknown) {
+  constructor(opts?: { webPreferences?: unknown; __webviewId?: string }) {
+    const customId =
+      typeof opts?.__webviewId === 'string' && opts.__webviewId.trim()
+        ? opts.__webviewId.trim()
+        : undefined;
+    this.preferredWebviewId = customId;
     // ID is bound when attached to BrowserWindow.contentView.addChildView(view)
-    this.webContents = new NativeWebContents(`worker_${++workerSeq}`, false);
+    this.webContents = new NativeWebContents(customId || `worker_${++workerSeq}`, false);
   }
 
   attachToHostWindow(hostWin: BrowserWindow): void {
     this.isMainChild = hostWin.isMainAppWindow;
-    const assignedId = this.isMainChild ? 'main_stage' : hostWin.workerWebviewId;
+    const assignedId =
+      this.preferredWebviewId || (this.isMainChild ? 'main_stage' : hostWin.workerWebviewId);
     (this.webContents as unknown as { webviewId: string }).webviewId = assignedId;
     this.webContents.configureHostMeta({
       isMainChild: this.isMainChild,
@@ -601,7 +630,11 @@ export class BrowserWindow extends EventEmitter {
   titleText: string;
   private destroyed = false;
   private shown = false;
-  private attachedView: WebContentsView | null = null;
+  private readonly attachedViews = new Set<WebContentsView>();
+
+  private get firstAttachedView(): WebContentsView | null {
+    return this.attachedViews.values().next().value || null;
+  }
 
   readonly webContents = {
     send: (channel: string, payload: unknown) => {
@@ -615,11 +648,11 @@ export class BrowserWindow extends EventEmitter {
 
   readonly contentView = {
     addChildView: (view: WebContentsView) => {
-      this.attachedView = view;
+      this.attachedViews.add(view);
       view.attachToHostWindow(this);
     },
-    removeChildView: (_view: WebContentsView) => {
-      this.attachedView = null;
+    removeChildView: (view: WebContentsView) => {
+      this.attachedViews.delete(view);
     },
   };
 
@@ -647,7 +680,7 @@ export class BrowserWindow extends EventEmitter {
 
   setTitle(t: string): void {
     this.titleText = t;
-    if (!this.isMainAppWindow && this.attachedView) {
+    if (!this.isMainAppWindow && this.firstAttachedView) {
       void hostCall('/webview/visible', {
         id: this.workerWebviewId,
         visible: this.shown,
@@ -660,8 +693,8 @@ export class BrowserWindow extends EventEmitter {
     this.shown = true;
     if (this.isMainAppWindow) {
       void hostCall('/os/focus-main').catch(() => {});
-    } else if (this.attachedView) {
-      void this.attachedView.webContents
+    } else if (this.firstAttachedView) {
+      void this.firstAttachedView.webContents
         .ensureCreated()
         .then(() =>
           hostCall('/webview/visible', {
@@ -687,7 +720,7 @@ export class BrowserWindow extends EventEmitter {
 
   hide(): void {
     this.shown = false;
-    if (!this.isMainAppWindow && this.attachedView) {
+    if (!this.isMainAppWindow && this.firstAttachedView) {
       void hostCall('/webview/visible', {
         id: this.workerWebviewId,
         visible: false,
@@ -715,7 +748,10 @@ export class BrowserWindow extends EventEmitter {
     if (this.destroyed) return;
     this.destroyed = true;
     if (!this.isMainAppWindow) {
-      this.attachedView?.webContents.close();
+      for (const v of Array.from(this.attachedViews)) {
+        v.webContents.close();
+      }
+      this.attachedViews.clear();
     }
     this.emit('closed');
   }

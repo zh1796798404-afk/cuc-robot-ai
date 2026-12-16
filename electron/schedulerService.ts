@@ -8,6 +8,7 @@ import type {
   ScheduleWorkerProgress,
 } from '@shared/types';
 import { IPC_CHANNELS } from '@shared/ipc';
+import type { BrowserTabManager } from './browserTabManager';
 import { runParallelHarvestBatch, type WorkerRuntimeHandle } from './parallelHarvestEngine';
 import { localStore } from './store';
 
@@ -64,6 +65,7 @@ export function computeNextRunAt(
 
 export class SchedulerService {
   private win: BrowserWindow | null = null;
+  private tabManager: BrowserTabManager | null = null;
   private initialized = false;
   private tasks: ScheduleTask[] = [];
   private tickTimer: ReturnType<typeof setInterval> | null = null;
@@ -76,6 +78,23 @@ export class SchedulerService {
   attachWindow(win: BrowserWindow): void {
     this.win = win;
     this.ensureInitialized();
+  }
+
+  attachTabManager(tabManager: BrowserTabManager): void {
+    this.tabManager = tabManager;
+  }
+
+  stopAdhocParallelRuns(): void {
+    for (const [id, ctrl] of Array.from(this.activeAbortControllers.entries())) {
+      if (id.startsWith('adhoc_')) {
+        try {
+          ctrl.abort();
+        } catch {
+          // Ignore abort error
+        }
+        this.activeAbortControllers.delete(id);
+      }
+    }
   }
 
   start(): void {
@@ -266,26 +285,41 @@ export class SchedulerService {
 
   /**
    * Direct parallel multi-tab batch entry for AI Chat (`run_parallel_harvest`).
+   * Runs inside real visible in-app browser tabs when `tabManager` is attached.
    */
   async runAdhocParallel(params: {
     title: string;
     targets: ScheduleTarget[];
     concurrency?: number;
+    signal?: AbortSignal;
     onProgress?: (workers: ScheduleWorkerProgress[]) => void;
   }): Promise<ParallelBatchResult> {
     const batchId = `adhoc_${crypto.randomUUID().slice(0, 8)}`;
     const ctrl = new AbortController();
+    const onExternalAbort = () => ctrl.abort();
+    if (params.signal) {
+      if (params.signal.aborted) {
+        ctrl.abort();
+      } else {
+        params.signal.addEventListener('abort', onExternalAbort, { once: true });
+      }
+    }
     this.activeAbortControllers.set(batchId, ctrl);
     try {
       return await runParallelHarvestBatch({
         taskId: batchId,
         title: params.title,
         targets: params.targets,
-        concurrency: params.concurrency || 3,
+        concurrency: params.concurrency || Math.min(4, Math.max(1, params.targets.length)),
         signal: ctrl.signal,
+        tabManager: this.tabManager || undefined,
+        useInAppTabs: Boolean(this.tabManager),
         onProgress: params.onProgress,
       });
     } finally {
+      if (params.signal) {
+        params.signal.removeEventListener('abort', onExternalAbort);
+      }
       this.activeAbortControllers.delete(batchId);
     }
   }

@@ -1,16 +1,22 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Button, Input, Tooltip } from '@douyinfe/semi-ui-19';
 import {
+  IconAlertTriangle,
   IconArrowLeft,
   IconArrowRight,
   IconBolt,
+  IconClose,
   IconGlobeStroke,
   IconLock,
+  IconPlus,
   IconRefresh,
 } from '@douyinfe/semi-icons';
 import type {
   BrowserBounds,
   BrowserState,
+  BrowserTabAgentStatus,
+  BrowserTabInfo,
+  BrowserTabsState,
   WebHarvesterPlugin,
 } from '@shared/types';
 import { findMatchingPlugins } from '@shared/pluginSchema';
@@ -18,6 +24,7 @@ import { isImeComposingKeyEvent, normalizeUrlInput, type AiVeilStage } from './t
 
 interface BrowserStagePaneProps {
   browserState: BrowserState;
+  browserTabsState?: BrowserTabsState;
   browserVisible: boolean;
   plugins: WebHarvesterPlugin[];
   regionCaptureActive: boolean;
@@ -31,6 +38,46 @@ interface BrowserStagePaneProps {
   onSetZoom: (factor: number) => void;
   onCancelRegionCapture: () => void;
   onRunPlugin: (plugin: WebHarvesterPlugin, url?: string) => void;
+  onCreateTab?: (url?: string) => void;
+  onSwitchTab?: (tabId: string) => void;
+  onCloseTab?: (tabId: string) => void;
+  onResumeTabHuman?: (tabId: string) => void;
+  onStopTab?: (tabId: string) => void;
+}
+
+function getTabDisplayTitle(tab: BrowserTabInfo): string {
+  if (tab.agentLabel?.trim()) return tab.agentLabel.trim();
+  if (tab.title?.trim() && tab.title.trim() !== 'about:blank') return tab.title.trim();
+  const rawUrl = (tab.url || '').trim();
+  if (rawUrl && rawUrl !== 'about:blank') {
+    try {
+      return new URL(rawUrl).hostname.replace(/^www\./i, '');
+    } catch {
+      return rawUrl;
+    }
+  }
+  return '新标签页';
+}
+
+function renderTabStatusDot(status: BrowserTabAgentStatus): React.ReactNode {
+  switch (status) {
+    case 'running':
+      return (
+        <span className="h-1.5 w-1.5 rounded-full bg-[#2563eb] animate-pulse shrink-0" />
+      );
+    case 'paused_human':
+      return (
+        <span className="h-2 w-2 rounded-full bg-[#d97706] animate-pulse shrink-0" />
+      );
+    case 'completed':
+      return <span className="h-1.5 w-1.5 rounded-full bg-[#059669] shrink-0" />;
+    case 'failed':
+      return <span className="h-1.5 w-1.5 rounded-full bg-[#f93920] shrink-0" />;
+    default:
+      return (
+        <span className="h-1.5 w-1.5 rounded-full bg-[rgba(28,31,35,0.24)] shrink-0" />
+      );
+  }
 }
 
 const QUICK_SITES = [
@@ -43,6 +90,7 @@ const QUICK_SITES = [
 
 export const BrowserStagePane: React.FC<BrowserStagePaneProps> = ({
   browserState,
+  browserTabsState,
   browserVisible,
   plugins,
   regionCaptureActive,
@@ -56,34 +104,63 @@ export const BrowserStagePane: React.FC<BrowserStagePaneProps> = ({
   onSetZoom,
   onCancelRegionCapture,
   onRunPlugin,
+  onCreateTab,
+  onSwitchTab,
+  onCloseTab,
+  onResumeTabHuman,
+  onStopTab,
 }) => {
+  const stageRootRef = useRef<HTMLDivElement | null>(null);
   const viewportRef = useRef<HTMLDivElement | null>(null);
   const lastBoundsRef = useRef<string>('');
 
-  const effectiveUrl = browserState.url || '';
-  const hasRealPage = Boolean(
+  const tabs = browserTabsState?.tabs ?? [];
+  const activeTab = useMemo(
+    () =>
+      tabs.find((t) => t.id === browserTabsState?.activeTabId) ||
+      tabs.find((t) => t.isActive) ||
+      null,
+    [tabs, browserTabsState?.activeTabId]
+  );
+
+  const showTabStrip =
+    tabs.length > 1 || tabs.some((t) => t.agentStatus !== 'idle');
+
+  const activeTabPaused = activeTab?.agentStatus === 'paused_human';
+  const otherPausedTabs = useMemo(
+    () => tabs.filter((t) => t.id !== activeTab?.id && t.agentStatus === 'paused_human'),
+    [tabs, activeTab?.id]
+  );
+
+  const effectiveUrl = activeTab ? activeTab.url || '' : browserState.url || '';
+  const hasRealUrl = Boolean(
     effectiveUrl &&
       effectiveUrl !== 'about:blank' &&
       !effectiveUrl.startsWith('chrome://')
   );
+  const activeTabHasActiveAgent = Boolean(
+    activeTab &&
+      (activeTab.agentStatus === 'running' || activeTab.agentStatus === 'paused_human')
+  );
+  const hasRealPage = hasRealUrl || activeTabHasActiveAgent;
 
-  const [addressInput, setAddressInput] = useState(hasRealPage ? effectiveUrl : '');
+  const [addressInput, setAddressInput] = useState(hasRealUrl ? effectiveUrl : '');
   const [addressFocused, setAddressFocused] = useState(false);
   const [launchUrl, setLaunchUrl] = useState('');
 
   useEffect(() => {
     if (!addressFocused) {
-      setAddressInput(hasRealPage ? effectiveUrl : '');
+      setAddressInput(hasRealUrl ? effectiveUrl : '');
     }
-  }, [effectiveUrl, hasRealPage, addressFocused]);
+  }, [effectiveUrl, hasRealUrl, addressFocused, activeTab?.id]);
 
   const matchedPlugin = useMemo(() => {
-    if (!hasRealPage) return null;
+    if (!hasRealUrl) return null;
     const matches = findMatchingPlugins(effectiveUrl, plugins);
     return matches[0] ?? null;
-  }, [effectiveUrl, hasRealPage, plugins]);
+  }, [effectiveUrl, hasRealUrl, plugins]);
 
-  // Synchronize native embedded browser view bounds precisely
+  // Synchronize native embedded browser view bounds precisely whenever layout, tab strip, or banners change
   useEffect(() => {
     const el = viewportRef.current;
     if (!el || !browserVisible || !hasRealPage) return;
@@ -114,19 +191,34 @@ export const BrowserStagePane: React.FC<BrowserStagePaneProps> = ({
     lastBoundsRef.current = '';
     pushBounds();
     schedulePush();
-    const timer = window.setTimeout(pushBounds, 120);
+    const timerFast = window.setTimeout(pushBounds, 50);
+    const timerLate = window.setTimeout(pushBounds, 140);
 
     const observer = new ResizeObserver(schedulePush);
     observer.observe(el);
+    if (stageRootRef.current) {
+      observer.observe(stageRootRef.current);
+    }
     window.addEventListener('resize', schedulePush);
 
     return () => {
       cancelAnimationFrame(rafId);
-      window.clearTimeout(timer);
+      window.clearTimeout(timerFast);
+      window.clearTimeout(timerLate);
       observer.disconnect();
       window.removeEventListener('resize', schedulePush);
     };
-  }, [browserVisible, hasRealPage, regionCaptureActive, matchedPlugin?.id, onSyncBounds]);
+  }, [
+    browserVisible,
+    hasRealPage,
+    showTabStrip,
+    activeTab?.id,
+    activeTabPaused,
+    otherPausedTabs.length,
+    regionCaptureActive,
+    matchedPlugin?.id,
+    onSyncBounds,
+  ]);
 
   const triggerAddressNavigate = () => {
     const normalized = normalizeUrlInput(addressInput);
@@ -142,33 +234,143 @@ export const BrowserStagePane: React.FC<BrowserStagePaneProps> = ({
     onNavigate(normalized);
   };
 
-  const isHttps = hasRealPage && /^https:\/\//i.test(effectiveUrl);
+  const isHttps = hasRealUrl && /^https:\/\//i.test(effectiveUrl);
   const zoomPercent = Math.round((browserState.zoomFactor || 1) * 100);
   const showVeilChrome = aiVeilStage !== 'idle';
 
   return (
-    <div className="relative flex-1 min-w-0 min-h-0 flex flex-col bg-white overflow-hidden">
-      {/* Right-Edge Luminous 2px Silk Bridge (connects browser pane smoothly into AgentChatPane) */}
-      {showVeilChrome && (
+    <div
+      ref={stageRootRef}
+      className="relative flex-1 min-w-0 min-h-0 flex flex-col bg-white overflow-hidden"
+    >
+      {/* Sleek 34px In-App Multi-Tab Strip (shown when tabs.length > 1 OR any tab has active/completed/paused agent state) */}
+      {showTabStrip && (
         <div
-          aria-hidden="true"
-          className={`ai-veil-bridge-y ai-veil-bridge-y--right ai-veil-bridge-y--${aiVeilStage}`}
-        />
+          role="tablist"
+          aria-label="浏览器标签页"
+          className="h-[34px] shrink-0 bg-[#f5f6f8] px-2 flex items-center gap-1 overflow-x-auto no-scrollbar app-no-drag"
+          style={{ borderBottom: '1px solid var(--semi-color-border, rgba(28, 31, 35, 0.08))' }}
+        >
+          {tabs.map((tab) => {
+            const isTabActive = activeTab ? tab.id === activeTab.id : tab.isActive;
+            const isPaused = tab.agentStatus === 'paused_human';
+            const tabTitle = getTabDisplayTitle(tab);
+            const tooltipParts = [tabTitle];
+            if (tab.agentStage) tooltipParts.push(tab.agentStage);
+            if (tab.url && tab.url !== 'about:blank') tooltipParts.push(tab.url);
+
+            return (
+              <div
+                key={tab.id}
+                role="tab"
+                tabIndex={0}
+                aria-selected={isTabActive}
+                title={tooltipParts.join(' · ')}
+                onClick={() => onSwitchTab?.(tab.id)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' || e.key === ' ') {
+                    e.preventDefault();
+                    onSwitchTab?.(tab.id);
+                  }
+                }}
+                className={`group h-[26px] max-w-[210px] min-w-[96px] shrink-0 rounded-[6px] px-2 flex items-center gap-1.5 cursor-pointer select-none transition-colors ${
+                  isTabActive
+                    ? isPaused
+                      ? 'bg-[#fffbf2] text-[#92400e] font-medium'
+                      : 'bg-white text-[#1c1f23] font-medium'
+                    : isPaused
+                      ? 'bg-[#fff8eb] text-[#b45309] hover:bg-[#fef3c7]'
+                      : 'bg-transparent text-[rgba(28,31,35,0.64)] hover:bg-[rgba(255,255,255,0.72)] hover:text-[#1c1f23]'
+                }`}
+                style={{
+                  border: isPaused
+                    ? isTabActive
+                      ? '1px solid rgba(217, 119, 6, 0.48)'
+                      : '1px solid rgba(217, 119, 6, 0.28)'
+                    : isTabActive
+                      ? '1px solid rgba(28, 31, 35, 0.1)'
+                      : '1px solid transparent',
+                  boxShadow: isTabActive
+                    ? '0 1px 2px rgba(15, 23, 42, 0.05)'
+                    : undefined,
+                }}
+              >
+                {renderTabStatusDot(tab.agentStatus)}
+
+                <span className="truncate text-[12px] leading-none flex-1 min-w-0">
+                  {tabTitle}
+                </span>
+
+                {isPaused && (
+                  <span className="shrink-0 rounded-[4px] bg-[#fef3c7] px-1 py-[1px] text-[10px] font-medium leading-tight text-[#b45309]">
+                    需验证
+                  </span>
+                )}
+                {!isPaused &&
+                  tab.agentStatus === 'completed' &&
+                  typeof tab.rowCount === 'number' && (
+                    <span className="shrink-0 rounded-[4px] bg-[#ecfdf5] px-1 py-[1px] text-[10px] font-mono-code leading-tight text-[#047857]">
+                      {tab.rowCount}条
+                    </span>
+                  )}
+                {!isPaused &&
+                  tab.agentStatus === 'running' &&
+                  typeof tab.rowCount === 'number' &&
+                  tab.rowCount > 0 && (
+                    <span className="shrink-0 rounded-[4px] bg-[#eff6ff] px-1 py-[1px] text-[10px] font-mono-code leading-tight text-[#2563eb]">
+                      {tab.rowCount}条
+                    </span>
+                  )}
+                {!isPaused && tab.agentStatus === 'failed' && (
+                  <span className="shrink-0 rounded-[4px] bg-[#fef2f2] px-1 py-[1px] text-[10px] leading-tight text-[#dc2626]">
+                    失败
+                  </span>
+                )}
+
+                {onCloseTab && (
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onCloseTab(tab.id);
+                    }}
+                    aria-label={`关闭标签页 ${tabTitle}`}
+                    title="关闭标签页"
+                    className={`h-4 w-4 shrink-0 inline-flex items-center justify-center rounded-[3px] bg-transparent border-0 p-0 cursor-pointer transition-opacity ${
+                      isTabActive
+                        ? 'text-[rgba(28,31,35,0.48)] hover:bg-[rgba(28,31,35,0.08)] hover:text-[#1c1f23]'
+                        : 'text-[rgba(28,31,35,0.4)] opacity-60 group-hover:opacity-100 hover:bg-[rgba(28,31,35,0.08)] hover:text-[#1c1f23]'
+                    }`}
+                  >
+                    <IconClose size="extra-small" />
+                  </button>
+                )}
+              </div>
+            );
+          })}
+
+          {onCreateTab && (
+            <Tooltip content="新建标签页" position="top">
+              <Button
+                size="small"
+                theme="borderless"
+                type="tertiary"
+                icon={<IconPlus size="small" />}
+                onClick={() => onCreateTab()}
+                aria-label="新建标签页"
+                style={{ flexShrink: 0 }}
+              />
+            </Tooltip>
+          )}
+        </div>
       )}
 
       {/* Minimal 42px Browser Address Bar (hidden on blank home to avoid duplicate URL inputs) */}
       {hasRealPage && (
         <div
-          className="relative h-[42px] shrink-0 bg-white px-2.5 flex items-center gap-1"
+          className="h-[42px] shrink-0 bg-white px-2.5 flex items-center gap-1"
           style={{ borderBottom: '1px solid var(--semi-color-border, rgba(28, 31, 35, 0.08))' }}
         >
-          {/* Razor-thin 1.5px Scheme D Editorial Indigo silk hairline along bottom of address bar */}
-          {showVeilChrome && (
-            <div
-              aria-hidden="true"
-              className={`ai-veil-hairline-x ai-veil-hairline-x--${aiVeilStage}`}
-            />
-          )}
           <Tooltip content="后退" position="top">
             <Button
               theme="borderless"
@@ -293,6 +495,107 @@ export const BrowserStagePane: React.FC<BrowserStagePaneProps> = ({
               </button>
             </Tooltip>
           </div>
+
+          {!showTabStrip && onCreateTab && (
+            <Tooltip content="新建标签页" position="top">
+              <Button
+                theme="borderless"
+                type="tertiary"
+                size="small"
+                icon={<IconPlus size="small" />}
+                onClick={() => onCreateTab()}
+                aria-label="新建标签页"
+              />
+            </Tooltip>
+          )}
+        </div>
+      )}
+
+      {/* Per-Tab Inline Human-Assist Banner (above native WebView — zero occlusion!) */}
+      {activeTabPaused && activeTab && (
+        <div
+          className="shrink-0 px-3 py-2 bg-[#fff9eb] flex flex-col gap-1.5 animate-subtle-in"
+          style={{ borderBottom: '1px solid rgba(217, 119, 6, 0.34)' }}
+        >
+          <div className="flex items-center justify-between gap-2.5">
+            <div className="min-w-0 flex items-center gap-2">
+              <IconAlertTriangle
+                size="small"
+                style={{ color: '#d97706', flexShrink: 0 }}
+              />
+              <span
+                className="text-[12.5px] font-medium text-[#92400e] truncate"
+                title={
+                  activeTab.humanReason ||
+                  '当前标签页需要登录或完成人机验证，请操作下方网页后点击继续'
+                }
+              >
+                {activeTab.humanReason ||
+                  '当前标签页需要登录或完成人机验证，请操作下方网页后点击继续'}
+              </span>
+            </div>
+            <div className="shrink-0 flex items-center gap-1.5">
+              {onStopTab && (
+                <Button
+                  size="small"
+                  theme="borderless"
+                  type="tertiary"
+                  onClick={() => onStopTab(activeTab.id)}
+                >
+                  停止本页
+                </Button>
+              )}
+              {onResumeTabHuman && (
+                <Button
+                  size="small"
+                  theme="solid"
+                  type="warning"
+                  onClick={() => onResumeTabHuman(activeTab.id)}
+                >
+                  我已完成，继续本页
+                </Button>
+              )}
+            </div>
+          </div>
+
+          {otherPausedTabs.length > 0 && (
+            <div className="flex flex-wrap items-center gap-1.5 text-[11.5px] text-[#92400e]">
+              <span>还有 {otherPausedTabs.length} 个标签页等待验证：</span>
+              {otherPausedTabs.map((t) => (
+                <button
+                  key={t.id}
+                  type="button"
+                  onClick={() => onSwitchTab?.(t.id)}
+                  className="inline-flex items-center gap-1 rounded-[4px] bg-[#fef3c7] hover:bg-[#fde68a] px-2 py-0.5 text-[11.5px] font-medium text-[#92400e] transition-colors cursor-pointer border-0"
+                >
+                  <span className="h-1.5 w-1.5 rounded-full bg-[#d97706] animate-pulse" />
+                  <span>{getTabDisplayTitle(t)}</span>
+                </button>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Compact Jump Strip when user switched away from other tabs still awaiting human verification */}
+      {!activeTabPaused && otherPausedTabs.length > 0 && (
+        <div
+          className="shrink-0 px-3 py-1.5 bg-[#fffbf2] flex flex-wrap items-center gap-1.5 text-[12px] text-[#92400e]"
+          style={{ borderBottom: '1px solid rgba(217, 119, 6, 0.24)' }}
+        >
+          <IconAlertTriangle size="extra-small" style={{ color: '#d97706', flexShrink: 0 }} />
+          <span>还有 {otherPausedTabs.length} 个标签页等待验证：</span>
+          {otherPausedTabs.map((t) => (
+            <button
+              key={t.id}
+              type="button"
+              onClick={() => onSwitchTab?.(t.id)}
+              className="inline-flex items-center gap-1 rounded-[4px] bg-[#fef3c7] hover:bg-[#fde68a] px-2 py-0.5 text-[11.5px] font-medium text-[#92400e] transition-colors cursor-pointer border-0"
+            >
+              <span className="h-1.5 w-1.5 rounded-full bg-[#d97706] animate-pulse" />
+              <span>{getTabDisplayTitle(t)}</span>
+            </button>
+          ))}
         </div>
       )}
 
@@ -349,18 +652,26 @@ export const BrowserStagePane: React.FC<BrowserStagePaneProps> = ({
       {/* Stage Body: Clean Launch Home OR Embedded Native Browser Viewport */}
       {!hasRealPage ? (
         <div className="relative flex-1 min-h-0 flex flex-col items-center justify-center px-8 bg-[#fafafa]">
-          {/* Seamless Scheme D Editorial Indigo Veil during brief blank-page navigation transition */}
+          {!showTabStrip && onCreateTab && (
+            <div className="absolute top-2.5 right-3 z-10">
+              <Tooltip content="新建标签页" position="left">
+                <Button
+                  theme="borderless"
+                  type="tertiary"
+                  size="small"
+                  icon={<IconPlus size="small" />}
+                  onClick={() => onCreateTab()}
+                  aria-label="新建标签页"
+                />
+              </Tooltip>
+            </div>
+          )}
+          {/* Seamless 4-edge Scheme D Editorial Indigo Veil strictly inside blank stage before webpage renders */}
           {showVeilChrome && (
-            <>
-              <div
-                aria-hidden="true"
-                className={`ai-veil-hairline-x ai-veil-hairline-x--top ai-veil-hairline-x--${aiVeilStage}`}
-              />
-              <div
-                aria-hidden="true"
-                className={`ai-veil-stage-mist ai-veil-stage-mist--${aiVeilStage}`}
-              />
-            </>
+            <div
+              aria-hidden="true"
+              className={`ai-veil-stage-mist ai-veil-stage-mist--${aiVeilStage}`}
+            />
           )}
           <div className="w-full max-w-[540px] space-y-6 animate-subtle-in">
             <div className="text-center space-y-2">

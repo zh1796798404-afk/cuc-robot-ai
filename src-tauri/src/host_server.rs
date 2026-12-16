@@ -7,7 +7,7 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -29,8 +29,10 @@ pub struct HostState {
     pub app: AppHandle,
     pub auth_token: String,
     pub webviews: Arc<Mutex<HashMap<String, Webview>>>,
+    pub main_child_ids: Arc<Mutex<HashSet<String>>>,
     pub loading_flags: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
     pub last_bounds: Arc<Mutex<HashMap<String, Rect>>>,
+    pub shared_stage_bounds: Arc<Mutex<Option<Rect>>>,
     pub ensure_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
@@ -69,9 +71,18 @@ impl HostState {
             .and_then(|m| m.get(id).cloned())
     }
 
-    fn remove_webview_state(&self, id: &str) {
-        if let Ok(mut map) = self.webviews.lock() {
-            map.remove(id);
+    fn is_main_child(&self, id: &str) -> bool {
+        self.main_child_ids
+            .lock()
+            .ok()
+            .map(|s| s.contains(id))
+            .unwrap_or(false)
+    }
+
+    fn remove_webview_state(&self, id: &str) -> Option<Webview> {
+        let removed = self.webviews.lock().ok().and_then(|mut map| map.remove(id));
+        if let Ok(mut ids) = self.main_child_ids.lock() {
+            ids.remove(id);
         }
         if let Ok(mut flags) = self.loading_flags.lock() {
             flags.remove(id);
@@ -79,22 +90,69 @@ impl HostState {
         if let Ok(mut bounds) = self.last_bounds.lock() {
             bounds.remove(id);
         }
+        removed
     }
 
-    /// Re-apply cached logical bounds to `main_stage` when the display DPI/scale factor changes.
-    pub fn reapply_main_stage_bounds(&self) {
-        let rect = self
-            .last_bounds
-            .lock()
-            .ok()
-            .and_then(|m| m.get("main_stage").copied());
-        let wv = self
-            .webviews
-            .lock()
-            .ok()
-            .and_then(|m| m.get("main_stage").cloned());
-        if let (Some(wv), Some(rect)) = (wv, rect) {
+    /// Hide every other attached `main_child` browser tab so at most one in-app tab is ever visible
+    /// at a time — eliminating sibling visual bleed or Z-order overlap even under concurrent RPCs.
+    fn hide_other_main_children(&self, active_id: &str) {
+        let others: Vec<Webview> = {
+            let Ok(ids) = self.main_child_ids.lock() else {
+                return;
+            };
+            let Ok(map) = self.webviews.lock() else {
+                return;
+            };
+            ids.iter()
+                .filter(|id| id.as_str() != active_id)
+                .filter_map(|id| map.get(id).cloned())
+                .collect()
+        };
+        for wv in others {
+            let _ = wv.hide();
+        }
+    }
+
+    /// Re-apply cached logical bounds to ALL attached `main_child` tabs (`main_stage` + `tab_*`)
+    /// whenever the display DPI/scale factor changes.
+    pub fn reapply_main_child_bounds(&self) {
+        let shared_rect = self.shared_stage_bounds.lock().ok().and_then(|g| *g);
+        let targets: Vec<(Webview, Rect)> = {
+            let Ok(ids) = self.main_child_ids.lock() else {
+                return;
+            };
+            let Ok(map) = self.webviews.lock() else {
+                return;
+            };
+            let Ok(bounds_map) = self.last_bounds.lock() else {
+                return;
+            };
+            ids.iter()
+                .filter_map(|id| {
+                    let wv = map.get(id)?.clone();
+                    let rect = bounds_map.get(id).copied().or(shared_rect)?;
+                    Some((wv, rect))
+                })
+                .collect()
+        };
+        for (wv, rect) in targets {
             let _ = wv.set_bounds(rect);
+        }
+    }
+
+    /// Cleanly hide and close every attached `main_child` tab on `main` window teardown.
+    pub fn close_all_main_children(&self) {
+        let child_ids: Vec<String> = self
+            .main_child_ids
+            .lock()
+            .map(|mut ids| ids.drain().collect())
+            .unwrap_or_default();
+        for id in child_ids {
+            let removed = self.remove_webview_state(&id);
+            if let Some(wv) = self.app.get_webview(&id).or(removed) {
+                let _ = wv.hide();
+                let _ = wv.close();
+            }
         }
     }
 }
@@ -375,6 +433,14 @@ async fn handle_ensure(
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     st.check_auth(&headers)?;
 
+    // Protect core UI host webview & main window labels from being overwritten
+    if req.id == "ui" || req.id == "main" {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": format!("reserved webview id: {}", req.id) })),
+        ));
+    }
+
     // Fast path: check live existence without taking the creation lock
     if st.app.get_webview(&req.id).is_some()
         && st
@@ -393,6 +459,11 @@ async fn handle_ensure(
         if let Ok(mut map) = st.webviews.lock() {
             map.entry(req.id.clone()).or_insert(existing);
         }
+        if req.is_main_child {
+            if let Ok(mut ids) = st.main_child_ids.lock() {
+                ids.insert(req.id.clone());
+            }
+        }
         return Ok(Json(json!({ "ok": true, "existed": true })));
     }
     // Prune any stale entry whose native webview was already destroyed
@@ -400,10 +471,31 @@ async fn handle_ensure(
 
     let id = req.id.clone();
     let app = st.app.clone();
-    let x = req.x.filter(|v| v.is_finite()).unwrap_or(0.0).max(0.0);
-    let y = req.y.filter(|v| v.is_finite()).unwrap_or(88.0).max(0.0);
-    let w = req.width.filter(|v| v.is_finite()).unwrap_or(960.0).max(60.0);
-    let h = req.height.filter(|v| v.is_finite()).unwrap_or(720.0).max(60.0);
+    let shared_rect = if req.is_main_child {
+        st.shared_stage_bounds.lock().ok().and_then(|g| *g)
+    } else {
+        None
+    };
+    let (default_x, default_y, default_w, default_h) = match shared_rect {
+        Some(r) => {
+            let pos = r.position.to_logical::<f64>(1.0);
+            let sz = r.size.to_logical::<f64>(1.0);
+            (pos.x, pos.y, sz.width, sz.height)
+        }
+        None => (0.0, 88.0, 960.0, 720.0),
+    };
+    let x = req.x.filter(|v| v.is_finite()).unwrap_or(default_x).max(0.0);
+    let y = req.y.filter(|v| v.is_finite()).unwrap_or(default_y).max(0.0);
+    let w = req
+        .width
+        .filter(|v| v.is_finite())
+        .unwrap_or(default_w)
+        .max(60.0);
+    let h = req
+        .height
+        .filter(|v| v.is_finite())
+        .unwrap_or(default_h)
+        .max(60.0);
     let visible = req.visible.unwrap_or(false);
     let win_title = req
         .title
@@ -423,9 +515,15 @@ async fn handle_ensure(
             ));
         };
 
+        if visible {
+            st.hide_other_main_children(&id);
+        }
+
         let mut builder = tauri::webview::WebviewBuilder::new(&id, initial_url)
             .background_color(tauri::window::Color(255, 255, 255, 255))
-            // Keep hidden stage active during background AI harvests / scheduled runs on macOS 14+
+            // Background tabs must never steal focus from the chat input or active tab on creation
+            .focused(visible)
+            // Keep hidden in-app tabs actively running JS/timers/network during parallel harvests on macOS 14+
             .background_throttling(BackgroundThrottlingPolicy::Disabled);
         if let Some(ua) = desktop_native_user_agent() {
             builder = builder.user_agent(ua);
@@ -467,8 +565,17 @@ async fn handle_ensure(
         if !visible {
             let _ = wv.hide();
         }
+        let init_rect = sanitize_logical_rect(x, y, w, h, 60.0);
         if let Ok(mut bounds_map) = st.last_bounds.lock() {
-            bounds_map.insert(id.clone(), sanitize_logical_rect(x, y, w, h, 60.0));
+            bounds_map.insert(id.clone(), init_rect);
+        }
+        if let Ok(mut shared) = st.shared_stage_bounds.lock() {
+            if shared.is_none() {
+                *shared = Some(init_rect);
+            }
+        }
+        if let Ok(mut ids) = st.main_child_ids.lock() {
+            ids.insert(id.clone());
         }
         wv
     } else {
@@ -477,6 +584,7 @@ async fn handle_ensure(
             .title(&win_title)
             .inner_size(w, h)
             .visible(visible)
+            .focused(visible)
             // Prevent macOS 14+ from throttling or suspending hidden parallel harvest worker tabs
             .background_throttling(BackgroundThrottlingPolicy::Disabled);
         if let Some(ua) = desktop_native_user_agent() {
@@ -643,8 +751,14 @@ async fn handle_bounds(
     // Apply position + size atomically via `set_bounds` so macOS bottom-left Y-flip and Windows
     // physical DPI conversion happen in one single pass without visual jumping or rounding drift.
     let rect = sanitize_logical_rect(req.x, req.y, req.width, req.height, 40.0);
+    let is_child = st.is_main_child(&req.id);
     if let Ok(mut bounds_map) = st.last_bounds.lock() {
         bounds_map.insert(req.id, rect);
+    }
+    if is_child {
+        if let Ok(mut shared) = st.shared_stage_bounds.lock() {
+            *shared = Some(rect);
+        }
     }
     let _ = wv.set_bounds(rect);
     Ok(Json(OkResp { ok: true }))
@@ -669,6 +783,23 @@ async fn handle_visible(
             let _ = wvw.hide();
         }
     } else if req.visible {
+        if st.is_main_child(&req.id) {
+            // Enforce strict single-visible-tab invariant so sibling tabs never bleed through
+            st.hide_other_main_children(&req.id);
+            // Snap to the latest shared viewport bounds right before showing so tab switches have zero jump
+            let latest_rect = st
+                .shared_stage_bounds
+                .lock()
+                .ok()
+                .and_then(|g| *g)
+                .or_else(|| st.last_bounds.lock().ok().and_then(|m| m.get(&req.id).copied()));
+            if let Some(rect) = latest_rect {
+                if let Ok(mut bounds_map) = st.last_bounds.lock() {
+                    bounds_map.insert(req.id.clone(), rect);
+                }
+                let _ = wv.set_bounds(rect);
+            }
+        }
         let _ = wv.show();
     } else {
         let _ = wv.hide();
@@ -735,10 +866,20 @@ async fn handle_close(
     Json(req): Json<IdReq>,
 ) -> Result<Json<OkResp>, (StatusCode, Json<Value>)> {
     st.check_auth(&headers)?;
-    st.remove_webview_state(&req.id);
+    if req.id == "ui" || req.id == "main" {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": format!("cannot close reserved webview: {}", req.id) })),
+        ));
+    }
+    // Serialize with `/webview/ensure` so closing a tab can never race with concurrent creation
+    let _ensure_guard = st.ensure_lock.lock().await;
+    let removed = st.remove_webview_state(&req.id);
     if let Some(wvw) = st.app.get_webview_window(&req.id) {
         let _ = wvw.destroy();
-    } else if let Some(wv) = st.app.get_webview(&req.id) {
+    } else if let Some(wv) = st.app.get_webview(&req.id).or(removed) {
+        // Hide immediately before async main-thread close/removal to avoid any 1-frame ghost
+        let _ = wv.hide();
         let _ = wv.close();
     }
     Ok(Json(OkResp { ok: true }))
@@ -982,4 +1123,34 @@ pub async fn start_host_server(state: HostState) -> Result<u16, String> {
     });
 
     Ok(port)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{is_same_document_hash_navigation, sanitize_logical_rect};
+
+    #[test]
+    fn sanitizes_non_finite_and_negative_bounds() {
+        let r = sanitize_logical_rect(-12.0, f64::NAN, 10.0, f64::INFINITY, 40.0);
+        let pos = r.position.to_logical::<f64>(1.0);
+        let sz = r.size.to_logical::<f64>(1.0);
+        assert_eq!((pos.x, pos.y), (0.0, 0.0));
+        assert_eq!((sz.width, sz.height), (40.0, 720.0));
+    }
+
+    #[test]
+    fn detects_same_document_hash_navigation() {
+        assert!(is_same_document_hash_navigation(
+            "https://example.com/news?p=1",
+            "https://example.com/news?p=1#comments"
+        ));
+        assert!(!is_same_document_hash_navigation(
+            "https://example.com/news?p=1",
+            "https://example.com/news?p=2#comments"
+        ));
+        assert!(!is_same_document_hash_navigation(
+            "https://example.com/news",
+            "https://other.com/news#top"
+        ));
+    }
 }
