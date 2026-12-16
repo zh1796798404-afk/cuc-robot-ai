@@ -448,24 +448,24 @@ function detectLoginOrCaptchaObstacle(
   const hasRealContent = listCount >= 1 && visibleLen >= 450;
 
   if (sig?.hasCaptchaSignal) {
-    return '检测到人机验证/滑块拦截，请在弹出的浏览器窗口中完成验证后点击「我已完成，继续」';
+    return '检测到人机验证/滑块拦截，请在当前标签页中完成验证后点击「我已完成，继续本页」';
   }
   // Visitor/passport interstitial or login URL — ONLY treat as blocking wall if page lacks real content
   // (e.g. weibo.com/newlogin?openLoginLayer=0 already renders real search bar & feed posts!)
   if (LOGIN_URL_RE.test(url) && !hasRealContent) {
     if (/visitor\.passport|passport\.weibo/i.test(url)) {
-      return '微博当前停留在访客验证中转页，请在弹出的浏览器窗口中等待跳转或扫码登录后点击「我已完成，继续」';
+      return '微博当前停留在访客验证中转页，请在当前标签页中等待跳转或扫码登录后点击「我已完成，继续本页」';
     }
-    return '页面跳转到登录或安全验证页，请在弹出的浏览器窗口中完成登录/验证后点击「我已完成，继续」';
+    return '页面跳转到登录或安全验证页，请在当前标签页中完成登录/验证后点击「我已完成，继续本页」';
   }
   if ((sig?.hasPasswordInput || sig?.hasLoginModalText) && !hasRealContent) {
-    return '检测到登录/扫码拦截弹窗，请在弹出的浏览器窗口中登录后点击「我已完成，继续」';
+    return '检测到登录/扫码拦截弹窗，请在当前标签页中登录后点击「我已完成，继续本页」';
   }
   if (
     /访客系统|新浪访客|请先登录|扫码登录|安全验证|拖动滑块/i.test(body.slice(0, 600)) &&
     !hasRealContent
   ) {
-    return '页面需要扫码登录或安全验证，请在弹出的浏览器窗口中完成后点击「我已完成，继续」';
+    return '页面需要扫码登录或安全验证，请在当前标签页中完成后点击「我已完成，继续本页」';
   }
   return null;
 }

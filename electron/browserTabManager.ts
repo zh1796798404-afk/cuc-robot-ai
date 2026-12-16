@@ -9,6 +9,7 @@ import type {
   WorkspaceSyncPayload,
 } from '@shared/types';
 import { IPC_CHANNELS } from '@shared/ipc';
+import { isSameSiteUrl, isValidHttpUrl } from '@shared/pluginSchema';
 import { BrowserEngine, normalizeTargetUrl } from './browserEngine';
 
 const MAX_BROWSER_TABS = 10;
@@ -152,6 +153,147 @@ export class BrowserTabManager {
   getTabInfo(tabId: string): BrowserTabInfo | null {
     const tab = this.findTab(tabId);
     return tab ? this.serializeTab(tab) : null;
+  }
+
+  /**
+   * Clears stale completed/failed agent metadata when the user manually navigates
+   * an existing tab to a different site via the address bar.
+   */
+  clearStaleTabMetaOnManualNavigate(tabId: string, targetUrl: string): void {
+    const tab = this.findTab(tabId);
+    if (!tab) return;
+    if (tab.agentStatus === 'running' || tab.agentStatus === 'paused_human') return;
+    const prevUrl = (tab.engine.getCurrentUrl() || '').trim();
+    const normTarget = normalizeTargetUrl(targetUrl);
+    const sameSite =
+      isValidHttpUrl(prevUrl) &&
+      isValidHttpUrl(normTarget) &&
+      isSameSiteUrl(prevUrl, normTarget);
+    if (!sameSite && (tab.agentStatus !== 'idle' || tab.agentLabel || typeof tab.rowCount === 'number')) {
+      tab.agentStatus = 'idle';
+      tab.agentLabel = undefined;
+      tab.agentStage = undefined;
+      tab.humanReason = undefined;
+      tab.rowCount = undefined;
+      tab.detailCount = undefined;
+      tab.runId = undefined;
+      this.emitTabsState();
+    }
+  }
+
+  /**
+   * Resolves the proper in-app tab for a Coordinator Agent `navigate(url)` call so
+   * retrying a failed parallel site (e.g. Tab 3 Xiaohongshu -> fallback tophub.today)
+   * NEVER hijacks or overwrites a completed sibling tab (e.g. Tab 1 Weibo [10条])!
+   */
+  async resolveTabForCoordinatorNavigate(params: {
+    targetUrl: string;
+    preferredTabId?: string;
+    currentTabId?: string;
+    protectedCompletedTabIds?: string[];
+    failedParallelTabIds?: string[];
+  }): Promise<{ tabId: string; engine: BrowserEngine; switched: boolean }> {
+    const normTarget = normalizeTargetUrl(params.targetUrl);
+    const protectedSet = new Set(params.protectedCompletedTabIds || []);
+    const failedIds = params.failedParallelTabIds || [];
+    const currentId = params.currentTabId || this.getActiveTabId();
+
+    const isBusy = (t: ManagedTab) =>
+      t.agentStatus === 'running' || t.agentStatus === 'paused_human';
+
+    const finishWith = (tab: ManagedTab): { tabId: string; engine: BrowserEngine; switched: boolean } => {
+      const switched = tab.id !== currentId || tab.id !== this.activeTabId;
+      // Clear stale completed metadata when navigating an unrelated non-protected tab to a different site
+      const prevUrl = (tab.engine.getCurrentUrl() || '').trim();
+      const sameSite =
+        isValidHttpUrl(prevUrl) &&
+        isValidHttpUrl(normTarget) &&
+        isSameSiteUrl(prevUrl, normTarget);
+      if (tab.agentStatus === 'completed' && !sameSite) {
+        tab.agentStatus = 'idle';
+        tab.agentLabel = undefined;
+        tab.agentStage = undefined;
+        tab.rowCount = undefined;
+        tab.detailCount = undefined;
+        tab.runId = undefined;
+      }
+      this.switchTab(tab.id);
+      return { tabId: tab.id, engine: tab.engine, switched };
+    };
+
+    // 1. Explicit tab_id passed by Coordinator
+    if (params.preferredTabId) {
+      const explicit = this.findTab(params.preferredTabId);
+      if (explicit && !isBusy(explicit)) {
+        return finishWith(explicit);
+      }
+    }
+
+    const currentTab = this.findTab(currentId) || this.getActiveManagedTab();
+    const curUrl = (currentTab?.engine.getCurrentUrl() || '').trim();
+    const curSameSite =
+      isValidHttpUrl(curUrl) &&
+      isValidHttpUrl(normTarget) &&
+      isSameSiteUrl(curUrl, normTarget);
+
+    // Protect any completed sibling tab in a multi-tab workspace (especially after run_parallel_harvest!)
+    const currentIsProtectedCompleted = Boolean(
+      currentTab &&
+        (protectedSet.has(currentTab.id) ||
+          (this.tabs.length > 1 && currentTab.agentStatus === 'completed' && !curSameSite))
+    );
+
+    if (currentIsProtectedCompleted || (currentTab && isBusy(currentTab))) {
+      // 2a. Prefer a failed parallel tab whose site already matches targetUrl
+      const sameSiteFailed = failedIds
+        .map((id) => this.findTab(id))
+        .find(
+          (t): t is ManagedTab =>
+            Boolean(
+              t &&
+                !isBusy(t) &&
+                isValidHttpUrl(t.engine.getCurrentUrl()) &&
+                isValidHttpUrl(normTarget) &&
+                isSameSiteUrl(t.engine.getCurrentUrl(), normTarget)
+            )
+        );
+      if (sameSiteFailed) {
+        return finishWith(sameSiteFailed);
+      }
+
+      // 2b. Else prefer the first available failed parallel tab from this turn (e.g. retrying XHS via fallback site!)
+      const anyFailed = failedIds
+        .map((id) => this.findTab(id))
+        .find((t): t is ManagedTab => Boolean(t && !isBusy(t)));
+      if (anyFailed) {
+        return finishWith(anyFailed);
+      }
+
+      // 2c. Else reuse an existing non-protected same-site tab if present
+      const sameSiteTab = this.tabs.find(
+        (t) =>
+          !protectedSet.has(t.id) &&
+          !isBusy(t) &&
+          isValidHttpUrl(t.engine.getCurrentUrl()) &&
+          isValidHttpUrl(normTarget) &&
+          isSameSiteUrl(t.engine.getCurrentUrl(), normTarget)
+      );
+      if (sameSiteTab) {
+        return finishWith(sameSiteTab);
+      }
+
+      // 2d. Otherwise open a clean new tab so completed sibling tabs remain 100% untouched!
+      const created = await this.createTab({ activate: true });
+      const createdTab = this.findTab(created.tabId)!;
+      return { tabId: createdTab.id, engine: createdTab.engine, switched: true };
+    }
+
+    if (currentTab) {
+      return finishWith(currentTab);
+    }
+
+    const fallback = await this.createTab({ activate: true });
+    return { tabId: fallback.tabId, engine: fallback.engine, switched: true };
   }
 
   getBrowserState(): BrowserState {

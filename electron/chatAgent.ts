@@ -318,11 +318,16 @@ const HARNESS_TOOLS: HarnessToolDefinition[] = [
     type: 'function',
     function: {
       name: 'navigate',
-      description: '让左侧真实浏览器打开指定网址，等待页面加载完成。',
+      description:
+        '让左侧真实浏览器打开指定网址，等待页面加载完成。若刚跑完多标签并行采集且需要针对某个失败标签页重试或排查替代网址，务必传入该失败标签页的 tab_id，切勿覆盖已成功采集的其他标签页。',
       parameters: {
         type: 'object',
         properties: {
           url: { type: 'string', description: '完整的 https:// 目标网址' },
+          tab_id: {
+            type: 'string',
+            description: '可选：指定要在哪个浏览器标签页中打开（如并行结果中失败站点的 tabId）',
+          },
         },
         required: ['url'],
       },
@@ -1836,6 +1841,10 @@ export class ChatAgent {
     let activeDelegatedRunId: string | null = null;
     let explicitFailure = false;
     let didActivateBrowserVeil = false;
+    let parallelCompletedTabIds: string[] = [];
+    let parallelFailedTabIds: string[] = [];
+    let coordinatorActiveTabId: string | null = this.tabManager?.getActiveTabId() || null;
+    let retriedFailedTabId: string | null = null;
     const setVeil = (stage: AiVeilStage, label?: string, progress?: string) => {
       if (stage !== 'idle') {
         didActivateBrowserVeil = true;
@@ -2420,6 +2429,36 @@ export class ChatAgent {
             }
           } else if (toolName === 'navigate') {
             const targetUrl = normalizeTargetUrl(String(args.url || ''));
+            const requestedTabId =
+              typeof args.tab_id === 'string' && args.tab_id.trim()
+                ? args.tab_id.trim()
+                : undefined;
+
+            if (this.tabManager) {
+              const resolvedTab = await this.tabManager.resolveTabForCoordinatorNavigate({
+                targetUrl,
+                preferredTabId: requestedTabId,
+                currentTabId: coordinatorActiveTabId || undefined,
+                protectedCompletedTabIds: parallelCompletedTabIds,
+                failedParallelTabIds: parallelFailedTabIds,
+              });
+              if (resolvedTab.engine !== this.browserEngine) {
+                if (didActivateBrowserVeil) {
+                  setVeil('idle');
+                }
+                this.browserEngine = resolvedTab.engine;
+                this.orchestrator.setBrowserEngine(resolvedTab.engine);
+              }
+              coordinatorActiveTabId = resolvedTab.tabId;
+              if (parallelFailedTabIds.includes(resolvedTab.tabId)) {
+                retriedFailedTabId = resolvedTab.tabId;
+                this.tabManager.updateTabAgentMeta(resolvedTab.tabId, {
+                  agentStatus: 'running',
+                  agentStage: '正在重试排查替代路径...',
+                });
+              }
+            }
+
             setVeil('observe', '正在打开目标网页');
             const stepId = this.pushTraceStep(assistantMsg, {
               tool: 'navigate',
@@ -2450,7 +2489,12 @@ export class ChatAgent {
               title: '已打开网页',
               detail: title || landed,
             });
-            toolResultObj = { ok: true, url: landed, title };
+            toolResultObj = {
+              ok: true,
+              url: landed,
+              title,
+              ...(coordinatorActiveTabId ? { tabId: coordinatorActiveTabId } : {}),
+            };
           } else if (toolName === 'click_element') {
             setVeil('observe', '正在操作网页');
             const uid = String(args.uid || '');
@@ -3925,6 +3969,16 @@ export class ChatAgent {
                 };
               }
 
+              parallelCompletedTabIds = batchRes.workers
+                .filter((w) => w.status === 'completed' && w.tabId)
+                .map((w) => w.tabId!);
+              parallelFailedTabIds = batchRes.workers
+                .filter((w) => w.status === 'failed' && w.tabId)
+                .map((w) => w.tabId!);
+              if (this.tabManager) {
+                coordinatorActiveTabId = this.tabManager.getActiveTabId();
+              }
+
               toolResultObj = {
                 ok: batchRes.succeededCount > 0,
                 totalTargets: batchRes.totalTargets,
@@ -3936,6 +3990,7 @@ export class ChatAgent {
                 workers: batchRes.workers.map((w) => ({
                   label: w.label,
                   tab: w.tabLabel,
+                  ...(w.tabId ? { tabId: w.tabId } : {}),
                   url: w.url,
                   status: w.status,
                   rowCount: w.rowCount,
@@ -3944,7 +3999,10 @@ export class ChatAgent {
                   elapsedSec: Number((w.elapsedMs / 1000).toFixed(1)),
                   error: w.error,
                 })),
-                note: '每个站点的结果均已独立保存至「结果」工作台，互不覆盖。',
+                note:
+                  batchRes.failedCount > 0
+                    ? '每个站点的结果均已独立保存至「结果」工作台。如需排查或重试失败站点，调用 navigate 时务必传入该失败站点的 tabId，切勿覆盖已成功标签页！'
+                    : '每个站点的结果均已独立保存至「结果」工作台，互不覆盖。',
               };
             }
           } else if (toolName === 'create_schedule_task') {
@@ -4126,6 +4184,26 @@ export class ChatAgent {
       setVeil('done', '处理完成');
     }
 
+    if (retriedFailedTabId && this.tabManager) {
+      if (didMutateData && finalRunState && finalRunState.rows.length > 0) {
+        const dc = finalRunState.rows.filter(
+          (r) => (r.content || '').trim().length > 0
+        ).length;
+        this.tabManager.updateTabAgentMeta(retriedFailedTabId, {
+          agentStatus: 'completed',
+          agentStage: `重试完成 · ${finalRunState.rows.length} 条`,
+          rowCount: finalRunState.rows.length,
+          detailCount: dc,
+          runId: finalRunState.runId,
+        });
+      } else {
+        this.tabManager.updateTabAgentMeta(retriedFailedTabId, {
+          agentStatus: 'failed',
+          agentStage: '未提取到有效数据',
+        });
+      }
+    }
+
     assistantMsg.status = 'done';
     assistantMsg.tokenDelta = totalUsage.totalTokens;
 
@@ -4173,6 +4251,15 @@ export class ChatAgent {
       throw unhandledErr;
     } finally {
       this.activeRunAborts.delete(turnId);
+      if (retriedFailedTabId && this.tabManager) {
+        const info = this.tabManager.getTabInfo(retriedFailedTabId);
+        if (info && info.agentStatus === 'running') {
+          this.tabManager.updateTabAgentMeta(retriedFailedTabId, {
+            agentStatus: 'failed',
+            agentStage: '重试已结束',
+          });
+        }
+      }
     }
   }
 }

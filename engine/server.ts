@@ -192,7 +192,12 @@ const handlers: Record<string, ApiHandler> = {
     return { ok: true };
   },
   navigateBrowser: async ([url]) => {
-    await browserTabManager.getActiveEngine().navigate(String(url || ''));
+    const nextUrl = String(url || '');
+    browserTabManager.clearStaleTabMetaOnManualNavigate(
+      browserTabManager.getActiveTabId(),
+      nextUrl
+    );
+    await browserTabManager.getActiveEngine().navigate(nextUrl);
   },
   getBrowserState: () => browserTabManager.getBrowserState(),
   browserBack: async () => {
