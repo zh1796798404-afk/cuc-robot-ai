@@ -40,7 +40,13 @@ import {
   formatLocalDateYMD,
   normalizeTargetUrl,
   type AiVeilStage,
+  type PageSequenceStep,
 } from './browserEngine';
+import {
+  foldOldSnapshotContent,
+  formatCompactSnapshot,
+  isSnapshotToolContent,
+} from './compactSnapshot';
 import type { BrowserTabManager } from './browserTabManager';
 import {
   detectLinkFieldKey,
@@ -223,14 +229,8 @@ function pruneOldToolSnapshots(
 ): HarnessMessage[] {
   const snapshotToolIndices: number[] = [];
   messages.forEach((m, idx) => {
-    if (m.role !== 'tool' || typeof m.content !== 'string' || m.content.length <= 1500) {
-      return;
-    }
-    if (
-      m.content.includes('"interactiveElements"') ||
-      m.content.includes('"bodyTextSample"') ||
-      m.content.includes('"candidateLists"')
-    ) {
+    if (m.role !== 'tool' || typeof m.content !== 'string') return;
+    if (isSnapshotToolContent(m.content)) {
       snapshotToolIndices.push(idx);
     }
   });
@@ -242,24 +242,10 @@ function pruneOldToolSnapshots(
     if (m.role !== 'tool' || keepSet.has(idx) || !snapshotToolIndices.includes(idx)) {
       return m;
     }
-    try {
-      const parsed = JSON.parse(m.content) as { url?: string; title?: string };
-      return {
-        ...m,
-        content: JSON.stringify({
-          url: parsed.url || '',
-          title: parsed.title || '',
-          note: '历史页面快照已折叠，如需最新状态请重新 take_snapshot',
-        }),
-      };
-    } catch {
-      return {
-        ...m,
-        content: JSON.stringify({
-          note: '历史页面快照已折叠，如需最新状态请重新 take_snapshot',
-        }),
-      };
-    }
+    return {
+      ...m,
+      content: foldOldSnapshotContent(typeof m.content === 'string' ? m.content : ''),
+    };
   });
 }
 
@@ -269,13 +255,22 @@ const HARNESS_TOOLS: HarnessToolDefinition[] = [
     function: {
       name: 'take_snapshot',
       description:
-        '观察当前左侧浏览器中的网页，返回当前 URL、标题、本地今日日期、最多 90 个高价值可交互元素（带 uid，如顶栏频道链接、Tab、折叠“展开”按钮、搜索框）、重复列表候选 candidateLists、翻页按钮候选、正文候选、前景弹窗、评论区候选、内层滚动容器与登录/验证障碍信号，并在开启视觉模式时附带当前实时截图。',
+        '观察当前左侧浏览器中的网页，返回紧凑高密度的页面结构快照（URL、标题、本地今日日期、按区域分组的交互控件 uid、重复列表候选 CandidateLists 及精简 HTML、翻页候选、正文/评论区候选与障碍信号），并在开启视觉模式时附带实时截图。支持按需指定 scope="viewport" 或 scope="subtree" 聚焦局部区域进一步省 Token。',
       parameters: {
         type: 'object',
         properties: {
           include_screenshot: {
             type: 'boolean',
             description: '是否附带当前网页截图给视觉模型查看，默认 true',
+          },
+          scope: {
+            type: 'string',
+            enum: ['full', 'viewport', 'subtree'],
+            description: '可选：快照范围，默认 full；仅关注当前屏可传 viewport；仅聚焦某容器可传 subtree 并配合 root_selector',
+          },
+          root_selector: {
+            type: 'string',
+            description: '可选：当 scope="subtree" 时指定的根容器 CSS 选择器（如弹窗、评论区或主列表容器）',
           },
         },
       },
@@ -395,6 +390,62 @@ const HARNESS_TOOLS: HarnessToolDefinition[] = [
           },
         },
         required: ['direction'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'run_page_sequence',
+      description:
+        '【高效批量动作链】在单次工具调用中顺序执行 1~6 个网页操作（navigate / fill / click / scroll / wait_selector / wait_ms）并在末尾自动返回最新紧凑快照！强烈推荐用于“打开网页并立刻观察”、“填搜索词回车 + 等待加载 + 观察结果”或“点分类 Tab + 滚动加载 + 观察”，可把 2~4 轮往返压成 1 轮，大幅提速省 Token。若中途失败或页面跳转导致后续旧 uid 失效会自动安全止步并返回最新快照。',
+      parameters: {
+        type: 'object',
+        properties: {
+          steps: {
+            type: 'array',
+            description: '按顺序执行的步骤列表（最多 6 步）',
+            items: {
+              type: 'object',
+              properties: {
+                action: {
+                  type: 'string',
+                  enum: ['navigate', 'fill', 'click', 'scroll', 'wait_selector', 'wait_ms'],
+                  description: '动作类型',
+                },
+                url: { type: 'string', description: 'navigate 时的目标网址' },
+                uid: { type: 'string', description: 'fill / click 时的元素 uid（如 "e4"）' },
+                text: { type: 'string', description: 'fill 时要输入的文本，或 click 时按可见按钮文本匹配' },
+                selector: { type: 'string', description: 'fill / click / scroll / wait_selector 时的可选 CSS 选择器' },
+                label: { type: 'string', description: 'click 时的按钮文字说明' },
+                submit: { type: 'boolean', description: 'fill 后是否回车提交，默认 true' },
+                direction: { type: 'string', enum: ['down', 'up'], description: 'scroll 方向' },
+                times: { type: 'integer', description: 'scroll 屏数（1~6）' },
+                to_bottom: { type: 'boolean', description: 'scroll 是否直接滚到底部' },
+                timeout_ms: { type: 'integer', description: 'wait_selector 超时毫秒数（默认 5000）' },
+                ms: { type: 'integer', description: 'wait_ms 等待毫秒数（150~6000）' },
+              },
+              required: ['action'],
+            },
+          },
+          tab_id: {
+            type: 'string',
+            description: '可选：若第一步为 navigate 且针对并行结果中某个失败标签页重试，传入对应 tabId',
+          },
+          return_snapshot: {
+            type: 'boolean',
+            description: '步骤结束后是否自动返回最新紧凑页面快照，默认 true',
+          },
+          include_screenshot: {
+            type: 'boolean',
+            description: '是否附带最新截图给视觉模型（发生页面跳转时默认 true，纯滚动等可设为 false 省 Token）',
+          },
+          record_as_pre_action: {
+            type: 'boolean',
+            description: '是否将步骤中的 fill/click 录制为 0-Token 插件前置动作，默认 true',
+          },
+        },
+        required: ['steps'],
       },
     },
   },
@@ -1117,8 +1168,10 @@ ${scheduleLines}
   - 严格执行下方的自主浏览器采集闭环！
 
 【执行网页采集任务时的专业工作铁律（仅在需要浏览/采集网页时适用）】：
-1. **先观察再操作；搜索优先走真实搜索框**：如果目标页面已打开，先调 \`take_snapshot\`；如果还没打开目标网站，先调 \`navigate\` 打开站点首页再调 \`take_snapshot\`。**在快手、小红书、知乎、微博、抖音、B站等现代 App 网页版搜索关键词时，务必优先在首页找到搜索框用 \`fill_input\` 真实输入并回车搜索**——**严禁凭空猜拼 \`/search/关键词\` 网址直跳**！
-2. **主动点击频道/分类/筛选**：当用户指定了分类、频道或主题（例如「中国的新闻」「国际」「科技」「资讯」），先检查 \`take_snapshot\` 的 \`interactiveElements\` 和截图里有没有对应的频道链接或 Tab——**有就主动调用 \`click_element\` 点进去**（\`record_as_pre_action: true\`），然后再次 \`take_snapshot\` 确认页面已切到目标频道；否则在 \`extract_list\` 中配合 \`row_filters\` 精准过滤。
+1. **先观察再操作；善用 \`run_page_sequence\` 合并连贯步骤**：
+   - 打开新站点时优先用 \`run_page_sequence([{ action: "navigate", url }], return_snapshot: true)\` 一步完成“打开 + 观察”，省掉额外一轮往返；如果目标页面已打开，直接调 \`take_snapshot\`。
+   - **搜索优先走真实搜索框**：在快手、小红书、知乎、微博、抖音、B站等现代 App 网页版搜索关键词时，务必优先在首页找到搜索框用 \`run_page_sequence([{ action: "fill", uid, text, submit: true }, { action: "wait_ms", ms: 1000 }])\` 或 \`fill_input\` 真实输入并回车搜索——**严禁凭空猜拼 \`/search/关键词\` 网址直跳**！
+2. **主动点击频道/分类/筛选**：当用户指定了分类、频道或主题（例如「中国的新闻」「国际」「科技」「资讯」），先检查快照 \`[Interactive]\` 和截图里有没有对应的频道链接或 Tab——**有就主动用 \`run_page_sequence\`（点击 + 观察一步完成）或 \`click_element\` 点进去**（\`record_as_pre_action: true\`）；否则在 \`extract_list\` 中配合 \`row_filters\` 精准过滤。
 3. **条数与时间条件必须严格匹配并亲自验货**：
    - 当用户明确指定采集条数（如「前 20 条」「前 10 篇」）时，在 \`extract_list\` 和 \`batch_extract_details\` 中务必传入相同的 \`max_items\`；**注意「热门评论（取 top3）」是指每篇评论条数 \`max_comments: 3\`，不是把帖子条数缩成 3 条！**
    - 当用户要求「发布时间」而列表页只有相对时间或缺失时间时，务必在详情页找到精确时间选择器并通过 \`batch_extract_details\` 的 \`date_selector\` 传入——系统会自动统一格式化为 \`YYYY-MM-DD HH:mm:ss\`（无法精确到秒则降级为 \`YYYY-MM-DD HH:mm\` / \`YYYY-MM-DD\`）。
@@ -2238,6 +2291,7 @@ export class ChatAgent {
         const isBrowserCrawlTool = [
           'navigate',
           'take_snapshot',
+          'run_page_sequence',
           'click_element',
           'fill_input',
           'type_text',
@@ -2274,6 +2328,7 @@ export class ChatAgent {
         const callSig = `${toolName}:${JSON.stringify(args)}`;
 
         let toolResultObj: Record<string, unknown> = {};
+        let toolResultRawText: string | null = null;
 
         // DeepSeek Harness Doom-Loop Circuit Breaker: stop repeated identical failures immediately
         if (
@@ -2304,12 +2359,22 @@ export class ChatAgent {
         try {
           if (toolName === 'take_snapshot') {
             setVeil('observe', '正在观察页面', '结构解析');
+            const scopeOpt =
+              args.scope === 'viewport' || args.scope === 'subtree' ? args.scope : 'full';
+            const rootSelOpt =
+              typeof args.root_selector === 'string' && args.root_selector.trim()
+                ? args.root_selector.trim()
+                : undefined;
             const stepId = this.pushTraceStep(assistantMsg, {
               tool: 'observe',
               title: '观察当前页面结构',
+              detail: rootSelOpt ? `局部聚焦 ${rootSelOpt}` : undefined,
               status: 'running',
             });
-            const snap = await this.browserEngine.takeInteractiveSnapshot();
+            const snap = await this.browserEngine.takeInteractiveSnapshot({
+              scope: scopeOpt,
+              rootSelector: rootSelOpt,
+            });
             if (!listStartUrl && snap.url) listStartUrl = snap.url;
 
             const includeShot = args.include_screenshot !== false && settings.useVision;
@@ -2335,36 +2400,186 @@ export class ChatAgent {
               }`,
             });
 
-            toolResultObj = {
-              url: snap.url,
-              title: snap.title,
-              todayDate: snap.todayDate,
-              ...(enteredDetailInspection
-                ? {
-                    modeHint:
-                      '当前处于详情页检视状态：请直接调用 batch_extract_details 批量提取已筛选列表的摘要、正文与评论（需要评论时传 want_comments: true），严禁调用 extract_list 覆盖主列表。',
+            toolResultRawText = formatCompactSnapshot(snap, {
+              enteredDetailInspection,
+              maxInteractive: enteredDetailInspection ? 42 : 68,
+              maxLists: enteredDetailInspection ? 2 : 5,
+              maxPagination: enteredDetailInspection ? 0 : 5,
+              maxBodyChars: enteredDetailInspection ? 1900 : 1600,
+              scopeLabel: snap.scopeApplied,
+              modeHint: enteredDetailInspection
+                ? '当前处于详情页检视状态：请直接调用 batch_extract_details 批量提取已筛选列表的摘要、正文与评论（需要评论时传 want_comments: true），严禁调用 extract_list 覆盖主列表。'
+                : undefined,
+            });
+          } else if (toolName === 'run_page_sequence') {
+            const rawSteps = Array.isArray(args.steps)
+              ? (args.steps as PageSequenceStep[]).slice(0, 6)
+              : [];
+            if (rawSteps.length === 0) {
+              toolResultObj = { ok: false, error: 'steps 不能为空，请至少提供 1 个动作步骤。' };
+            } else {
+              const requestedTabId =
+                typeof args.tab_id === 'string' && args.tab_id.trim()
+                  ? args.tab_id.trim()
+                  : undefined;
+              const recordFlag = args.record_as_pre_action !== false;
+              const returnSnap = args.return_snapshot !== false;
+              const summaryLabels = rawSteps
+                .map((s) =>
+                  s.action === 'navigate'
+                    ? `打开 ${String(s.url || '').slice(0, 28)}`
+                    : s.action === 'fill'
+                      ? `输入「${String(s.text || '').slice(0, 14)}」`
+                      : s.action === 'click'
+                        ? `点击「${String(s.label || s.text || s.uid || '').slice(0, 14)}」`
+                        : s.action === 'scroll'
+                          ? '滚动'
+                          : s.action === 'wait_selector'
+                            ? '等待元素'
+                            : '等待'
+                )
+                .join(' → ');
+              const stepId = this.pushTraceStep(assistantMsg, {
+                tool: 'observe',
+                title: `批量执行页面动作 (${rawSteps.length} 步)`,
+                detail: summaryLabels.slice(0, 72),
+                status: 'running',
+              });
+              setVeil('observe', '正在连续操控网页', `${rawSteps.length} 步联动`);
+
+              // Preserve strict multi-tab isolation if first step is navigate
+              let seqSteps = rawSteps;
+              let firstNavPrefix: string | null = null;
+              let firstNavDidNavigate = false;
+              if (rawSteps[0]?.action === 'navigate' && this.tabManager) {
+                const targetUrl = normalizeTargetUrl(String(rawSteps[0].url || ''));
+                const resolvedTab = await this.tabManager.resolveTabForCoordinatorNavigate({
+                  targetUrl,
+                  preferredTabId: requestedTabId,
+                  currentTabId: coordinatorActiveTabId || undefined,
+                  protectedCompletedTabIds: parallelCompletedTabIds,
+                  failedParallelTabIds: parallelFailedTabIds,
+                });
+                if (resolvedTab.engine !== this.browserEngine) {
+                  if (didActivateBrowserVeil) setVeil('idle');
+                  this.browserEngine = resolvedTab.engine;
+                  this.orchestrator.setBrowserEngine(resolvedTab.engine);
+                }
+                coordinatorActiveTabId = resolvedTab.tabId;
+                if (parallelFailedTabIds.includes(resolvedTab.tabId)) {
+                  retriedFailedTabId = resolvedTab.tabId;
+                  this.tabManager.updateTabAgentMeta(resolvedTab.tabId, {
+                    agentStatus: 'running',
+                    agentStage: '正在重试',
+                    humanReason: undefined,
+                  });
+                }
+                setVeil('observe', '正在打开目标网页');
+                await this.browserEngine.navigate(targetUrl);
+                const landedUrl = this.browserEngine.getCurrentUrl() || targetUrl;
+                const landedTitle = this.browserEngine.getCurrentTitle();
+                enteredDetailInspection = false;
+                listStartUrl = landedUrl;
+                firstNavDidNavigate = true;
+                firstNavPrefix = `step#0 navigate: OK (${landedTitle || landedUrl})`;
+                seqSteps = rawSteps.slice(1);
+              } else if (rawSteps[0]?.action === 'navigate') {
+                seqSteps = rawSteps.map((s) =>
+                  s.action === 'navigate' ? { ...s, url: normalizeTargetUrl(String(s.url || '')) } : s
+                );
+              }
+
+              const seqRes = await this.browserEngine.runPageSequence(seqSteps, {
+                returnSnapshot: returnSnap,
+                recordPreActions: recordFlag,
+              });
+
+              if (seqRes.navigatedAny && enteredDetailInspection) {
+                enteredDetailInspection = false;
+              }
+              if (!listStartUrl && seqRes.urlAfter) listStartUrl = seqRes.urlAfter;
+
+              if (recordFlag && seqRes.recordedPreActions.length > 0) {
+                const dest = enteredDetailInspection
+                  ? recordedDetailPreActions
+                  : recordedListPreActions;
+                for (const pa of seqRes.recordedPreActions) {
+                  if (
+                    !dest.some(
+                      (a) =>
+                        a.type === pa.type &&
+                        a.text === pa.text &&
+                        a.selector === pa.selector
+                    )
+                  ) {
+                    dest.push(pa);
                   }
-                : {}),
-              interactiveElements: snap.interactiveElements.slice(
-                0,
-                enteredDetailInspection ? 45 : 75
-              ),
-              expandButtons: snap.expandButtons.slice(0, 10),
-              candidateLists: enteredDetailInspection
-                ? snap.candidateLists.slice(0, 2)
-                : snap.candidateLists.slice(0, 4),
-              paginationCandidates: enteredDetailInspection
-                ? []
-                : snap.paginationCandidates.slice(0, 5),
-              articleCandidate: snap.articleCandidate,
-              ...(snap.activeModal ? { activeModal: snap.activeModal } : {}),
-              ...(snap.commentsCandidate ? { commentsCandidate: snap.commentsCandidate } : {}),
-              ...(snap.scrollableContainers?.length
-                ? { scrollableContainers: snap.scrollableContainers }
-                : {}),
-              obstacleSignals: snap.obstacleSignals,
-              bodyTextSample: snap.bodyTextSample.slice(0, 2600),
-            };
+                }
+              }
+
+              const anyNavigated = firstNavDidNavigate || seqRes.navigatedAny;
+              const wantShot =
+                settings.useVision &&
+                returnSnap &&
+                (typeof args.include_screenshot === 'boolean'
+                  ? args.include_screenshot
+                  : anyNavigated);
+              if (wantShot) {
+                const b64 = await this.browserEngine.captureScreenshotBase64();
+                if (b64) {
+                  pendingScreenshot = {
+                    label: `批量动作后实时截图（${seqRes.titleAfter || seqRes.urlAfter}）：`,
+                    base64: b64,
+                  };
+                }
+              }
+
+              const totalDone = (firstNavPrefix ? 1 : 0) + seqRes.completedSteps;
+              this.updateTraceStep(assistantMsg, stepId, {
+                status: seqRes.stoppedEarly ? 'warning' : 'done',
+                title: `已执行 ${totalDone}/${rawSteps.length} 步网页动作`,
+                detail: seqRes.stoppedEarly
+                  ? seqRes.stopReason?.slice(0, 60)
+                  : `${seqRes.titleAfter || seqRes.urlAfter}${
+                      seqRes.snapshot
+                        ? ` · ${seqRes.snapshot.interactiveElements.length} 控件 · ${seqRes.snapshot.candidateLists.length} 列表`
+                        : ''
+                    }`,
+              });
+
+              const headerLines = [
+                `[PageSequence ${seqRes.stoppedEarly ? 'STOPPED_EARLY' : 'OK'} ${totalDone}/${rawSteps.length}]${
+                  coordinatorActiveTabId ? ` tabId=${coordinatorActiveTabId}` : ''
+                }`,
+              ];
+              if (firstNavPrefix) headerLines.push(`  ${firstNavPrefix}`);
+              for (const sr of seqRes.stepResults) {
+                const idx = firstNavPrefix ? sr.index + 1 : sr.index;
+                headerLines.push(
+                  `  step#${idx} ${sr.action}: ${sr.ok ? 'OK' : 'FAIL'} (${sr.detail})`
+                );
+              }
+              if (seqRes.stopReason) {
+                headerLines.push(`  StopReason: ${seqRes.stopReason}`);
+              }
+
+              if (seqRes.snapshot) {
+                const compact = formatCompactSnapshot(seqRes.snapshot, {
+                  enteredDetailInspection,
+                  maxInteractive: enteredDetailInspection ? 42 : 68,
+                  maxLists: enteredDetailInspection ? 2 : 5,
+                  maxPagination: enteredDetailInspection ? 0 : 5,
+                  maxBodyChars: enteredDetailInspection ? 1900 : 1600,
+                  scopeLabel: seqRes.snapshot.scopeApplied,
+                });
+                toolResultRawText = `${headerLines.join('\n')}\n\n${compact}`;
+              } else {
+                toolResultRawText = headerLines.join('\n');
+              }
+              if (seqRes.stoppedEarly && totalDone === 0) {
+                toolResultObj = { ok: false, error: seqRes.stopReason || '批量动作未命中' };
+              }
+            }
           } else if (toolName === 'inspect_dom') {
             inspectDomCalls += 1;
             const curListSt = this.orchestrator.getState();
@@ -2509,11 +2724,11 @@ export class ChatAgent {
             const res = await this.browserEngine.clickByUid(uid);
             if (res.ok) {
               const btnText = res.clickedText || label;
-              if (recordFlag && (btnText || res.selector)) {
+              if (recordFlag && (btnText || (res.selector && res.selectorUnique))) {
                 const preAct: PluginPreAction = {
                   type: 'click_text',
                   text: btnText || undefined,
-                  selector: res.selector || undefined,
+                  selector: res.selector && res.selectorUnique ? res.selector : undefined,
                   optional: true,
                 };
                 if (enteredDetailInspection) {
@@ -2566,7 +2781,7 @@ export class ChatAgent {
               status: 'running',
             });
             const res = await this.browserEngine.fillByUid(uid, text, submit);
-            if (res.ok && recordFlag && res.selector && !enteredDetailInspection) {
+            if (res.ok && recordFlag && res.selector && res.selectorUnique !== false && !enteredDetailInspection) {
               recordedListPreActions.push({
                 type: 'type',
                 selector: res.selector,
@@ -2869,25 +3084,15 @@ export class ChatAgent {
                   .join(' · ') || snap.title.slice(0, 32),
               });
 
-              toolResultObj = {
-                ok: true,
-                rowIndex,
-                url: snap.url,
-                title: snap.title,
+              toolResultRawText = `DetailRowIndex: ${rowIndex}\n${formatCompactSnapshot(snap, {
+                enteredDetailInspection: true,
+                maxInteractive: 42,
+                maxLists: 3,
+                maxPagination: 0,
+                maxBodyChars: 2000,
                 modeHint:
-                  '已进入详情页检视：如有折叠“展开”按钮可先 click_element 点开看效果；如需采集评论请查看 commentsCandidate / scrollableContainers，并立即调用 batch_extract_details（需要评论时传 want_comments: true，可一并传 comment_container_selector / comment_item_selector / comment_scroll_selector / expand_replies_selector）批量提取全部目标文章的正文与评论（严禁调 extract_list 覆盖主列表）。',
-                expandButtons: snap.expandButtons.slice(0, 10),
-                interactiveElements: snap.interactiveElements.slice(0, 45),
-                candidateLists: snap.candidateLists.slice(0, 3),
-                articleCandidate: snap.articleCandidate,
-                ...(snap.activeModal ? { activeModal: snap.activeModal } : {}),
-                ...(snap.commentsCandidate ? { commentsCandidate: snap.commentsCandidate } : {}),
-                ...(snap.scrollableContainers?.length
-                  ? { scrollableContainers: snap.scrollableContainers }
-                  : {}),
-                obstacleSignals: snap.obstacleSignals,
-                bodyTextSample: snap.bodyTextSample.slice(0, 2600),
-              };
+                  '已进入详情页检视：如有折叠“展开”按钮可先 click_element 点开看效果；如需采集评论请查看 [CommentsCandidate] / [ScrollContainers]，并立即调用 batch_extract_details（需要评论时传 want_comments: true，可一并传 comment_container_selector / comment_item_selector / comment_scroll_selector / expand_replies_selector）批量提取全部目标文章的正文与评论（严禁调 extract_list 覆盖主列表）。',
+              })}`;
             }
           } else if (toolName === 'batch_extract_details') {
             const curState = this.orchestrator.getState();
@@ -3803,18 +4008,34 @@ export class ChatAgent {
                 });
                 toolResultObj = { ok: false, error: validated.error };
               } else {
-                localStore.savePlugin(validated.plugin);
+                const audit = await this.browserEngine.auditPluginSelectors(validated.plugin);
+                const finalPlugin = audit.sanitizedPlugin;
+                localStore.savePlugin(finalPlugin);
                 this.emitWorkspaceSync({ refreshPlugins: true });
-                const shareCode = encodePluginShareCode(validated.plugin);
+                const shareCode = encodePluginShareCode(finalPlugin);
                 this.updateTraceStep(assistantMsg, stepId, {
                   status: 'done',
-                  detail: `已保存「${validated.plugin.name}」并生成分享口令`,
+                  detail: `已保存「${finalPlugin.name}」${
+                    audit.audited
+                      ? ` · 实时校验 ${audit.visibleItemCount} 项${
+                          audit.fixedPreActions > 0 ? ` · 优化 ${audit.fixedPreActions} 处定位器` : ''
+                        }`
+                      : ''
+                  }`,
                 });
                 toolResultObj = {
                   ok: true,
-                  pluginId: validated.plugin.id,
-                  pluginName: validated.plugin.name,
-                  executionTier: validated.plugin.execution?.tier || 'browser_real',
+                  pluginId: finalPlugin.id,
+                  pluginName: finalPlugin.name,
+                  executionTier: finalPlugin.execution?.tier || 'browser_real',
+                  selectorAudit: audit.audited
+                    ? {
+                        visibleItemCount: audit.visibleItemCount,
+                        fieldHitRates: audit.fieldHitRates,
+                        fixedPreActions: audit.fixedPreActions,
+                        warnings: audit.warnings,
+                      }
+                    : undefined,
                   shareCode,
                   usageNote:
                     '请把 shareCode 原样用代码块发给用户，对方在软件「插件 → 导入插件」粘贴即可零 Token 运行。',
@@ -4138,7 +4359,7 @@ export class ChatAgent {
         harnessMessages.push({
           role: 'tool',
           tool_call_id: tc.id,
-          content: JSON.stringify(toolResultObj),
+          content: toolResultRawText ?? JSON.stringify(toolResultObj),
         });
       }
 

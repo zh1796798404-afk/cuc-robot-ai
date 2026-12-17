@@ -290,9 +290,15 @@ function registerIpcHandlers(): void {
 
   // Plugin ecosystem
   ipcMain.handle(IPC_CHANNELS.PLUGINS_LIST, () => localStore.getPlugins());
-  ipcMain.handle(IPC_CHANNELS.PLUGINS_SAVE, (_event, plugin: WebHarvesterPlugin) =>
-    localStore.savePlugin(plugin)
-  );
+  ipcMain.handle(IPC_CHANNELS.PLUGINS_SAVE, async (_event, plugin: WebHarvesterPlugin) => {
+    try {
+      const activeEngine = browserTabManager.getActiveEngine() || browserEngine;
+      const audit = await activeEngine.auditPluginSelectors(plugin);
+      return localStore.savePlugin(audit.sanitizedPlugin);
+    } catch {
+      return localStore.savePlugin(plugin);
+    }
+  });
   ipcMain.handle(IPC_CHANNELS.PLUGINS_DELETE, (_event, pluginId: string) =>
     localStore.deletePlugin(pluginId)
   );

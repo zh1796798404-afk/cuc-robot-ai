@@ -44,7 +44,14 @@ import {
   formatLocalDateYMD,
   normalizeTargetUrl,
   type AiVeilStage,
+  type InteractiveSnapshotOptions,
+  type PageSequenceStep,
 } from './browserEngine';
+import {
+  foldOldSnapshotContent,
+  formatCompactSnapshot,
+  isSnapshotToolContent,
+} from './compactSnapshot';
 import type { BrowserTabManager } from './browserTabManager';
 import {
   extractDetailFromHtml,
@@ -362,7 +369,17 @@ interface WorkerTabDriver {
   getUserAgent: () => string;
   navigate: (url: string, timeoutMs?: number) => Promise<void>;
   smoothScroll: (times?: number, returnToTop?: boolean) => Promise<void>;
-  takeInteractiveSnapshot: () => Promise<Awaited<ReturnType<BrowserEngine['takeInteractiveSnapshot']>>>;
+  takeInteractiveSnapshot: (
+    opts?: InteractiveSnapshotOptions
+  ) => Promise<Awaited<ReturnType<BrowserEngine['takeInteractiveSnapshot']>>>;
+  runPageSequence: (
+    steps: PageSequenceStep[],
+    opts?: {
+      returnSnapshot?: boolean;
+      snapshotOptions?: InteractiveSnapshotOptions;
+      recordPreActions?: boolean;
+    }
+  ) => Promise<Awaited<ReturnType<BrowserEngine['runPageSequence']>>>;
   captureScreenshotBase64: () => Promise<string | undefined>;
   clickByUid: (uid: string) => Promise<Awaited<ReturnType<BrowserEngine['clickByUid']>>>;
   clickByText: (text: string, selector?: string) => Promise<Awaited<ReturnType<BrowserEngine['clickByText']>>>;
@@ -407,7 +424,8 @@ function createBrowserEngineTabDriver(engine: BrowserEngine): WorkerTabDriver {
     getUserAgent: () => engine.getUserAgent(),
     navigate: (url, timeoutMs = 16_000) => engine.navigate(url, timeoutMs),
     smoothScroll: (times = 1, returnToTop = true) => engine.smoothScroll(times, returnToTop),
-    takeInteractiveSnapshot: () => engine.takeInteractiveSnapshot(),
+    takeInteractiveSnapshot: (opts) => engine.takeInteractiveSnapshot(opts),
+    runPageSequence: (steps, opts) => engine.runPageSequence(steps, opts),
     captureScreenshotBase64: () => engine.captureScreenshotBase64(),
     clickByUid: (uid) => engine.clickByUid(uid),
     clickByText: (text, selector) => engine.clickByText(text, selector),
@@ -479,12 +497,54 @@ const WORKER_AGENT_TOOLS: HarnessToolDefinition[] = [
     function: {
       name: 'take_snapshot',
       description:
-        '观察当前独立标签页中的网页结构，返回 URL、标题、可交互元素(uid)、列表候选 candidateLists、评论候选 commentsCandidate、前景弹窗与登录/验证信号，附带截图。',
+        '观察当前独立标签页中的网页结构，返回紧凑高密度的页面快照（URL、标题、分组交互控件 uid、列表候选 CandidateLists 及精简 HTML、评论候选与障碍信号），附带截图。支持可选 scope="viewport" 或 scope="subtree" 聚焦局部区域省 Token。',
       parameters: {
         type: 'object',
         properties: {
           include_screenshot: { type: 'boolean' },
+          scope: { type: 'string', enum: ['full', 'viewport', 'subtree'] },
+          root_selector: { type: 'string' },
         },
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'run_page_sequence',
+      description:
+        '【高效批量动作链】在单次调用中顺序执行 1~6 个动作（navigate / fill / click / scroll / wait_selector / wait_ms）并在末尾自动返回最新紧凑快照！适合“输入搜索词回车 + 等待 + 观察结果”或“点频道 Tab + 滚动 + 观察”，将多轮往返压缩为 1 轮。',
+      parameters: {
+        type: 'object',
+        properties: {
+          steps: {
+            type: 'array',
+            items: {
+              type: 'object',
+              properties: {
+                action: {
+                  type: 'string',
+                  enum: ['navigate', 'fill', 'click', 'scroll', 'wait_selector', 'wait_ms'],
+                },
+                url: { type: 'string' },
+                uid: { type: 'string' },
+                text: { type: 'string' },
+                selector: { type: 'string' },
+                label: { type: 'string' },
+                submit: { type: 'boolean' },
+                direction: { type: 'string', enum: ['down', 'up'] },
+                times: { type: 'integer' },
+                to_bottom: { type: 'boolean' },
+                timeout_ms: { type: 'integer' },
+                ms: { type: 'integer' },
+              },
+              required: ['action'],
+            },
+          },
+          return_snapshot: { type: 'boolean' },
+          include_screenshot: { type: 'boolean' },
+        },
+        required: ['steps'],
       },
     },
   },
@@ -720,17 +780,15 @@ const WORKER_AGENT_TOOLS: HarnessToolDefinition[] = [
 function compactOldWorkerSnapshots(messages: HarnessMessage[], keepLatest = 1): HarnessMessage[] {
   const idxs: number[] = [];
   messages.forEach((m, idx) => {
-    if (m.role === 'tool' && typeof m.content === 'string' && m.content.length > 1600) {
-      if (m.content.includes('"interactiveElements"') || m.content.includes('"candidateLists"')) {
-        idxs.push(idx);
-      }
+    if (m.role === 'tool' && typeof m.content === 'string' && isSnapshotToolContent(m.content)) {
+      idxs.push(idx);
     }
   });
   if (idxs.length <= keepLatest) return messages;
   const keep = new Set(idxs.slice(-keepLatest));
   return messages.map((m, idx) =>
     m.role === 'tool' && idxs.includes(idx) && !keep.has(idx)
-      ? { ...m, content: '{"note":"较早页面快照已折叠"}' }
+      ? { ...m, content: foldOldSnapshotContent(typeof m.content === 'string' ? m.content : '') }
       : m
   );
 }
@@ -867,7 +925,7 @@ async function runWorkerAiAgentLoop(params: {
 
 核心工作法则：
 1. **遇到任何登录页、扫码弹窗、访客验证页、人机滑块/验证码**：立刻调用 \`ask_human(reason)\` 让用户直接在本标签页操作并点「我已完成，继续本页」，完成后再 \`take_snapshot\` 继续，**绝不空手返回 0 条**！严禁用 \`click_visual_point\` 点击验证码！
-2. **需要搜索关键词/切频道/点「资讯」等 Tab 时**：**优先直接在当前页面搜索框用 \`type_text\` 真实输入并回车搜索**（严禁凭空猜拼 \`/search/关键词\` 网址直跳——现代 SPA 站直跳拼 URL 经常返回空页或报错！），再用 \`click_element\`（或必要时 \`click_visual_point\`）点目标 Tab，然后 \`take_snapshot\` 确认进入目标结果页再提取。
+2. **需要搜索关键词/切频道/点「资讯」等 Tab 时**：**优先使用 \`run_page_sequence\`（如 \`fill + wait_ms\` 自动附带最新快照一步完成）或在当前搜索框用 \`type_text\` 真实输入并回车搜索**（严禁凭空猜拼 \`/search/关键词\` 网址直跳——现代 SPA 站直跳拼 URL 经常返回空页或报错！），再用 \`click_element\`（或必要时 \`click_visual_point\`）点目标 Tab。
 3. **严格遵守条数与防覆盖铁律**：
    - 调用 \`extract_list\` 时传 \`max_items: ${maxItemsLimit}\`（注意「热门评论取 top3」是评论条数，**不是**帖子条数！帖子条数必须按 ${maxItemsLimit} 条采集！）。
    - 需要详情正文/评论时，建议先 \`open_and_inspect_detail(0)\` 检查第 1 篇详情页的 \`articleCandidate\` / \`expandButtons\` / \`commentsCandidate\`，再调用 \`batch_extract_details\`（支持 \`expand_button_text\` / \`remove_selectors\` / L1 极速自动降级 L3）。
@@ -879,15 +937,13 @@ async function runWorkerAiAgentLoop(params: {
     { role: 'system', content: systemPrompt },
     {
       role: 'user',
-      content: `我已在当前独立标签页打开 ${initialSnap.url || targetUrl}（标题：${initialSnap.title || '无'}）。请直接开始执行任务：${promptText}\n\n初始页面快照摘要：\n${JSON.stringify(
+      content: `我已在当前独立标签页打开 ${initialSnap.url || targetUrl}（标题：${initialSnap.title || '无'}）。请直接开始执行任务：${promptText}\n\n${formatCompactSnapshot(
+        initialSnap,
         {
-          url: initialSnap.url,
-          title: initialSnap.title,
-          interactiveElements: initialSnap.interactiveElements.slice(0, 55),
-          candidateLists: initialSnap.candidateLists.slice(0, 6),
-          paginationCandidates: initialSnap.paginationCandidates.slice(0, 4),
-          obstacleSignals: initialSnap.obstacleSignals,
-          bodyTextSample: initialSnap.bodyTextSample.slice(0, 1800),
+          maxInteractive: 58,
+          maxLists: 6,
+          maxPagination: 4,
+          maxBodyChars: 1400,
         }
       )}`,
     },
@@ -1003,32 +1059,92 @@ async function runWorkerAiAgentLoop(params: {
       }
 
       let toolOut: Record<string, unknown> = {};
+      let toolOutRawText: string | null = null;
       try {
         if (toolName === 'take_snapshot') {
           driver.setAiVeilState('observe', '正在观察页面', '结构解析');
           updateStage('观察独立标签页最新结构...');
-          const snap = await driver.takeInteractiveSnapshot();
+          const scopeOpt =
+            args.scope === 'viewport' || args.scope === 'subtree' ? args.scope : 'full';
+          const rootSelOpt =
+            typeof args.root_selector === 'string' && args.root_selector.trim()
+              ? args.root_selector.trim()
+              : undefined;
+          const snap = await driver.takeInteractiveSnapshot({
+            scope: scopeOpt,
+            rootSelector: rootSelOpt,
+          });
           if (args.include_screenshot !== false && settings.useVision) {
             const b64 = await driver.captureScreenshotBase64();
             if (b64) pendingShot = { label: `页面截图 (${snap.title || snap.url})：`, base64: b64 };
           }
-          toolOut = {
-            ok: true,
-            url: snap.url,
-            title: snap.title,
-            interactiveElements: snap.interactiveElements.slice(0, 60),
-            candidateLists: snap.candidateLists.slice(0, 6),
-            paginationCandidates: snap.paginationCandidates.slice(0, 4),
-            expandButtons: snap.expandButtons.slice(0, 8),
-            articleCandidate: snap.articleCandidate,
-            commentsCandidate: snap.commentsCandidate,
-            ...(snap.scrollableContainers?.length
-              ? { scrollableContainers: snap.scrollableContainers }
-              : {}),
-            activeModal: snap.activeModal,
-            obstacleSignals: snap.obstacleSignals,
-            bodyTextSample: snap.bodyTextSample.slice(0, 2200),
-          };
+          toolOutRawText = formatCompactSnapshot(snap, {
+            enteredDetailInspection,
+            maxInteractive: enteredDetailInspection ? 40 : 60,
+            maxLists: enteredDetailInspection ? 2 : 6,
+            maxPagination: enteredDetailInspection ? 0 : 4,
+            maxBodyChars: enteredDetailInspection ? 1800 : 1500,
+            scopeLabel: snap.scopeApplied,
+          });
+        } else if (toolName === 'run_page_sequence') {
+          const rawSteps = Array.isArray(args.steps)
+            ? (args.steps as PageSequenceStep[]).slice(0, 6)
+            : [];
+          if (rawSteps.length === 0) {
+            toolOut = { ok: false, error: 'steps 不能为空' };
+          } else {
+            const returnSnap = args.return_snapshot !== false;
+            driver.setAiVeilState('observe', '连续操控网页', `${rawSteps.length} 步联动`);
+            updateStage(`批量执行 ${rawSteps.length} 步网页动作...`);
+            const normalizedSteps = rawSteps.map((s) =>
+              s.action === 'navigate'
+                ? { ...s, url: normalizeTargetUrl(String(s.url || '')) }
+                : s
+            );
+            const seqRes = await driver.runPageSequence(normalizedSteps, {
+              returnSnapshot: returnSnap,
+              recordPreActions: !enteredDetailInspection,
+            });
+            if (seqRes.navigatedAny) enteredDetailInspection = false;
+            if (!enteredDetailInspection && seqRes.recordedPreActions.length > 0) {
+              recordedPreActions.push(...seqRes.recordedPreActions);
+            }
+            pushLog(`批量执行 ${seqRes.completedSteps}/${rawSteps.length} 步动作`);
+            const wantShot =
+              settings.useVision &&
+              returnSnap &&
+              (typeof args.include_screenshot === 'boolean'
+                ? args.include_screenshot
+                : seqRes.navigatedAny);
+            if (wantShot) {
+              const b64 = await driver.captureScreenshotBase64();
+              if (b64) {
+                pendingShot = {
+                  label: `批量动作后截图 (${seqRes.titleAfter || seqRes.urlAfter})：`,
+                  base64: b64,
+                };
+              }
+            }
+            const header = [
+              `[PageSequence ${seqRes.stoppedEarly ? 'STOPPED_EARLY' : 'OK'} ${seqRes.completedSteps}/${rawSteps.length}]`,
+              ...seqRes.stepResults.map(
+                (sr) => `  step#${sr.index} ${sr.action}: ${sr.ok ? 'OK' : 'FAIL'} (${sr.detail})`
+              ),
+              ...(seqRes.stopReason ? [`  StopReason: ${seqRes.stopReason}`] : []),
+            ].join('\n');
+            toolOutRawText = seqRes.snapshot
+              ? `${header}\n\n${formatCompactSnapshot(seqRes.snapshot, {
+                  enteredDetailInspection,
+                  maxInteractive: 60,
+                  maxLists: 6,
+                  maxPagination: 4,
+                  maxBodyChars: 1500,
+                })}`
+              : header;
+            if (seqRes.stoppedEarly && seqRes.completedSteps === 0) {
+              toolOut = { ok: false, error: seqRes.stopReason || '批量动作未命中' };
+            }
+          }
         } else if (toolName === 'navigate') {
           const u = normalizeTargetUrl(String(args.url || ''));
           driver.setAiVeilState('observe', '正在打开目标网页');
@@ -1054,10 +1170,15 @@ async function runWorkerAiAgentLoop(params: {
           if (res.ok) {
             pushLog(`点击「${res.clickedText || desc}」`);
           }
-          if (res.ok && !enteredDetailInspection && (res.selector || res.clickedText)) {
+          if (res.ok && !enteredDetailInspection && (res.clickedText || (res.selector && res.selectorUnique))) {
             recordedPreActions.push(
               res.clickedText
-                ? { type: 'click_text', text: res.clickedText, selector: res.selector || undefined, ms: 900 }
+                ? {
+                    type: 'click_text',
+                    text: res.clickedText,
+                    selector: res.selector && res.selectorUnique ? res.selector : undefined,
+                    ms: 900,
+                  }
                 : { type: 'click', selector: res.selector, ms: 900 }
             );
           }
@@ -1086,7 +1207,7 @@ async function runWorkerAiAgentLoop(params: {
           updateStage(`输入搜索词「${val.slice(0, 20)}」...`);
           const submit = args.submit !== false;
           const res = await driver.fillByUid(String(args.uid || ''), val, submit);
-          if (res.ok && res.selector && !enteredDetailInspection) {
+          if (res.ok && res.selector && res.selectorUnique !== false && !enteredDetailInspection) {
             recordedPreActions.push({
               type: 'type',
               selector: res.selector,
@@ -1330,24 +1451,15 @@ async function runWorkerAiAgentLoop(params: {
                   };
                 }
               }
-              toolOut = {
-                ok: true,
-                rowIndex,
-                url: snap.url,
-                title: snap.title,
+              toolOutRawText = `DetailRowIndex: ${rowIndex}\n${formatCompactSnapshot(snap, {
+                enteredDetailInspection: true,
+                maxInteractive: 40,
+                maxLists: 2,
+                maxPagination: 0,
+                maxBodyChars: 1900,
                 modeHint:
                   '已进入详情页检视：请据此调用 batch_extract_details（可传 content_selector / date_selector / expand_button_text / remove_selectors / comment_*）批量提取全部目标文章的正文与评论，严禁再调 extract_list 覆盖主列表！',
-                expandButtons: snap.expandButtons.slice(0, 10),
-                interactiveElements: snap.interactiveElements.slice(0, 40),
-                articleCandidate: snap.articleCandidate,
-                ...(snap.activeModal ? { activeModal: snap.activeModal } : {}),
-                ...(snap.commentsCandidate ? { commentsCandidate: snap.commentsCandidate } : {}),
-                ...(snap.scrollableContainers?.length
-                  ? { scrollableContainers: snap.scrollableContainers }
-                  : {}),
-                obstacleSignals: snap.obstacleSignals,
-                bodyTextSample: snap.bodyTextSample.slice(0, 2400),
-              };
+              })}`;
             }
           }
         } else if (toolName === 'batch_extract_details') {
@@ -1634,7 +1746,7 @@ async function runWorkerAiAgentLoop(params: {
       harnessMessages.push({
         role: 'tool',
         tool_call_id: tc.id,
-        content: JSON.stringify(toolOut),
+        content: toolOutRawText ?? JSON.stringify(toolOut),
       });
     }
 

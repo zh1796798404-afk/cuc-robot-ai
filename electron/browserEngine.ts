@@ -16,7 +16,9 @@ import type {
   PluginPaginationRule,
   PluginPreAction,
   RegionDomContext,
+  WebHarvesterPlugin,
 } from '@shared/types';
+import { isSameSiteUrl } from '@shared/pluginSchema';
 import { normalizeDateTime, pickHigherPrecisionDate } from '@shared/dateNormalizer';
 import { IPC_CHANNELS } from '@shared/ipc';
 import type { PageInspectionSnapshot } from './aiClient';
@@ -83,55 +85,97 @@ function buildAiVeilInjectScript(payload: {
       styleEl.textContent = [
         ':host{all:initial;position:fixed;inset:0;pointer-events:none;}',
         'canvas{position:fixed;inset:0;width:100%;height:100%;display:block;pointer-events:none;}',
-        '.cuc-cap{position:fixed;bottom:16px;left:50%;transform:translateX(-50%);display:inline-flex;align-items:center;gap:8px;height:30px;padding:0 13px 0 10px;border-radius:999px;background:rgba(255,255,255,0.80);backdrop-filter:blur(20px) saturate(180%);-webkit-backdrop-filter:blur(20px) saturate(180%);border:0.5px solid rgba(15,23,42,0.11);box-shadow:0 6px 24px rgba(15,23,42,0.075),0 1px 2px rgba(15,23,42,0.04);color:#1c1f23;font-family:"PingFang SC",-apple-system,BlinkMacSystemFont,"SF Pro Text","Hiragino Sans GB","Microsoft YaHei",sans-serif;font-size:12px;font-weight:500;letter-spacing:-0.005em;line-height:1;pointer-events:none;white-space:nowrap;opacity:0;transition:opacity 0.35s ease,transform 0.38s cubic-bezier(0.22,1,0.36,1),background-color 0.3s ease,color 0.3s ease;}',
+        /* Ego-inspired Obsidian Frosted Glass Bottom HUD */
+        '.cuc-cap{position:fixed;bottom:18px;left:50%;transform:translateX(-50%);display:inline-flex;align-items:center;gap:10px;height:40px;padding:0 16px 0 13px;border-radius:999px;background:rgba(19,22,30,0.84);backdrop-filter:blur(22px) saturate(165%);-webkit-backdrop-filter:blur(22px) saturate(165%);border:0.5px solid rgba(255,255,255,0.14);box-shadow:0 14px 36px rgba(15,23,42,0.32),0 2px 8px rgba(0,0,0,0.22),inset 0 0.5px 0 rgba(255,255,255,0.12);color:#f8fafc;font-family:"PingFang SC",-apple-system,BlinkMacSystemFont,"SF Pro Text","Hiragino Sans GB","Microsoft YaHei",sans-serif;font-size:12.5px;font-weight:500;letter-spacing:-0.005em;line-height:1.15;pointer-events:none;white-space:nowrap;opacity:0;transition:opacity 0.34s ease,transform 0.38s cubic-bezier(0.22,1,0.36,1),border-color 0.3s ease;}',
         '.cuc-cap.visible{opacity:1;transform:translateX(-50%) translateY(0) scale(1);}',
-        '.cuc-cap.hidden{opacity:0;transform:translateX(-50%) translateY(8px) scale(0.96);}',
-        '.cuc-cap.dark{background:rgba(15,23,42,0.78);border-color:rgba(255,255,255,0.14);box-shadow:0 8px 28px rgba(0,0,0,0.42);color:#f1f5f9;}',
-        '.cuc-dot-wrap{position:relative;width:8px;height:8px;display:inline-flex;align-items:center;justify-content:center;flex-shrink:0;}',
-        '.cuc-dot-core{width:5.5px;height:5.5px;border-radius:50%;background:#4F46E5;transition:background-color 0.4s ease;}',
-        '.cuc-dot-ring{position:absolute;inset:-2.5px;border-radius:50%;border:1px solid rgba(99,102,241,0.40);animation:cucCapHalo 2.6s ease-out infinite;}',
-        '@keyframes cucCapHalo{0%{transform:scale(0.75);opacity:0.75;}100%{transform:scale(1.65);opacity:0;}}',
-        '.cuc-sep{width:1px;height:11px;background:rgba(28,31,35,0.12);flex-shrink:0;}',
-        '.cuc-cap.dark .cuc-sep{background:rgba(255,255,255,0.16);}',
-        '.cuc-prog{font-family:"SF Mono",ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:11px;color:rgba(28,31,35,0.56);}',
-        '.cuc-cap.dark .cuc-prog{color:#94a3b8;}',
+        '.cuc-cap.hidden{opacity:0;transform:translateX(-50%) translateY(10px) scale(0.95);}',
+        '.cuc-cap.human{border-color:rgba(251,191,36,0.34);}',
+        '.cuc-cap.done{border-color:rgba(52,211,153,0.34);}',
+        '.cuc-spin{width:16px;height:16px;display:inline-flex;align-items:center;justify-content:center;flex-shrink:0;color:#93b4ff;}',
+        '.cuc-spin svg{width:16px;height:16px;display:block;animation:cucSpin 1.35s linear infinite;}',
+        '.cuc-cap.human .cuc-spin{color:#fbbf24;}',
+        '.cuc-cap.done .cuc-spin{color:#34d399;}',
+        '.cuc-cap.done .cuc-spin svg{animation:none;}',
+        '@keyframes cucSpin{from{transform:rotate(0deg);}to{transform:rotate(360deg);}}',
+        '.cuc-cap-text{display:flex;flex-direction:column;gap:1px;}',
+        '.cuc-cap-title{font-size:12.5px;font-weight:500;color:#f8fafc;}',
+        '.cuc-cap-sub{font-size:10.5px;font-weight:400;color:rgba(226,232,240,0.68);font-family:"SF Mono",ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;}',
+        '.cuc-badge{margin-left:4px;padding:3px 8px;border-radius:999px;font-size:10.5px;font-weight:500;background:rgba(99,132,255,0.20);color:#c7d8ff;border:0.5px solid rgba(147,180,255,0.28);}',
+        '.cuc-cap.human .cuc-badge{background:rgba(245,158,11,0.22);color:#fde68a;border-color:rgba(251,191,36,0.34);}',
+        '.cuc-cap.done .cuc-badge{background:rgba(16,185,129,0.22);color:#a7f3d0;border-color:rgba(52,211,153,0.34);}',
+        /* Ego-inspired Gliding AI Ghost Cursor + Crisp Frosted Status Pill */
+        '.cuc-cursor{position:fixed;top:0;left:0;z-index:2;pointer-events:none;opacity:0;will-change:transform,opacity;transition:opacity 0.28s ease;}',
+        '.cuc-cursor.visible{opacity:1;}',
+        '.cuc-cursor-arrow{width:20px;height:20px;display:block;filter:drop-shadow(0 3px 6px rgba(15,23,42,0.32));transform:translate(-2px,-2px);}',
+        '.cuc-cursor-tag{position:absolute;top:16px;left:15px;display:inline-flex;align-items:center;gap:5px;padding:5px 11px;border-radius:10px;background:rgba(255,255,255,0.95);backdrop-filter:blur(14px);-webkit-backdrop-filter:blur(14px);border:0.5px solid rgba(15,23,42,0.09);box-shadow:0 8px 24px rgba(37,99,235,0.16),0 2px 6px rgba(15,23,42,0.10);color:#18181b;font-family:"PingFang SC",-apple-system,BlinkMacSystemFont,"SF Pro Text","Microsoft YaHei",sans-serif;font-size:12px;font-weight:500;line-height:1.2;white-space:nowrap;max-width:200px;overflow:hidden;text-overflow:ellipsis;}',
+        '.cuc-cursor-ripple{position:fixed;top:0;left:0;width:30px;height:30px;margin:-15px 0 0 -15px;border-radius:50%;border:2px solid rgba(99,132,255,0.85);background:rgba(129,156,255,0.16);pointer-events:none;opacity:0;transform:scale(0.35);}',
+        '.cuc-cursor-ripple.pop{animation:cucRipple 0.62s cubic-bezier(0.16,1,0.3,1) forwards;}',
+        '@keyframes cucRipple{0%{opacity:0.95;transform:scale(0.35);}100%{opacity:0;transform:scale(2.15);}}',
       ].join('');
 
       const canvas = document.createElement('canvas');
+
+      // Bottom dark glass HUD capsule
       const capsule = document.createElement('div');
       capsule.className = 'cuc-cap hidden';
+      const spinWrap = document.createElement('span');
+      spinWrap.className = 'cuc-spin';
+      const SPINNER_SVG = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"><line x1="12" y1="2.5" x2="12" y2="6.2" opacity="1"/><line x1="12" y1="17.8" x2="12" y2="21.5" opacity="0.3"/><line x1="5.3" y1="5.3" x2="7.9" y2="7.9" opacity="0.88"/><line x1="16.1" y1="16.1" x2="18.7" y2="18.7" opacity="0.22"/><line x1="2.5" y1="12" x2="6.2" y2="12" opacity="0.72"/><line x1="17.8" y1="12" x2="21.5" y2="12" opacity="0.18"/><line x1="5.3" y1="18.7" x2="7.9" y2="16.1" opacity="0.56"/><line x1="16.1" y1="7.9" x2="18.7" y2="5.3" opacity="0.42"/></svg>';
+      const CHECK_SVG = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>';
+      spinWrap.innerHTML = SPINNER_SVG;
 
-      const dotWrap = document.createElement('span');
-      dotWrap.className = 'cuc-dot-wrap';
-      const dotRing = document.createElement('span');
-      dotRing.className = 'cuc-dot-ring';
-      const dotCore = document.createElement('span');
-      dotCore.className = 'cuc-dot-core';
-      dotWrap.appendChild(dotRing);
-      dotWrap.appendChild(dotCore);
-
+      const capText = document.createElement('div');
+      capText.className = 'cuc-cap-text';
       const labelEl = document.createElement('span');
-      const sepEl = document.createElement('span');
-      sepEl.className = 'cuc-sep';
-      const progEl = document.createElement('span');
-      progEl.className = 'cuc-prog';
+      labelEl.className = 'cuc-cap-title';
+      const subEl = document.createElement('span');
+      subEl.className = 'cuc-cap-sub';
+      capText.appendChild(labelEl);
+      capText.appendChild(subEl);
 
-      capsule.appendChild(dotWrap);
-      capsule.appendChild(labelEl);
-      capsule.appendChild(sepEl);
-      capsule.appendChild(progEl);
+      const badgeEl = document.createElement('span');
+      badgeEl.className = 'cuc-badge';
+
+      capsule.appendChild(spinWrap);
+      capsule.appendChild(capText);
+      capsule.appendChild(badgeEl);
+
+      // Gliding AI Ghost Cursor + Frosted Tag
+      const cursorEl = document.createElement('div');
+      cursorEl.className = 'cuc-cursor';
+      const arrowWrap = document.createElement('span');
+      arrowWrap.className = 'cuc-cursor-arrow';
+      arrowWrap.innerHTML = '<svg viewBox="0 0 24 24" width="20" height="20" fill="none"><path d="M5.5 3.2L18.8 11.4L12.6 13.0L9.6 19.2L5.5 3.2Z" fill="#18181B" stroke="#FFFFFF" stroke-width="1.8" stroke-linejoin="round"/></svg>';
+      const cursorTag = document.createElement('span');
+      cursorTag.className = 'cuc-cursor-tag';
+      cursorTag.textContent = '正在浏览网页';
+      cursorEl.appendChild(arrowWrap);
+      cursorEl.appendChild(cursorTag);
+
+      const rippleEl = document.createElement('div');
+      rippleEl.className = 'cuc-cursor-ripple';
 
       shadow.appendChild(styleEl);
       shadow.appendChild(canvas);
+      shadow.appendChild(rippleEl);
+      shadow.appendChild(cursorEl);
       shadow.appendChild(capsule);
       mountRoot.appendChild(host);
 
       const DEFAULT_LABELS = {
-        observe: '正在观察页面',
-        list: '提取列表',
-        detail: '抓取文章正文',
-        human: '等待人工验证',
-        done: '采集完成',
+        observe: '正在观察网页',
+        list: '正在提取列表',
+        detail: '正在抓取正文',
+        human: '等待人工完成验证',
+        done: '本页采集完成',
+        idle: '',
+      };
+      const STAGE_BADGES = {
+        observe: 'AI 接管中',
+        list: '提取中',
+        detail: '采正文中',
+        human: '待你操作',
+        done: '已完成',
         idle: '',
       };
 
@@ -156,43 +200,43 @@ function buildAiVeilInjectScript(payload: {
         'uniform float uTime;',
         'uniform float uAlpha;',
         'uniform float uDark;',
-        'uniform float uFocusY;',
+        'uniform float uSweep;',
         'uniform float uDoneWave;',
         'uniform vec3 uStageMix;',
-        'float hash(vec2 p){return fract(sin(dot(p,vec2(127.1,311.7)))*43758.5453123);}',
+        'uniform vec2 uTrail[10];',
+        'uniform float uTrailActive;',
+        'float hash21(vec2 p){p=fract(p*vec2(123.34,456.21));p+=dot(p,p+45.32);return fract(p.x*p.y);}',
         'float noise(vec2 p){',
         '  vec2 i=floor(p); vec2 f=fract(p); vec2 u=f*f*(3.0-2.0*f);',
-        '  return mix(mix(hash(i),hash(i+vec2(1.0,0.0)),u.x),mix(hash(i+vec2(0.0,1.0)),hash(i+vec2(1.0,1.0)),u.x),u.y);',
+        '  return mix(mix(hash21(i),hash21(i+vec2(1.0,0.0)),u.x),mix(hash21(i+vec2(0.0,1.0)),hash21(i+vec2(1.0,1.0)),u.x),u.y);',
         '}',
         'float fbm(vec2 p){',
         '  float v=0.0; float a=0.5; mat2 m=mat2(0.8,0.6,-0.6,0.8);',
         '  for(int i=0;i<4;i++){v+=a*noise(p); p=m*p*2.02; a*=0.5;}',
         '  return v;',
         '}',
-        'vec3 palIndigoVeil(float t){',
-        '  vec3 c0=vec3(0.145,0.388,0.922);',
-        '  vec3 c1=vec3(0.388,0.400,0.945);',
-        '  vec3 c2=vec3(0.506,0.549,0.973);',
-        '  vec3 c3=vec3(0.729,0.902,0.992);',
-        '  float x=fract(t)*4.0; float f=smoothstep(0.0,1.0,fract(x));',
-        '  if(x<1.0) return mix(c0,c1,f);',
-        '  if(x<2.0) return mix(c1,c2,f);',
-        '  if(x<3.0) return mix(c2,c3,f);',
-        '  return mix(c3,c0,f);',
+        'vec3 palCobaltAurora(float t){',
+        '  vec3 cA=vec3(0.031,0.502,0.969);', // #0880F7
+        '  vec3 cB=vec3(0.251,0.839,0.925);', // #40D6EC
+        '  vec3 cC=vec3(0.408,0.361,1.000);', // #685CFF
+        '  float x=fract(t)*3.0; float f=smoothstep(0.0,1.0,fract(x));',
+        '  if(x<1.0) return mix(cA,cB,f);',
+        '  if(x<2.0) return mix(cB,cC,f);',
+        '  return mix(cC,cA,f);',
         '}',
         'vec3 palChampagneAmber(float t){',
-        '  vec3 a0=vec3(0.851,0.467,0.024);',
-        '  vec3 a1=vec3(0.961,0.620,0.043);',
-        '  vec3 a2=vec3(0.988,0.827,0.302);',
+        '  vec3 a0=vec3(0.895,0.505,0.060);',
+        '  vec3 a1=vec3(0.975,0.665,0.145);',
+        '  vec3 a2=vec3(0.992,0.845,0.380);',
         '  float x=fract(t)*3.0; float f=smoothstep(0.0,1.0,fract(x));',
         '  if(x<1.0) return mix(a0,a1,f);',
         '  if(x<2.0) return mix(a1,a2,f);',
         '  return mix(a2,a0,f);',
         '}',
         'vec3 palSereneEmerald(float t){',
-        '  vec3 e0=vec3(0.020,0.588,0.412);',
-        '  vec3 e1=vec3(0.063,0.725,0.506);',
-        '  vec3 e2=vec3(0.431,0.906,0.718);',
+        '  vec3 e0=vec3(0.055,0.645,0.460);',
+        '  vec3 e1=vec3(0.115,0.775,0.565);',
+        '  vec3 e2=vec3(0.485,0.925,0.755);',
         '  float x=fract(t)*3.0; float f=smoothstep(0.0,1.0,fract(x));',
         '  if(x<1.0) return mix(e0,e1,f);',
         '  if(x<2.0) return mix(e1,e2,f);',
@@ -203,28 +247,74 @@ function buildAiVeilInjectScript(payload: {
         '  vec2 px=vUv*uRes;',
         '  float dLeft=px.x; float dRight=uRes.x-px.x; float dTop=uRes.y-px.y; float dBottom=px.y;',
         '  float edgeDist=min(min(dLeft,dRight),min(dTop,dBottom));',
+        '  float cornerDist=length(vec2(min(dLeft,dRight),min(dTop,dBottom)));',
         '  vec2 centered=(vUv-0.5)*vec2(uRes.x/max(1.0,uRes.y),1.0);',
         '  float perimAngle=atan(centered.y,centered.x)/6.2831853+0.5;',
-        '  float slowT=uTime*0.087;',
-        '  float n1=fbm(vUv*vec2(3.2,2.2)+vec2(slowT*1.1,-slowT*0.8));',
-        '  float n2=fbm(vUv*vec2(5.4,3.8)-vec2(slowT*0.9,slowT*0.7)+n1*0.8);',
-        '  float colT=perimAngle-slowT+n1*0.24;',
-        '  vec3 col=palIndigoVeil(colT)*uStageMix.x+palChampagneAmber(colT+slowT*0.4)*uStageMix.y+palSereneEmerald(colT)*uStageMix.z;',
-        '  float breath=0.92+0.08*sin(uTime*1.15);',
-        '  float dMod=max(0.0,edgeDist-(n1-0.5)*3.2);',
-        '  float opticalRim=exp(-pow(edgeDist/1.35,1.65));',
-        '  float perimSilk=pow(clamp(1.0-dMod/18.0,0.0,1.0),3.6);',
-        '  float glint=pow(0.5+0.5*sin((perimAngle-slowT*1.1)*6.2831853*2.0+n2*1.8),2.8);',
+        '  float slowT=uTime*0.12;',
+        '  float n1=fbm(vUv*vec2(2.6,1.9)+vec2(slowT*0.95,-slowT*0.70));',
+        '  float n2=fbm(vUv*vec2(4.4,3.2)-vec2(slowT*0.80,slowT*0.60)+n1*0.65);',
+        '  float outerRamp=0.58+0.42*sin((vUv.y-slowT*1.35)*6.2831853+n1*1.4);',
+        '  float innerRamp=0.58+0.42*sin((vUv.y+slowT*1.10)*6.2831853-n2*1.2);',
+        '  float colT=perimAngle-slowT*0.85+n1*0.22;',
+        '  vec3 baseCol=palCobaltAurora(colT)*uStageMix.x+palChampagneAmber(colT+slowT*0.35)*uStageMix.y+palSereneEmerald(colT)*uStageMix.z;',
+        // Startup curved wavefront sweep (0..1 over ~1.15s) that reveals the edge halo as it passes
+        '  float sweepActive=step(0.001,uSweep)*step(uSweep,0.999);',
+        '  float bend=0.055*sin(vUv.x*5.2+uTime*1.8)+0.032*sin(vUv.x*11.0-uTime*1.2);',
+        '  float sweepCoord=(1.0-vUv.y)*0.72+vUv.x*0.28+bend;',
+        '  float sweepFront=uSweep*1.35-0.15;',
+        '  float sweepReveal=mix(1.0,smoothstep(sweepFront+0.08,sweepFront-0.18,sweepCoord),sweepActive);',
+        '  float distToFront=sweepCoord-sweepFront;',
+        '  float sweepLead=exp(-pow(max(0.0,distToFront)/0.045,2.0));',
+        '  float sweepTail=exp(-pow(max(0.0,-distToFront)/(0.12+0.045*n2),2.0));',
+        '  float sweepBand=(distToFront>=0.0?sweepLead:sweepTail)*sin(clamp(uSweep,0.0,1.0)*3.14159)*sweepActive;',
+        '  vec3 sweepCol=mix(palCobaltAurora(vUv.x*0.8+uSweep*0.6),vec3(0.95,0.985,1.0),pow(sweepBand,2.2)*0.72);',
+        '  float rimBoost=sweepBand*0.55;',
+        // Dual-layer velvet edge halo + crisp optical rim + corner bloom
+        '  float breath=0.92+0.08*sin(uTime*1.25);',
+        '  float dMod=max(0.0,edgeDist-(n1-0.5)*10.0);',
+        '  float opticalRim=exp(-pow(edgeDist/2.2,1.55))*(0.85+0.25*innerRamp);',
+        '  float outerGlow=pow(clamp(1.0-dMod/48.0,0.0,1.0),2.2)*outerRamp;',
+        '  float cornerBloom=pow(clamp(1.0-cornerDist/92.0,0.0,1.0),2.5)*0.24;',
+        '  float glint=pow(0.5+0.5*sin((perimAngle-slowT*1.15)*6.2831853*2.0+n2*1.9),2.6);',
+        // Done emerald exhale wave
         '  float waveDiag=vUv.x*0.5+(1.0-vUv.y)*0.5;',
         '  float exhaleBand=exp(-pow((waveDiag-uDoneWave*1.15)/0.16,2.0))*sin(uDoneWave*3.14159);',
-        '  float exhaleBoost=exhaleBand*(perimSilk+opticalRim*0.65)*0.78;',
-        '  float silkMod=0.86+0.14*n1;',
-        '  vec3 outCol=mix(col,vec3(0.95,0.975,1.0),opticalRim*(0.20+0.34*glint));',
-        '  float alpha=(opticalRim*0.66+perimSilk*0.36*silkMod+exhaleBoost)*breath;',
-        '  alpha*=mix(0.92,1.14,uDark);',
-        '  float safety=smoothstep(24.0,10.0,edgeDist);',
-        '  alpha=clamp(alpha*safety*uAlpha,0.0,0.90);',
-        '  fragColor=vec4(outCol*alpha,alpha);',
+        '  float exhaleBoost=exhaleBand*(outerGlow+opticalRim*0.7)*0.82;',
+        '  float edgeSafety=smoothstep(68.0,22.0,edgeDist);',
+        '  float edgeAlpha=(opticalRim*0.76+outerGlow*0.58+cornerBloom+exhaleBoost+rimBoost*opticalRim)*breath*edgeSafety*sweepReveal;',
+        '  vec3 edgeCol=mix(baseCol,vec3(0.93,0.97,1.0),opticalRim*(0.24+0.34*glint));',
+        // Subtle stardust dot-grid illuminated ONLY along the gliding AI Ghost Cursor trail
+        '  float dotAlpha=0.0;',
+        '  vec3 dotCol=palCobaltAurora(colT+0.25);',
+        '  if(uTrailActive>0.01){',
+        '    float pitch=16.0;',
+        '    vec2 cell=floor(px/pitch);',
+        '    vec2 cellCenter=(cell+0.5)*pitch;',
+        '    vec2 local=abs(px-cellCenter);',
+        '    float trailEnergy=0.0;',
+        '    for(int i=0;i<10;i++){',
+        '      vec2 tp=uTrail[i];',
+        '      if(tp.x>0.0){',
+        '        float decay=1.0-float(i)*0.095;',
+        '        float rad=mix(46.0,96.0,decay);',
+        '        vec2 d=cellCenter-tp;',
+        '        trailEnergy+=exp(-dot(d,d)/(rad*rad))*decay;',
+        '      }',
+        '    }',
+        '    float edgeFade=smoothstep(14.0,52.0,edgeDist);',
+        '    float twinkle=0.65+0.35*sin(uTime*3.2+hash21(cell)*6.28318);',
+        '    float dotSize=mix(1.0,2.2,clamp(trailEnergy,0.0,1.0));',
+        '    float dotShape=1.0-smoothstep(dotSize-0.6,dotSize+0.6,max(local.x,local.y));',
+        '    dotAlpha=dotShape*clamp(trailEnergy*0.36,0.0,0.42)*twinkle*edgeFade*uTrailActive*uStageMix.x;',
+        '  }',
+        // Gentle bottom scrim grounding the Obsidian Glass HUD
+        '  float bottomScrim=pow(clamp(1.0-vUv.y/0.16,0.0,1.0),2.4)*0.11*smoothstep(0.0,0.35,abs(vUv.x-0.5)<0.35?1.0:0.4);',
+        '  float totalAlpha=edgeAlpha*mix(0.96,1.12,uDark)+sweepBand*0.34+dotAlpha;',
+        '  vec3 premul=edgeCol*(edgeAlpha*mix(0.96,1.12,uDark))+sweepCol*(sweepBand*0.34)+dotCol*dotAlpha;',
+        // Blend bottom scrim cleanly underneath luminous glow
+        '  float outA=clamp((totalAlpha+bottomScrim*(1.0-clamp(totalAlpha,0.0,1.0)))*uAlpha,0.0,0.92);',
+        '  vec3 outPremul=(premul+vec3(0.03,0.05,0.09)*bottomScrim*(1.0-clamp(totalAlpha,0.0,1.0)))*uAlpha;',
+        '  fragColor=vec4(outPremul,outA);',
         '}',
       ].join('\\n');
 
@@ -275,9 +365,11 @@ function buildAiVeilInjectScript(payload: {
           uTime: gl.getUniformLocation(prog, 'uTime'),
           uAlpha: gl.getUniformLocation(prog, 'uAlpha'),
           uDark: gl.getUniformLocation(prog, 'uDark'),
-          uFocusY: gl.getUniformLocation(prog, 'uFocusY'),
+          uSweep: gl.getUniformLocation(prog, 'uSweep'),
           uDoneWave: gl.getUniformLocation(prog, 'uDoneWave'),
           uStageMix: gl.getUniformLocation(prog, 'uStageMix'),
+          uTrail: gl.getUniformLocation(prog, 'uTrail[0]'),
+          uTrailActive: gl.getUniformLocation(prog, 'uTrailActive'),
         };
         gl.useProgram(prog);
         gl.clearColor(0, 0, 0, 0);
@@ -339,40 +431,47 @@ function buildAiVeilInjectScript(payload: {
         }
       }
 
+      let curX = Math.max(80, Math.round((window.innerWidth || 960) * 0.68));
+      let curY = Math.max(80, Math.round((window.innerHeight || 640) * 0.28));
+      let targetX = curX;
+      let targetY = curY;
+      let manualCursorUntil = 0;
+
+      function triggerRipple(rx, ry) {
+        rippleEl.style.left = Math.round(rx) + 'px';
+        rippleEl.style.top = Math.round(ry) + 'px';
+        rippleEl.classList.remove('pop');
+        void rippleEl.offsetWidth;
+        rippleEl.classList.add('pop');
+      }
+
       function applyCapsule(nextStage, label, progress) {
-        capsule.classList.toggle('dark', isDark);
         if (nextStage === 'idle' || fadingOut) {
           capsule.classList.remove('visible');
           capsule.classList.add('hidden');
+          cursorEl.classList.remove('visible');
           return;
         }
         const text = (label && String(label).trim()) || DEFAULT_LABELS[nextStage] || 'AI 运行中';
         const prog = progress ? String(progress).trim() : '';
         labelEl.textContent = text;
-        if (prog) {
-          sepEl.style.display = 'block';
-          progEl.style.display = 'inline';
-          progEl.textContent = prog;
-        } else {
-          sepEl.style.display = 'none';
-          progEl.style.display = 'none';
-          progEl.textContent = '';
-        }
-        if (nextStage === 'human') {
-          dotCore.style.background = '#d97706';
-          dotRing.style.borderColor = 'rgba(217, 119, 6, 0.45)';
-          dotRing.style.display = 'block';
-        } else if (nextStage === 'done') {
-          dotCore.style.background = '#059669';
-          dotRing.style.borderColor = 'rgba(5, 150, 105, 0.35)';
-          dotRing.style.display = 'none';
-        } else {
-          dotCore.style.background = '#4F46E5';
-          dotRing.style.borderColor = 'rgba(99, 102, 241, 0.40)';
-          dotRing.style.display = 'block';
-        }
+        subEl.textContent = prog ? ('AI 正在操控网页 · ' + prog) : (nextStage === 'human' ? '请直接在本页完成登录或验证' : nextStage === 'done' ? '数据已同步至结果台' : 'AI 正在自主操控网页');
+        badgeEl.textContent = STAGE_BADGES[nextStage] || '运行中';
+        capsule.classList.toggle('human', nextStage === 'human');
+        capsule.classList.toggle('done', nextStage === 'done');
+        spinWrap.innerHTML = nextStage === 'done' ? CHECK_SVG : SPINNER_SVG;
         capsule.classList.remove('hidden');
         capsule.classList.add('visible');
+
+        const showCursor = nextStage === 'observe' || nextStage === 'list' || nextStage === 'detail';
+        if (showCursor) {
+          if (performance.now() > manualCursorUntil) {
+            cursorTag.textContent = text.slice(0, 18);
+          }
+          cursorEl.classList.add('visible');
+        } else {
+          cursorEl.classList.remove('visible');
+        }
       }
 
       function teardown() {
@@ -461,30 +560,41 @@ function buildAiVeilInjectScript(payload: {
         const rgba = (c, op) => 'rgba(' + c[0] + ',' + c[1] + ',' + c[2] + ',' + (op * a).toFixed(4) + ')';
 
         ctx2d.save();
-        const mist = 17;
+        const mist = 42;
         const fillEdge = (g, rx, ry, rw, rh) => {
-          g.addColorStop(0, rgba(cA, 0.36));
-          g.addColorStop(0.22, rgba(cB, 0.16));
-          g.addColorStop(0.58, rgba(cB, 0.035));
+          g.addColorStop(0, rgba(cA, 0.56));
+          g.addColorStop(0.26, rgba(cB, 0.30));
+          g.addColorStop(0.62, rgba(cB, 0.08));
           g.addColorStop(1, rgba(cB, 0));
           ctx2d.fillStyle = g;
           ctx2d.fillRect(rx, ry, rw, rh);
         };
-        // Flush 4-edge symmetric silk mist (strictly 17px, zero text haze)
+        // Flush 4-edge lush volumetric periwinkle mist (Ego-style soft feathered inner halo)
         fillEdge(ctx2d.createLinearGradient(0, 0, 0, mist), 0, 0, w, mist);
         fillEdge(ctx2d.createLinearGradient(0, h, 0, Math.max(0, h - mist)), 0, Math.max(0, h - mist), w, mist);
         fillEdge(ctx2d.createLinearGradient(0, 0, mist, 0), 0, 0, mist, h);
         fillEdge(ctx2d.createLinearGradient(w, 0, Math.max(0, w - mist), 0), Math.max(0, w - mist), 0, mist, h);
 
-        // Flush 1.2px optical rim around all 4 viewport edges
+        // Soft corner volumetric bloom
+        const corners = [[0, 0], [w, 0], [0, h], [w, h]];
+        for (const [cx, cy] of corners) {
+          const cg = ctx2d.createRadialGradient(cx, cy, 0, cx, cy, 86);
+          cg.addColorStop(0, rgba(cA, 0.24));
+          cg.addColorStop(0.55, rgba(cB, 0.08));
+          cg.addColorStop(1, rgba(cB, 0));
+          ctx2d.fillStyle = cg;
+          ctx2d.fillRect(cx === 0 ? 0 : Math.max(0, w - 86), cy === 0 ? 0 : Math.max(0, h - 86), 86, 86);
+        }
+
+        // Flush 1.5px luminous glass rim around all 4 viewport edges
         const rimG = ctx2d.createLinearGradient(0, 0, w, h);
-        rimG.addColorStop(0, rgba(cA, 0.62));
-        rimG.addColorStop(0.45, rgba(cB, 0.72));
-        rimG.addColorStop(0.75, rgba([240, 247, 255], 0.78));
-        rimG.addColorStop(1, rgba(cA, 0.62));
+        rimG.addColorStop(0, rgba(cA, 0.72));
+        rimG.addColorStop(0.45, rgba(cB, 0.78));
+        rimG.addColorStop(0.75, rgba([235, 244, 255], 0.82));
+        rimG.addColorStop(1, rgba(cA, 0.72));
         ctx2d.strokeStyle = rimG;
-        ctx2d.lineWidth = 1.3;
-        ctx2d.strokeRect(0.65, 0.65, Math.max(0, w - 1.3), Math.max(0, h - 1.3));
+        ctx2d.lineWidth = 1.6;
+        ctx2d.strokeRect(0.8, 0.8, Math.max(0, w - 1.6), Math.max(0, h - 1.6));
 
         // Gentle emerald exhale pulse on done
         if (doneWaveActive && doneWaveProg > 0 && doneWaveProg < 1) {
@@ -498,6 +608,10 @@ function buildAiVeilInjectScript(payload: {
 
       const tStart = performance.now();
       let tPrev = tStart;
+      let sweepProg = 0.001;
+      const trailData = new Float32Array(20);
+      for (let i = 0; i < 20; i++) trailData[i] = -1000;
+      let lastTrailSample = 0;
 
       function renderFrame(now) {
         if (destroyed) return;
@@ -509,10 +623,36 @@ function buildAiVeilInjectScript(payload: {
 
         if (now - lastDarkCheck > 2000) {
           lastDarkCheck = now;
-          const nextDark = detectDarkPage();
-          if (nextDark !== isDark) {
-            isDark = nextDark;
-            capsule.classList.toggle('dark', isDark);
+          isDark = detectDarkPage();
+        }
+
+        // 1.15s startup luminous wavefront sweep
+        if (sweepProg > 0 && sweepProg < 1) {
+          sweepProg = Math.min(1, sweepProg + dt / 1.15);
+        }
+
+        // Smooth gliding AI ghost cursor (patrols calmly when observing, snaps to real targets on click/fill)
+        const cursorActive = (stage === 'observe' || stage === 'list' || stage === 'detail') && !fadingOut;
+        if (cursorActive) {
+          if (now > manualCursorUntil) {
+            const patrolX = vpW * (0.58 + 0.16 * Math.sin(elapsed * 0.42));
+            const patrolY = vpH * (0.32 + 0.14 * Math.sin(elapsed * 0.68 + 0.9));
+            targetX = Math.max(56, Math.min(vpW - 170, patrolX));
+            targetY = Math.max(56, Math.min(vpH - 110, patrolY));
+          }
+          const ease = Math.min(1, dt * 6.5);
+          curX += (targetX - curX) * ease;
+          curY += (targetY - curY) * ease;
+          cursorEl.style.transform = 'translate3d(' + curX.toFixed(1) + 'px,' + curY.toFixed(1) + 'px,0)';
+          if (now - lastTrailSample > 42) {
+            lastTrailSample = now;
+            for (let i = 18; i >= 2; i -= 2) {
+              trailData[i] = trailData[i - 2];
+              trailData[i + 1] = trailData[i - 1];
+            }
+            // WebGL origin is bottom-left, DOM cursor is top-left
+            trailData[0] = curX;
+            trailData[1] = Math.max(0, vpH - curY);
           }
         }
 
@@ -541,8 +681,10 @@ function buildAiVeilInjectScript(payload: {
         const dpr = Math.min(window.devicePixelRatio || 1, 2);
         const w = vpW;
         const h = vpH;
-        const pw = Math.max(1, Math.round(w * dpr));
-        const ph = Math.max(1, Math.round(h * dpr));
+        // Render WebGL2 aura cleanly at 0.75x DPR (buttery wide bloom with ~45% lower GPU fill cost)
+        const glScale = glState ? Math.min(dpr, 1.0) : dpr;
+        const pw = Math.max(1, Math.round(w * glScale));
+        const ph = Math.max(1, Math.round(h * glScale));
         if (canvas.width !== pw || canvas.height !== ph) {
           canvas.width = pw;
           canvas.height = ph;
@@ -556,9 +698,11 @@ function buildAiVeilInjectScript(payload: {
           gl.uniform1f(u.uTime, elapsed);
           gl.uniform1f(u.uAlpha, alphaCur);
           gl.uniform1f(u.uDark, isDark ? 1.0 : 0.0);
-          gl.uniform1f(u.uFocusY, focusY);
+          gl.uniform1f(u.uSweep, sweepProg);
           gl.uniform1f(u.uDoneWave, doneWaveProg);
           gl.uniform3f(u.uStageMix, wCool, wAmb, wEm);
+          if (u.uTrail) gl.uniform2fv(u.uTrail, trailData);
+          if (u.uTrailActive) gl.uniform1f(u.uTrailActive, cursorActive ? 1.0 : 0.0);
           gl.bindVertexArray(vao);
           gl.drawArrays(gl.TRIANGLES, 0, 3);
           gl.bindVertexArray(null);
@@ -598,6 +742,23 @@ function buildAiVeilInjectScript(payload: {
         setTempHidden(hidden) {
           if (destroyed) return;
           host.style.display = hidden ? 'none' : '';
+        },
+        moveCursor(x, y, tagText, clickPulse) {
+          if (destroyed) return;
+          const clampedX = Math.max(24, Math.min(vpW - 40, Number(x) || vpW * 0.5));
+          const clampedY = Math.max(24, Math.min(vpH - 40, Number(y) || vpH * 0.4));
+          targetX = clampedX;
+          targetY = clampedY;
+          manualCursorUntil = performance.now() + 2600;
+          if (tagText && String(tagText).trim()) {
+            cursorTag.textContent = String(tagText).trim().slice(0, 22);
+          }
+          if (stage === 'observe' || stage === 'list' || stage === 'detail') {
+            cursorEl.classList.add('visible');
+          }
+          if (clickPulse) {
+            triggerRipple(clampedX, clampedY);
+          }
         },
         teardown,
       };
@@ -698,20 +859,28 @@ export interface InteractiveElementInfo {
   href?: string;
   region: 'header' | 'nav' | 'main' | 'sidebar' | 'footer' | 'modal';
   selector: string;
+  selectorUnique?: boolean;
   tagName: string;
   inputType?: string;
+}
+
+export interface InteractiveSnapshotOptions {
+  scope?: 'full' | 'viewport' | 'subtree';
+  rootSelector?: string;
 }
 
 export interface InteractivePageSnapshot extends PageInspectionSnapshot {
   todayDate: string;
   interactiveElements: InteractiveElementInfo[];
   expandButtons: Array<{ uid: string; text: string; selector: string }>;
+  scopeApplied?: string;
 }
 
 export interface ClickActionResult {
   ok: boolean;
   clickedText: string;
   selector: string;
+  selectorUnique?: boolean;
   urlBefore: string;
   urlAfter: string;
   navigated: boolean;
@@ -722,10 +891,60 @@ export interface ClickActionResult {
 export interface FillActionResult {
   ok: boolean;
   selector: string;
+  selectorUnique?: boolean;
   urlBefore: string;
   urlAfter: string;
   navigated: boolean;
   error?: string;
+}
+
+export type PageSequenceStep =
+  | { action: 'navigate'; url: string }
+  | { action: 'fill'; uid?: string; selector?: string; text: string; submit?: boolean }
+  | { action: 'click'; uid?: string; text?: string; selector?: string; label?: string }
+  | {
+      action: 'scroll';
+      direction?: 'down' | 'up';
+      times?: number;
+      selector?: string;
+      to_bottom?: boolean;
+    }
+  | { action: 'wait_selector'; selector: string; timeout_ms?: number }
+  | { action: 'wait_ms'; ms: number };
+
+export interface PageSequenceStepResult {
+  index: number;
+  action: PageSequenceStep['action'];
+  ok: boolean;
+  detail: string;
+  navigated?: boolean;
+  urlAfter?: string;
+  error?: string;
+}
+
+export interface PageSequenceResult {
+  ok: boolean;
+  completedSteps: number;
+  totalSteps: number;
+  stoppedEarly: boolean;
+  stopReason?: string;
+  urlAfter: string;
+  titleAfter: string;
+  navigatedAny: boolean;
+  stepResults: PageSequenceStepResult[];
+  recordedPreActions: PluginPreAction[];
+  snapshot?: InteractivePageSnapshot;
+}
+
+export interface PluginSelectorAuditResult {
+  audited: boolean;
+  reason?: string;
+  sanitizedPlugin: WebHarvesterPlugin;
+  itemCount: number;
+  visibleItemCount: number;
+  fieldHitRates: Record<string, string>;
+  fixedPreActions: number;
+  warnings: string[];
 }
 
 export interface RobotsAdvisoryResult {
@@ -1544,10 +1763,10 @@ export class BrowserEngine {
         try {
           const clone = el.cloneNode(true);
           clone.querySelectorAll('script, style, svg, noscript, iframe, path, template').forEach((n) => n.remove());
+          const keep = new Set(['class', 'id', 'href', 'src', 'title', 'alt', 'data-testid', 'rel', 'datetime']);
           const all = [clone, ...Array.from(clone.querySelectorAll('*'))];
           for (const node of all) {
             if (!(node instanceof Element)) continue;
-            const keep = new Set(['class', 'id', 'href', 'src', 'title', 'alt', 'data-testid', 'rel', 'datetime']);
             for (const attr of Array.from(node.attributes)) {
               if (!keep.has(attr.name.toLowerCase())) {
                 node.removeAttribute(attr.name);
@@ -1555,6 +1774,39 @@ export class BrowserEngine {
                 node.setAttribute(attr.name, attr.value.slice(0, 140) + '...');
               }
             }
+          }
+          // Compact DOM pruning (lossless for CSS selectors & text):
+          // 1) Remove empty non-void decorative nodes with zero text and no media/link descendants
+          // 2) Unwrap unnamed generic <div>/<span> wrappers that have no attributes and a single element child
+          const PRUNABLE_EMPTY = new Set(['div', 'span', 'i', 'b', 'em', 'strong', 'p', 'section', 'small']);
+          for (let pass = 0; pass < 3; pass++) {
+            let changed = false;
+            const desc = Array.from(clone.querySelectorAll('*')).reverse();
+            for (const node of desc) {
+              if (!node.parentNode) continue;
+              const tag = node.tagName.toLowerCase();
+              if (
+                PRUNABLE_EMPTY.has(tag) &&
+                !node.querySelector('img, a, time, input, video, audio') &&
+                !(node.textContent || '').replace(/[\\s\\u00A0\\u200B-\\u200D\\uFEFF]+/g, '')
+              ) {
+                node.remove();
+                changed = true;
+                continue;
+              }
+              if (
+                (tag === 'div' || tag === 'span') &&
+                node.attributes.length === 0 &&
+                node.children.length === 1 &&
+                Array.from(node.childNodes).every(
+                  (cn) => cn.nodeType === 1 || !(cn.textContent || '').trim()
+                )
+              ) {
+                node.replaceWith(node.children[0]);
+                changed = true;
+              }
+            }
+            if (!changed) break;
           }
           const html = clone.outerHTML.replace(/\\s+/g, ' ').trim();
           return html.length > maxLen ? html.slice(0, maxLen) + '...' : html;
@@ -4323,17 +4575,24 @@ export class BrowserEngine {
 
   /**
    * Chrome DevTools-grade interactive snapshot:
-   * tags up to 90 high-value visible interactive elements with data-wh-uid="e1".."e90"
-   * and returns interactiveElements, expandButtons, candidateLists, articleCandidate, obstacleSignals, and local todayDate.
+   * tags up to 75 high-value visible interactive elements with data-wh-uid="e1".."e75",
+   * verifies exact DOM node uniqueness for stable selectors (no hidden-copy collisions),
+   * and optionally scopes to viewport or a specific subtree rootSelector.
    */
-  async takeInteractiveSnapshot(): Promise<InteractivePageSnapshot> {
+  async takeInteractiveSnapshot(
+    options: InteractiveSnapshotOptions = {}
+  ): Promise<InteractivePageSnapshot> {
 
     const baseSnapshot = await this.inspectPage();
     const wc = this.getWebContents();
     const todayDate = formatLocalDateYMD(new Date());
+    const scopeMode =
+      options.scope === 'viewport' || options.scope === 'subtree' ? options.scope : 'full';
+    const rootSelectorRaw =
+      typeof options.rootSelector === 'string' ? options.rootSelector.trim() : '';
 
     const interactiveData = (await wc.executeJavaScript(
-      `(() => {
+      `((scopeMode, rootSel) => {
         const IGNORE_CLASS_RE = /^(active|selected|current|hover|focus|open|opened|closed|show|shown|hide|hidden|visible|disabled|loading|loaded|first|last|odd|even|clearfix|ng-|v-|__wh|js-|is-|has-)/i;
         const HASH_CLASS_RE = /(^css-[a-z0-9]{4,}$|^sc-[a-z0-9]{5,}$|^_[a-z0-9]{6,}$|[0-9a-f]{7,}|\\[|\\]|\\/|:)/i;
         const EXPAND_RE = /(展开全文|展开摘要|查看完整|显示全部|阅读全文|更多摘要|展开|show\\s*more|read\\s*more|view\\s*more|expand|unfold)/i;
@@ -4369,26 +4628,50 @@ export class BrowserEngine {
           return /^[a-zA-Z][a-zA-Z0-9_-]*$/.test(id);
         }
 
-        function buildSelector(el) {
+        function matchesUniquely(sel, targetEl) {
+          try {
+            const list = document.querySelectorAll(sel);
+            return list.length === 1 && list[0] === targetEl;
+          } catch {
+            return false;
+          }
+        }
+
+        function buildUniqueSelector(el) {
           const tag = el.tagName.toLowerCase();
           if (isStableId(el.id)) {
             const sel = '#' + cssEscape(el.id);
-            try { if (document.querySelectorAll(sel).length === 1) return sel; } catch {}
+            if (matchesUniquely(sel, el)) return { selector: sel, unique: true };
           }
           const testId = el.getAttribute('data-testid') || el.getAttribute('data-qa');
           if (testId) {
-            const sel = tag + '[data-testid="' + testId.replace(/"/g, '\\\\"') + '"]';
-            try { if (document.querySelectorAll(sel).length === 1) return sel; } catch {}
+            const attrName = el.getAttribute('data-testid') ? 'data-testid' : 'data-qa';
+            const sel = tag + '[' + attrName + '="' + testId.replace(/"/g, '\\\\"') + '"]';
+            if (matchesUniquely(sel, el)) return { selector: sel, unique: true };
+          }
+          const nameAttr = el.getAttribute('name');
+          if (nameAttr && nameAttr.length <= 40) {
+            const sel = tag + '[name="' + nameAttr.replace(/"/g, '\\\\"') + '"]';
+            if (matchesUniquely(sel, el)) return { selector: sel, unique: true };
+          }
+          const placeholder = el.getAttribute('placeholder');
+          if ((tag === 'input' || tag === 'textarea') && placeholder && placeholder.length <= 40) {
+            const sel = tag + '[placeholder="' + placeholder.replace(/"/g, '\\\\"') + '"]';
+            if (matchesUniquely(sel, el)) return { selector: sel, unique: true };
           }
           const aria = el.getAttribute('aria-label');
-          if (aria && aria.length <= 30) {
+          if (aria && aria.length <= 36) {
             const sel = tag + '[aria-label="' + aria.replace(/"/g, '\\\\"') + '"]';
-            try { if (document.querySelectorAll(sel).length === 1) return sel; } catch {}
+            if (matchesUniquely(sel, el)) return { selector: sel, unique: true };
+          }
+          if (tag === 'input' && el.getAttribute('type') === 'search') {
+            const sel = 'input[type="search"]';
+            if (matchesUniquely(sel, el)) return { selector: sel, unique: true };
           }
           const cls = stableClasses(el);
           if (cls.length > 0) {
             const sel = tag + '.' + cls.map(cssEscape).join('.');
-            try { if (document.querySelectorAll(sel).length === 1) return sel; } catch {}
+            if (matchesUniquely(sel, el)) return { selector: sel, unique: true };
           }
           const parts = [];
           let cur = el;
@@ -4399,16 +4682,30 @@ export class BrowserEngine {
             if (isStableId(cur.id)) {
               parts.unshift('#' + cssEscape(cur.id));
               const joined = parts.join(' > ');
-              try { if (document.querySelectorAll(joined).length === 1) return joined; } catch {}
+              if (matchesUniquely(joined, el)) return { selector: joined, unique: true };
             }
             const cCls = stableClasses(cur);
-            parts.unshift(cTag + (cCls.length ? '.' + cCls.map(cssEscape).join('.') : ''));
+            let seg = cTag + (cCls.length ? '.' + cCls.map(cssEscape).join('.') : '');
+            parts.unshift(seg);
             const candidate = parts.join(' > ');
-            try { if (document.querySelectorAll(candidate).length === 1) return candidate; } catch {}
+            if (matchesUniquely(candidate, el)) return { selector: candidate, unique: true };
+            // Try :nth-of-type disambiguation on current segment if parent exists
+            if (cur.parentElement) {
+              const sameTagSiblings = Array.from(cur.parentElement.children).filter((ch) => ch.tagName === cur.tagName);
+              if (sameTagSiblings.length > 1) {
+                const nthIdx = sameTagSiblings.indexOf(cur) + 1;
+                if (nthIdx > 0) {
+                  parts[0] = seg + ':nth-of-type(' + nthIdx + ')';
+                  const nthCandidate = parts.join(' > ');
+                  if (matchesUniquely(nthCandidate, el)) return { selector: nthCandidate, unique: true };
+                }
+              }
+            }
             cur = cur.parentElement;
             depth++;
           }
-          return parts.join(' > ') || tag;
+          const fallbackSel = parts.join(' > ') || tag;
+          return { selector: fallbackSel, unique: matchesUniquely(fallbackSel, el) };
         }
 
         function detectRegion(el) {
@@ -4420,15 +4717,39 @@ export class BrowserEngine {
           return 'main';
         }
 
-        // Clear stale uids
-        document.querySelectorAll('[data-wh-uid]').forEach((el) => el.removeAttribute('data-wh-uid'));
+        // Clear stale uids & selector metadata
+        document.querySelectorAll('[data-wh-uid]').forEach((el) => {
+          el.removeAttribute('data-wh-uid');
+          el.removeAttribute('data-wh-sel');
+          el.removeAttribute('data-wh-sel-unique');
+        });
+
+        let scopeRoot = document;
+        let scopeApplied = scopeMode;
+        let subtreeBodyText = '';
+        if (scopeMode === 'subtree' && rootSel) {
+          try {
+            const matchedRoot = document.querySelector(rootSel);
+            if (matchedRoot) {
+              scopeRoot = matchedRoot;
+              scopeApplied = 'subtree:' + rootSel;
+              subtreeBodyText = (matchedRoot.innerText || '').replace(/\\n{3,}/g, '\\n\\n').trim().slice(0, 3200);
+            } else {
+              scopeApplied = 'full (root_selector未命中: ' + rootSel + ')';
+            }
+          } catch {
+            scopeApplied = 'full (root_selector语法无效)';
+          }
+        }
 
         const rawNodes = Array.from(
-          document.querySelectorAll(
+          scopeRoot.querySelectorAll(
             'a[href], button, [role="button"], [role="tab"], [role="link"], [role="menuitem"], input:not([type="hidden"]), textarea, select, summary, [onclick], [class*="expand"], [class*="unfold"], [class*="toggle"]'
           )
         ).slice(0, 1600);
 
+        const vw = window.innerWidth || 1280;
+        const vh = window.innerHeight || 800;
         const scored = [];
         const seenEl = new Set();
 
@@ -4436,6 +4757,12 @@ export class BrowserEngine {
           if (seenEl.has(el)) continue;
           if (el.id && el.id.startsWith('__wh-')) continue;
           if (!isVisible(el)) continue;
+          const rect = el.getBoundingClientRect();
+          if (scopeMode === 'viewport') {
+            if (rect.bottom < -80 || rect.top > vh + 80 || rect.right < -40 || rect.left > vw + 40) {
+              continue;
+            }
+          }
           seenEl.add(el);
 
           const tag = el.tagName.toLowerCase();
@@ -4471,10 +4798,7 @@ export class BrowserEngine {
           if (tag === 'button' || role === 'button' || role === 'tab') priority += 40;
           if (region === 'footer') priority -= 25;
 
-          const rect = el.getBoundingClientRect();
-          // Prefer elements nearer top of page (navbars, tabs, search, summary expand buttons)
           if (rect.top >= 0 && rect.top <= 900) priority += 20;
-          // Short concise channel/tab labels are higher value than long article link titles
           if (tag === 'a' && text.length >= 2 && text.length <= 16) priority += 25;
           if (tag === 'a' && text.length > 26 && region === 'main') priority -= 15;
 
@@ -4510,8 +4834,10 @@ export class BrowserEngine {
           seenDedup.add(dedupKey);
 
           const uid = 'e' + uidCounter++;
+          const built = buildUniqueSelector(item.el);
           item.el.setAttribute('data-wh-uid', uid);
-          const selector = buildSelector(item.el);
+          item.el.setAttribute('data-wh-sel', built.selector);
+          item.el.setAttribute('data-wh-sel-unique', built.unique ? '1' : '0');
 
           interactiveElements.push({
             uid,
@@ -4519,7 +4845,8 @@ export class BrowserEngine {
             text: item.text,
             href: item.href,
             region: item.region,
-            selector,
+            selector: built.selector,
+            selectorUnique: built.unique,
             tagName: item.tagName,
             inputType: item.inputType,
           });
@@ -4528,24 +4855,28 @@ export class BrowserEngine {
             expandButtons.push({
               uid,
               text: item.text,
-              selector,
+              selector: built.selector,
             });
           }
         }
 
-        return { interactiveElements, expandButtons };
-      })()`,
+        return { interactiveElements, expandButtons, scopeApplied, subtreeBodyText };
+      })(${JSON.stringify(scopeMode)}, ${JSON.stringify(rootSelectorRaw)})`,
       true
     )) as {
       interactiveElements: InteractiveElementInfo[];
       expandButtons: Array<{ uid: string; text: string; selector: string }>;
+      scopeApplied?: string;
+      subtreeBodyText?: string;
     };
 
     return {
       ...baseSnapshot,
+      ...(interactiveData.subtreeBodyText ? { bodyTextSample: interactiveData.subtreeBodyText } : {}),
       todayDate,
       interactiveElements: interactiveData.interactiveElements || [],
       expandButtons: interactiveData.expandButtons || [],
+      scopeApplied: interactiveData.scopeApplied || scopeMode,
     };
   }
 
@@ -4622,16 +4953,37 @@ export class BrowserEngine {
 
           const tag = el.tagName.toLowerCase();
           const text = (el.innerText || el.getAttribute('aria-label') || el.getAttribute('title') || '').replace(/\\s+/g, ' ').trim().slice(0, 64);
+          const stampedSel = el.getAttribute('data-wh-sel') || '';
+          const stampedUnique = el.getAttribute('data-wh-sel-unique') === '1';
           const IGNORE_CLASS_RE = /^(active|selected|current|hover|focus|open|show|hide|__wh|is-|has-)/i;
           const HASH_CLASS_RE = /(^css-[a-z0-9]{4,}$|^sc-[a-z0-9]{5,}$|[0-9a-f]{7,}|\\[|\\]|\\/|:)/i;
           const classes = el.classList
             ? Array.from(el.classList).filter((c) => c && c.length <= 36 && !IGNORE_CLASS_RE.test(c) && !HASH_CLASS_RE.test(c)).slice(0, 2)
             : [];
-          const selector = el.id && /^[a-zA-Z][a-zA-Z0-9_-]{0,36}$/.test(el.id)
+          const fallbackSel = el.id && /^[a-zA-Z][a-zA-Z0-9_-]{0,36}$/.test(el.id)
             ? '#' + el.id
             : tag + (classes.length ? '.' + classes.join('.') : '');
+          const selector = stampedSel || fallbackSel;
+          let selectorUnique = stampedSel ? stampedUnique : false;
+          if (!stampedSel && selector) {
+            try {
+              const ms = document.querySelectorAll(selector);
+              selectorUnique = ms.length === 1 && ms[0] === el;
+            } catch {}
+          }
 
           el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+          const rectAfter = el.getBoundingClientRect();
+          try {
+            if (window.__cucAiVeilCtrl && typeof window.__cucAiVeilCtrl.moveCursor === 'function') {
+              window.__cucAiVeilCtrl.moveCursor(
+                rectAfter.left + rectAfter.width * 0.5,
+                rectAfter.top + rectAfter.height * 0.5,
+                text ? ('点击「' + text.slice(0, 12) + '」') : '正在点击控件',
+                true
+              );
+            }
+          } catch {}
           const prevOutline = el.style.outline;
           const prevOutlineOffset = el.style.outlineOffset;
           el.style.outline = '2px solid #0064FA';
@@ -4644,16 +4996,17 @@ export class BrowserEngine {
           }, 380);
 
           el.click();
-          return { ok: true, clickedText: text, selector };
+          return { ok: true, clickedText: text, selector, selectorUnique };
         })()`,
         true
-      )) as { ok: boolean; clickedText?: string; selector?: string; error?: string };
+      )) as { ok: boolean; clickedText?: string; selector?: string; selectorUnique?: boolean; error?: string };
 
       if (!clickInfo.ok) {
         return {
           ok: false,
           clickedText: '',
           selector: '',
+          selectorUnique: false,
           urlBefore,
           urlAfter: urlBefore,
           navigated: false,
@@ -4667,6 +5020,7 @@ export class BrowserEngine {
         ok: true,
         clickedText: clickInfo.clickedText || '',
         selector: clickInfo.selector || '',
+        selectorUnique: Boolean(clickInfo.selectorUnique),
         urlBefore,
         ...settled,
       };
@@ -4750,6 +5104,18 @@ export class BrowserEngine {
           }
 
           chosen.scrollIntoView({ behavior: 'smooth', block: 'center' });
+          const rectChosen = chosen.getBoundingClientRect();
+          try {
+            if (window.__cucAiVeilCtrl && typeof window.__cucAiVeilCtrl.moveCursor === 'function') {
+              const lbl = getLabel(chosen).slice(0, 12);
+              window.__cucAiVeilCtrl.moveCursor(
+                rectChosen.left + rectChosen.width * 0.5,
+                rectChosen.top + rectChosen.height * 0.5,
+                lbl ? ('点击「' + lbl + '」') : '正在点击控件',
+                true
+              );
+            }
+          } catch {}
           const prevOutline = chosen.style.outline;
           chosen.style.outline = '2px solid #0064FA';
           setTimeout(() => { try { chosen.style.outline = prevOutline; } catch {} }, 350);
@@ -4981,6 +5347,17 @@ export class BrowserEngine {
           const el = document.querySelector('[data-wh-uid=' + ${uidJson} + ']');
           if (!el) return { ok: false, error: '未找到对应 uid 输入框' };
           el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+          const rectFill = el.getBoundingClientRect();
+          try {
+            if (window.__cucAiVeilCtrl && typeof window.__cucAiVeilCtrl.moveCursor === 'function') {
+              window.__cucAiVeilCtrl.moveCursor(
+                rectFill.left + rectFill.width * 0.5,
+                rectFill.top + rectFill.height * 0.5,
+                '输入「' + String(${textJson}).slice(0, 12) + '」',
+                true
+              );
+            }
+          } catch {}
           el.focus();
           const proto = el.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
           const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
@@ -5001,16 +5378,42 @@ export class BrowserEngine {
           }
 
           const tag = el.tagName.toLowerCase();
-          const selector = el.id ? '#' + el.id : tag + (el.getAttribute('name') ? '[name="' + el.getAttribute('name') + '"]' : '');
-          return { ok: true, selector };
+          const stampedSel = el.getAttribute('data-wh-sel') || '';
+          const stampedUnique = el.getAttribute('data-wh-sel-unique') === '1';
+          let selector = stampedSel;
+          let selectorUnique = stampedSel ? stampedUnique : false;
+          if (!selector) {
+            const candidates = [];
+            if (el.id && /^[a-zA-Z][a-zA-Z0-9_-]{0,38}$/.test(el.id)) candidates.push('#' + el.id);
+            const nm = el.getAttribute('name');
+            if (nm) candidates.push(tag + '[name="' + nm.replace(/"/g, '\\\\"') + '"]');
+            const ph = el.getAttribute('placeholder');
+            if (ph && ph.length <= 40) candidates.push(tag + '[placeholder="' + ph.replace(/"/g, '\\\\"') + '"]');
+            const aria = el.getAttribute('aria-label');
+            if (aria && aria.length <= 36) candidates.push(tag + '[aria-label="' + aria.replace(/"/g, '\\\\"') + '"]');
+            if (tag === 'input' && el.getAttribute('type') === 'search') candidates.push('input[type="search"]');
+            for (const cand of candidates) {
+              try {
+                const ms = document.querySelectorAll(cand);
+                if (ms.length === 1 && ms[0] === el) {
+                  selector = cand;
+                  selectorUnique = true;
+                  break;
+                }
+              } catch {}
+            }
+            if (!selector) selector = candidates[0] || tag;
+          }
+          return { ok: true, selector, selectorUnique };
         })()`,
         true
-      )) as { ok: boolean; selector?: string; error?: string };
+      )) as { ok: boolean; selector?: string; selectorUnique?: boolean; error?: string };
 
       if (!fillInfo.ok) {
         return {
           ok: false,
           selector: '',
+          selectorUnique: false,
           urlBefore,
           urlAfter: urlBefore,
           navigated: false,
@@ -5022,6 +5425,7 @@ export class BrowserEngine {
       return {
         ok: true,
         selector: fillInfo.selector || '',
+        selectorUnique: Boolean(fillInfo.selectorUnique),
         urlBefore,
         urlAfter: settled.urlAfter,
         navigated: settled.navigated,
@@ -5590,10 +5994,10 @@ export class BrowserEngine {
             try {
               const clone = el.cloneNode(true);
               clone.querySelectorAll('script, style, svg, noscript, iframe, path, template').forEach((n) => n.remove());
+              const keep = new Set(['class', 'id', 'href', 'src', 'title', 'alt', 'data-testid', 'rel', 'datetime']);
               const all = [clone, ...Array.from(clone.querySelectorAll('*'))];
               for (const node of all) {
                 if (!(node instanceof Element)) continue;
-                const keep = new Set(['class', 'id', 'href', 'src', 'title', 'alt', 'data-testid', 'rel', 'datetime']);
                 for (const attr of Array.from(node.attributes)) {
                   if (!keep.has(attr.name.toLowerCase())) {
                     node.removeAttribute(attr.name);
@@ -5601,6 +6005,36 @@ export class BrowserEngine {
                     node.setAttribute(attr.name, attr.value.slice(0, 140) + '...');
                   }
                 }
+              }
+              const PRUNABLE_EMPTY = new Set(['div', 'span', 'i', 'b', 'em', 'strong', 'p', 'section', 'small']);
+              for (let pass = 0; pass < 3; pass++) {
+                let changed = false;
+                const desc = Array.from(clone.querySelectorAll('*')).reverse();
+                for (const node of desc) {
+                  if (!node.parentNode) continue;
+                  const tag = node.tagName.toLowerCase();
+                  if (
+                    PRUNABLE_EMPTY.has(tag) &&
+                    !node.querySelector('img, a, time, input, video, audio') &&
+                    !(node.textContent || '').replace(/[\\s\\u00A0\\u200B-\\u200D\\uFEFF]+/g, '')
+                  ) {
+                    node.remove();
+                    changed = true;
+                    continue;
+                  }
+                  if (
+                    (tag === 'div' || tag === 'span') &&
+                    node.attributes.length === 0 &&
+                    node.children.length === 1 &&
+                    Array.from(node.childNodes).every(
+                      (cn) => cn.nodeType === 1 || !(cn.textContent || '').trim()
+                    )
+                  ) {
+                    node.replaceWith(node.children[0]);
+                    changed = true;
+                  }
+                }
+                if (!changed) break;
               }
               const html = clone.outerHTML.replace(/\\s+/g, ' ').trim();
               return html.length > maxLen ? html.slice(0, maxLen) + '...' : html;
@@ -5908,6 +6342,525 @@ export class BrowserEngine {
       )
       .catch(() => {});
     await this.syncAiVeilTempHidden();
+  }
+
+  /**
+   * Wait until at least one visible node matching `selector` appears in the DOM.
+   */
+  async waitForSelector(
+    selector: string,
+    timeoutMs = 6000
+  ): Promise<{ ok: boolean; matchedCount: number; waitedMs: number }> {
+    const wc = this.getWebContents();
+    const sel = String(selector || '').trim();
+    if (!sel) return { ok: false, matchedCount: 0, waitedMs: 0 };
+    const started = Date.now();
+    const deadline = started + Math.min(15_000, Math.max(400, timeoutMs));
+    const selJson = JSON.stringify(sel);
+    while (Date.now() < deadline) {
+      const count = Number(
+        await wc
+          .executeJavaScript(
+            `(() => {
+              try {
+                const nodes = Array.from(document.querySelectorAll(${selJson}));
+                let vis = 0;
+                for (const n of nodes) {
+                  const st = window.getComputedStyle(n);
+                  const r = n.getBoundingClientRect();
+                  if (st && st.display !== 'none' && st.visibility !== 'hidden' && r.width > 0 && r.height > 0) vis++;
+                }
+                return vis > 0 ? vis : nodes.length;
+              } catch {
+                return 0;
+              }
+            })()`,
+            true
+          )
+          .catch(() => 0)
+      );
+      if (count > 0) {
+        return { ok: true, matchedCount: count, waitedMs: Date.now() - started };
+      }
+      await sleep(220);
+    }
+    return { ok: false, matchedCount: 0, waitedMs: Date.now() - started };
+  }
+
+  /**
+   * Fill an input directly by CSS selector (used inside batched page sequences when no prior uid exists).
+   */
+  async fillBySelector(selector: string, text: string, submit = true): Promise<FillActionResult> {
+    const wc = this.getWebContents();
+    const urlBefore = wc.getURL() || '';
+    const selJson = JSON.stringify(selector);
+    const textJson = JSON.stringify(text);
+    const submitFlag = Boolean(submit);
+
+    let onNav: (() => void) | null = null;
+    const navPromise = new Promise<boolean>((resolve) => {
+      onNav = () => resolve(true);
+      wc.once('did-navigate', onNav);
+      wc.once('did-navigate-in-page', onNav);
+    });
+
+    try {
+      const fillInfo = (await wc.executeJavaScript(
+        `(() => {
+          let matches = [];
+          try { matches = Array.from(document.querySelectorAll(${selJson})); } catch {}
+          const isVisible = (n) => {
+            if (!n) return false;
+            const st = window.getComputedStyle(n);
+            const r = n.getBoundingClientRect();
+            return st && st.display !== 'none' && st.visibility !== 'hidden' && r.width >= 6 && r.height >= 6;
+          };
+          const el = matches.find(isVisible) || matches[0];
+          if (!el) return { ok: false, error: '未找到匹配选择器的输入框: ' + ${selJson} };
+          el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+          const rectFill = el.getBoundingClientRect();
+          try {
+            if (window.__cucAiVeilCtrl && typeof window.__cucAiVeilCtrl.moveCursor === 'function') {
+              window.__cucAiVeilCtrl.moveCursor(
+                rectFill.left + rectFill.width * 0.5,
+                rectFill.top + rectFill.height * 0.5,
+                '输入「' + String(${textJson}).slice(0, 12) + '」',
+                true
+              );
+            }
+          } catch {}
+          el.focus();
+          const proto = el.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+          const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
+          if (setter) setter.call(el, ${textJson});
+          else el.value = ${textJson};
+          el.dispatchEvent(new Event('input', { bubbles: true }));
+          el.dispatchEvent(new Event('change', { bubbles: true }));
+          if (${submitFlag}) {
+            el.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', keyCode: 13, bubbles: true }));
+            el.dispatchEvent(new KeyboardEvent('keypress', { key: 'Enter', code: 'Enter', keyCode: 13, bubbles: true }));
+            el.dispatchEvent(new KeyboardEvent('keyup', { key: 'Enter', code: 'Enter', keyCode: 13, bubbles: true }));
+            if (el.form && typeof el.form.requestSubmit === 'function') el.form.requestSubmit();
+            else if (el.form && typeof el.form.submit === 'function') el.form.submit();
+          }
+          return { ok: true, selector: ${selJson}, selectorUnique: matches.length === 1 && matches[0] === el };
+        })()`,
+        true
+      )) as { ok: boolean; selector?: string; selectorUnique?: boolean; error?: string };
+
+      if (!fillInfo.ok) {
+        return {
+          ok: false,
+          selector,
+          selectorUnique: false,
+          urlBefore,
+          urlAfter: urlBefore,
+          navigated: false,
+          error: fillInfo.error || '输入失败',
+        };
+      }
+      const settled = await this.waitAfterInteractiveAction(wc, urlBefore, navPromise);
+      return {
+        ok: true,
+        selector: fillInfo.selector || selector,
+        selectorUnique: Boolean(fillInfo.selectorUnique),
+        urlBefore,
+        urlAfter: settled.urlAfter,
+        navigated: settled.navigated,
+      };
+    } finally {
+      if (onNav) {
+        wc.removeListener('did-navigate', onNav);
+        wc.removeListener('did-navigate-in-page', onNav);
+      }
+    }
+  }
+
+  /**
+   * Controlled multi-step page action chain (inspired by ego-browser batch rounds):
+   * executes up to 6 atomic browser steps in a single LLM turn, automatically stops on failure
+   * or stale-uid after navigation, records verified PluginPreActions, and returns a fresh snapshot.
+   */
+  async runPageSequence(
+    rawSteps: PageSequenceStep[],
+    options: {
+      returnSnapshot?: boolean;
+      snapshotOptions?: InteractiveSnapshotOptions;
+      recordPreActions?: boolean;
+    } = {}
+  ): Promise<PageSequenceResult> {
+    const steps = Array.isArray(rawSteps) ? rawSteps.slice(0, 6) : [];
+    const recordFlag = options.recordPreActions !== false;
+    const stepResults: PageSequenceStepResult[] = [];
+    const recordedPreActions: PluginPreAction[] = [];
+    let navigatedAny = false;
+    let uidsStale = false;
+    let stoppedEarly = false;
+    let stopReason: string | undefined;
+
+    for (let i = 0; i < steps.length; i += 1) {
+      const step = steps[i];
+      if (!step || typeof step !== 'object') continue;
+
+      if (
+        uidsStale &&
+        ((step.action === 'click' && step.uid && !step.text && !step.selector) ||
+          (step.action === 'fill' && step.uid && !step.selector))
+      ) {
+        stoppedEarly = true;
+        stopReason = '前序步骤已触发页面跳转，旧页面 uid 已失效；已提前停止并返回最新页面快照供下一步使用。';
+        stepResults.push({
+          index: i,
+          action: step.action,
+          ok: false,
+          detail: '跳过（页面已跳转，旧 uid 失效）',
+          error: stopReason,
+        });
+        break;
+      }
+
+      try {
+        if (step.action === 'navigate') {
+          const targetUrl = String(step.url || '').trim();
+          await this.navigate(targetUrl);
+          const landedUrl = this.getCurrentUrl() || targetUrl;
+          const landedTitle = this.getCurrentTitle();
+          navigatedAny = true;
+          uidsStale = true;
+          stepResults.push({
+            index: i,
+            action: 'navigate',
+            ok: true,
+            detail: `已打开 ${landedTitle || landedUrl}`,
+            navigated: true,
+            urlAfter: landedUrl,
+          });
+        } else if (step.action === 'fill') {
+          const val = String(step.text || '');
+          const submit = step.submit !== false;
+          const res = step.uid
+            ? await this.fillByUid(step.uid, val, submit)
+            : step.selector
+              ? await this.fillBySelector(step.selector, val, submit)
+              : {
+                  ok: false,
+                  selector: '',
+                  selectorUnique: false,
+                  urlBefore: this.getCurrentUrl(),
+                  urlAfter: this.getCurrentUrl(),
+                  navigated: false,
+                  error: 'fill 步骤必须提供 uid 或 selector',
+                };
+          if (res.ok) {
+            if (res.navigated) {
+              navigatedAny = true;
+              uidsStale = true;
+            }
+            if (recordFlag && res.selector && res.selectorUnique !== false) {
+              recordedPreActions.push({
+                type: 'type',
+                selector: res.selector,
+                text: val,
+                submit,
+                ms: submit ? 1500 : 500,
+                optional: true,
+              });
+            }
+            stepResults.push({
+              index: i,
+              action: 'fill',
+              ok: true,
+              detail: `已输入「${val.slice(0, 24)}」${submit ? '并提交' : ''}`,
+              navigated: res.navigated,
+              urlAfter: res.urlAfter,
+            });
+          } else {
+            stoppedEarly = true;
+            stopReason = res.error || '输入失败';
+            stepResults.push({
+              index: i,
+              action: 'fill',
+              ok: false,
+              detail: stopReason,
+              error: stopReason,
+            });
+            break;
+          }
+        } else if (step.action === 'click') {
+          const res = step.uid
+            ? await this.clickByUid(step.uid)
+            : await this.clickByText(String(step.text || step.label || ''), step.selector);
+          if (res.ok) {
+            if (res.navigated) {
+              navigatedAny = true;
+              uidsStale = true;
+            }
+            const btnText = res.clickedText || step.text || step.label || '';
+            if (recordFlag && (btnText || (res.selector && res.selectorUnique))) {
+              recordedPreActions.push({
+                type: 'click_text',
+                text: btnText || undefined,
+                // Only store CSS selector when provably unique (prevents colliding with hidden/sibling tabs)
+                selector: res.selector && res.selectorUnique ? res.selector : undefined,
+                optional: true,
+              });
+            }
+            stepResults.push({
+              index: i,
+              action: 'click',
+              ok: true,
+              detail: `已点击「${btnText.slice(0, 28) || step.uid || step.selector}」`,
+              navigated: res.navigated,
+              urlAfter: res.urlAfter,
+            });
+          } else {
+            stoppedEarly = true;
+            stopReason = res.error || '点击未命中';
+            stepResults.push({
+              index: i,
+              action: 'click',
+              ok: false,
+              detail: stopReason,
+              error: stopReason,
+            });
+            break;
+          }
+        } else if (step.action === 'scroll') {
+          const dir = step.direction === 'up' ? 'up' : 'down';
+          const times = typeof step.times === 'number' ? Math.min(6, Math.max(1, step.times)) : 2;
+          const pos = await this.scrollPage(dir, times, step.selector, Boolean(step.to_bottom));
+          stepResults.push({
+            index: i,
+            action: 'scroll',
+            ok: true,
+            detail: `已${step.to_bottom ? '滚到底部' : dir === 'up' ? '向上滚动' : '向下滚动'} (${pos.scrollY}/${pos.scrollHeight})`,
+          });
+        } else if (step.action === 'wait_selector') {
+          const w = await this.waitForSelector(step.selector, step.timeout_ms ?? 5000);
+          stepResults.push({
+            index: i,
+            action: 'wait_selector',
+            ok: w.ok,
+            detail: w.ok
+              ? `元素已就绪 (${w.matchedCount} 处, ${w.waitedMs}ms)`
+              : `等待超时 (${step.selector})`,
+            ...(w.ok ? {} : { error: `等待超时: ${step.selector}` }),
+          });
+          if (!w.ok) {
+            stoppedEarly = true;
+            stopReason = `等待元素超时: ${step.selector}`;
+            break;
+          }
+        } else if (step.action === 'wait_ms') {
+          const ms = Math.min(6000, Math.max(150, Number(step.ms) || 800));
+          await sleep(ms);
+          stepResults.push({
+            index: i,
+            action: 'wait_ms',
+            ok: true,
+            detail: `等待 ${ms}ms`,
+          });
+        }
+      } catch (err) {
+        stoppedEarly = true;
+        stopReason = err instanceof Error ? err.message : String(err);
+        stepResults.push({
+          index: i,
+          action: step.action,
+          ok: false,
+          detail: stopReason,
+          error: stopReason,
+        });
+        break;
+      }
+    }
+
+    const completedSteps = stepResults.filter((r) => r.ok).length;
+    const snapshot =
+      options.returnSnapshot !== false
+        ? await this.takeInteractiveSnapshot(options.snapshotOptions)
+        : undefined;
+
+    return {
+      ok: !stoppedEarly && completedSteps === steps.length,
+      completedSteps,
+      totalSteps: steps.length,
+      stoppedEarly,
+      stopReason,
+      urlAfter: snapshot?.url || this.getCurrentUrl(),
+      titleAfter: snapshot?.title || this.getCurrentTitle(),
+      navigatedAny,
+      stepResults,
+      recordedPreActions,
+      snapshot,
+    };
+  }
+
+  /**
+   * Live DOM selector uniqueness & accuracy audit for 0-Token plugin distillation.
+   * Inspired by ego-browser's stable locator discipline:
+   * - Verifies itemSelector matches visible items on the current page (same site only)
+   * - Verifies field extraction hit rates inside matched items
+   * - Detects ambiguous / hidden-duplicate preAction selectors and downgrades unsafe CSS selectors
+   *   on click_text actions so replay never clicks a hidden mobile drawer copy!
+   */
+  async auditPluginSelectors(plugin: WebHarvesterPlugin): Promise<PluginSelectorAuditResult> {
+    const cloned: WebHarvesterPlugin = JSON.parse(JSON.stringify(plugin)) as WebHarvesterPlugin;
+    const currentUrl = this.getCurrentUrl();
+    if (!currentUrl || !plugin.defaultUrl || !isSameSiteUrl(currentUrl, plugin.defaultUrl)) {
+      return {
+        audited: false,
+        reason: '当前浏览器不在插件目标站点，跳过实时 DOM 唯一性校验',
+        sanitizedPlugin: cloned,
+        itemCount: 0,
+        visibleItemCount: 0,
+        fieldHitRates: {},
+        fixedPreActions: 0,
+        warnings: [],
+      };
+    }
+
+    try {
+      const wc = this.getWebContents();
+      const payload = {
+        pageType: cloned.extract.pageType,
+        itemSelector: cloned.extract.itemSelector || '',
+        fields: (cloned.extract.fields || []).map((f) => ({
+          key: f.key,
+          selector: f.selector || '',
+          attr: f.attr || 'text',
+        })),
+        preActions: (cloned.preActions || []).map((a) => ({
+          type: a.type,
+          selector: a.selector || '',
+          text: a.text || '',
+        })),
+      };
+
+      const raw = (await wc.executeJavaScript(
+        `((cfg) => {
+          function isVisible(el) {
+            if (!el || !(el instanceof Element)) return false;
+            const st = window.getComputedStyle(el);
+            if (!st || st.display === 'none' || st.visibility === 'hidden' || parseFloat(st.opacity || '1') === 0) return false;
+            const r = el.getBoundingClientRect();
+            return r.width > 0 && r.height > 0;
+          }
+
+          let itemCount = 0;
+          let visibleItemCount = 0;
+          const fieldHitRates = {};
+          const warnings = [];
+
+          if (cfg.pageType === 'list' && cfg.itemSelector) {
+            try {
+              const items = Array.from(document.querySelectorAll(cfg.itemSelector));
+              itemCount = items.length;
+              const visItems = items.filter(isVisible);
+              visibleItemCount = visItems.length;
+              const sample = (visItems.length > 0 ? visItems : items).slice(0, 6);
+              if (sample.length === 0) {
+                warnings.push('列表选择器当前页未命中元素: ' + cfg.itemSelector);
+              } else {
+                for (const f of cfg.fields) {
+                  let hits = 0;
+                  for (const it of sample) {
+                    let target = it;
+                    if (f.selector && f.selector !== ':scope' && f.selector !== '.') {
+                      try { target = it.querySelector(f.selector); } catch { target = null; }
+                    }
+                    if (!target) continue;
+                    const v = f.attr === 'href'
+                      ? (target.getAttribute('href') || target.href || '')
+                      : f.attr === 'src'
+                        ? (target.getAttribute('src') || target.src || '')
+                        : (target.innerText || target.textContent || '').trim();
+                    if (v) hits++;
+                  }
+                  fieldHitRates[f.key] = hits + '/' + sample.length;
+                  if (hits === 0) {
+                    warnings.push('字段「' + f.key + '」当前样本命中 0/' + sample.length + ' (' + (f.selector || ':scope') + ')');
+                  }
+                }
+              }
+            } catch {
+              warnings.push('列表选择器语法无效: ' + cfg.itemSelector);
+            }
+          }
+
+          const preActionIssues = [];
+          cfg.preActions.forEach((act, idx) => {
+            if (!act.selector) return;
+            if (act.type === 'wait_selector') return;
+            try {
+              const all = Array.from(document.querySelectorAll(act.selector));
+              const vis = all.filter(isVisible);
+              if (all.length > 1) {
+                preActionIssues.push({ idx, kind: 'ambiguous', total: all.length, visible: vis.length });
+              } else if (all.length === 1 && vis.length === 0) {
+                preActionIssues.push({ idx, kind: 'hidden_only', total: 1, visible: 0 });
+              }
+            } catch {
+              preActionIssues.push({ idx, kind: 'invalid', total: 0, visible: 0 });
+            }
+          });
+
+          return { itemCount, visibleItemCount, fieldHitRates, warnings, preActionIssues };
+        })(${JSON.stringify(payload)})`,
+        true
+      )) as {
+        itemCount: number;
+        visibleItemCount: number;
+        fieldHitRates: Record<string, string>;
+        warnings: string[];
+        preActionIssues: Array<{ idx: number; kind: string; total: number; visible: number }>;
+      };
+
+      let fixedPreActions = 0;
+      const warnings = [...(raw.warnings || [])];
+      if (Array.isArray(cloned.preActions) && Array.isArray(raw.preActionIssues)) {
+        for (const issue of raw.preActionIssues) {
+          const act = cloned.preActions[issue.idx];
+          if (!act) continue;
+          if (act.type === 'click_text' && act.text && act.selector) {
+            // Drop ambiguous/hidden CSS selector so replay safely matches the visible button by text
+            delete act.selector;
+            fixedPreActions += 1;
+            warnings.push(
+              `已清理不唯一前置点击选择器（命中 ${issue.total} 处），保留按按钮文本「${act.text}」精准匹配`
+            );
+          } else if (issue.kind === 'invalid') {
+            delete act.selector;
+            fixedPreActions += 1;
+          } else if (issue.kind === 'ambiguous') {
+            warnings.push(
+              `前置动作 ${act.type} 选择器「${act.selector}」在当前页命中 ${issue.total} 处（可见 ${issue.visible} 处）`
+            );
+          }
+        }
+      }
+
+      return {
+        audited: true,
+        sanitizedPlugin: cloned,
+        itemCount: raw.itemCount || 0,
+        visibleItemCount: raw.visibleItemCount || 0,
+        fieldHitRates: raw.fieldHitRates || {},
+        fixedPreActions,
+        warnings,
+      };
+    } catch (err) {
+      return {
+        audited: false,
+        reason: err instanceof Error ? err.message : String(err),
+        sanitizedPlugin: cloned,
+        itemCount: 0,
+        visibleItemCount: 0,
+        fieldHitRates: {},
+        fixedPreActions: 0,
+        warnings: [],
+      };
+    }
   }
 
   private async handleRegionCaptured(regionContext: RegionDomContext): Promise<void> {

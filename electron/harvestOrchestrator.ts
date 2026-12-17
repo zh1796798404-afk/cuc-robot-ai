@@ -1160,6 +1160,10 @@ export class HarvestOrchestrator {
       );
     }
 
+    // Audit healed plugin selectors against the live DOM (drops colliding/hidden preAction selectors)
+    const auditedHeal = await this.browserEngine.auditPluginSelectors(verifiedPlugin);
+    verifiedPlugin = auditedHeal.sanitizedPlugin;
+
     // ONLY persist & bump version AFTER dry-run verification confirms >= 1 valid non-empty item!
     localStore.savePlugin(verifiedPlugin);
     this.pushStep(
