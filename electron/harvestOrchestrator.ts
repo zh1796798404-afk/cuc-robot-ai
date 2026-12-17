@@ -33,7 +33,12 @@ import {
   normalizeRowDateColumns,
   pickHigherPrecisionDate,
 } from '@shared/dateNormalizer';
-import { BrowserEngine, normalizeTargetUrl, type AiVeilStage } from './browserEngine';
+import {
+  BrowserEngine,
+  normalizeTargetUrl,
+  type AiVeilMode,
+  type AiVeilStage,
+} from './browserEngine';
 import { applyRowFilters } from './rowFilter';
 import {
   benchmarkPluginTier,
@@ -374,10 +379,17 @@ export class HarvestOrchestrator {
     }
   }
 
-  private setVeil(stage: AiVeilStage, label?: string, progress?: string): void {
+  private setVeil(
+    stage: AiVeilStage,
+    label?: string,
+    progress?: string,
+    modeOverride?: AiVeilMode
+  ): void {
     const fn = this.browserEngine.setAiVeilState;
     if (typeof fn === 'function') {
-      void fn.call(this.browserEngine, stage, label, progress).catch(() => {});
+      const resolvedMode: AiVeilMode =
+        modeOverride ?? (this.state?.mode === 'plugin' ? 'plugin' : 'ai');
+      void fn.call(this.browserEngine, stage, label, progress, resolvedMode).catch(() => {});
     }
   }
 
@@ -775,7 +787,12 @@ export class HarvestOrchestrator {
 
     this.state = initialState;
     this.emitState();
-    this.setVeil('detail', '抓取文章正文', `0 / ${Math.min(maxItems, sourceRows.length)}`);
+    this.setVeil(
+      'detail',
+      '抓取文章正文',
+      `0 / ${Math.min(maxItems, sourceRows.length)}`,
+      canUseAiForFirst ? 'ai' : 'plugin'
+    );
 
     void this.runStandaloneDetailEnrichWorkflow(
       runId,
@@ -899,7 +916,7 @@ export class HarvestOrchestrator {
 
     this.state = initialState;
     this.emitState();
-    this.setVeil('observe', 'AI 自愈诊断', plugin.name.slice(0, 14));
+    this.setVeil('observe', 'AI 自愈诊断', plugin.name.slice(0, 14), 'ai');
 
     void this.runHealAndRetryWorkflow(runId, plugin, targetUrl, maxPages).catch((err) =>
       this.failRun(runId, err)
@@ -2313,7 +2330,7 @@ export class HarvestOrchestrator {
           progressDone++;
           this.state.detailProgress = { current: progressDone, total: totalTargets };
           this.emitState();
-          this.setVeil('detail', '抓取文章正文', `${progressDone} / ${totalTargets}`);
+          this.setVeil('detail', '抓取文章正文', `${progressDone} / ${totalTargets}`, 'plugin');
           onProgress?.(progressDone, totalTargets, this.state.rows[item.rowIndex]?.title);
           try {
             await this.browserEngine.navigate(item.detailUrl, 20_000);
@@ -2388,7 +2405,7 @@ export class HarvestOrchestrator {
         progressDone++;
         this.state.detailProgress = { current: progressDone, total: totalTargets };
         this.emitState();
-        this.setVeil('detail', '抓取文章正文', `${progressDone} / ${totalTargets}`);
+        this.setVeil('detail', '抓取文章正文', `${progressDone} / ${totalTargets}`, 'plugin');
         onProgress?.(progressDone, totalTargets, this.state.rows[r.item.rowIndex]?.title);
 
         if (r.ok) {
@@ -2596,7 +2613,12 @@ export class HarvestOrchestrator {
     }
 
     this.state.detailProgress = { current: 0, total: targets.length };
-    this.setVeil('detail', '抓取文章正文', `0 / ${targets.length}`);
+    this.setVeil(
+      'detail',
+      '抓取文章正文',
+      `0 / ${targets.length}`,
+      allowAiForFirstItem && !activeExtract.contentSelector ? 'ai' : 'plugin'
+    );
 
     // Tier L1 ultra-fast detail batch path (disabled when comments require JS hydration/scrolling)
     const shouldTryL1Detail =
@@ -2669,7 +2691,12 @@ export class HarvestOrchestrator {
 
       const { rowIndex, detailUrl } = targets[idx];
       this.state.detailProgress = { current: idx + 1, total: targets.length };
-      this.setVeil('detail', '抓取文章正文', `${idx + 1} / ${targets.length}`);
+      this.setVeil(
+        'detail',
+        '抓取文章正文',
+        `${idx + 1} / ${targets.length}`,
+        idx === 0 && allowAiForFirstItem && !activeExtract.contentSelector ? 'ai' : 'plugin'
+      );
       this.pushStep(
         runId,
         'info',
@@ -3369,7 +3396,7 @@ export class HarvestOrchestrator {
     }
 
     this.state.detailProgress = { current: 0, total: targets.length };
-    this.setVeil('detail', '抓取文章正文', `0 / ${targets.length}`);
+    this.setVeil('detail', '抓取文章正文', `0 / ${targets.length}`, 'plugin');
     this.emitState();
 
     let completedCount = 0;
@@ -3579,7 +3606,7 @@ export class HarvestOrchestrator {
         const progressNum = idx + 2;
         this.state.detailProgress = { current: progressNum, total: targets.length };
         this.emitState();
-        this.setVeil('detail', '抓取文章正文', `${progressNum} / ${targets.length}`);
+        this.setVeil('detail', '抓取文章正文', `${progressNum} / ${targets.length}`, 'plugin');
         onProgress?.(progressNum, targets.length, this.state.rows[rowIndex]?.title);
 
         try {

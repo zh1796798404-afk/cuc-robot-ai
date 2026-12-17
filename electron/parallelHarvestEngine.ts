@@ -43,6 +43,7 @@ import {
   BrowserEngine,
   formatLocalDateYMD,
   normalizeTargetUrl,
+  type AiVeilMode,
   type AiVeilStage,
   type InteractiveSnapshotOptions,
   type PageSequenceStep,
@@ -413,7 +414,7 @@ interface WorkerTabDriver {
     rule?: PluginDetailRule['extract'],
     opts?: { preActions?: PluginPreAction[]; wantSummary?: boolean; wantComments?: boolean }
   ) => Promise<Awaited<ReturnType<BrowserEngine['extractDetailArticle']>>>;
-  setAiVeilState: (stage: AiVeilStage, label?: string, progress?: string) => void;
+  setAiVeilState: (stage: AiVeilStage, label?: string, progress?: string, mode?: AiVeilMode) => void;
 }
 
 function createBrowserEngineTabDriver(engine: BrowserEngine): WorkerTabDriver {
@@ -437,9 +438,9 @@ function createBrowserEngineTabDriver(engine: BrowserEngine): WorkerTabDriver {
     executePluginExtract: (rule) => engine.executePluginExtract(rule),
     executePaginationStep: (pag, prevCount) => engine.executePaginationStep(pag, prevCount),
     extractDetailArticle: (rule, opts) => engine.extractDetailArticle(rule, opts),
-    setAiVeilState: (stage, label, progress) => {
+    setAiVeilState: (stage, label, progress, mode) => {
       if (typeof engine.setAiVeilState === 'function') {
-        void engine.setAiVeilState(stage, label, progress).catch(() => {});
+        void engine.setAiVeilState(stage, label, progress, mode).catch(() => {});
       }
     },
   };
@@ -1575,7 +1576,7 @@ async function runWorkerAiAgentLoop(params: {
                 const row = rows[i];
                 const dUrl = normalizeTargetUrl(row[linkKey] || '');
                 if (!dUrl) continue;
-                driver.setAiVeilState('detail', '抓取文章正文', `${i + 1} / ${limit}`);
+                driver.setAiVeilState('detail', '抓取文章正文', `${i + 1} / ${limit}`, 'plugin');
                 updateStage(`批量抓取详情 ${i + 1}/${limit}...`, {
                   rowCount: rows.length,
                   detailCount: doneCnt,
@@ -1978,11 +1979,12 @@ export async function runParallelHarvestBatch(
     const setWorkerVeil = (
       stage: AiVeilStage,
       label?: string,
-      prog?: string
+      prog?: string,
+      veilMode?: AiVeilMode
     ) => {
       const eng = inAppEngine || workerTab?.engine;
       if (eng && typeof eng.setAiVeilState === 'function') {
-        void eng.setAiVeilState(stage, label, prog).catch(() => {});
+        void eng.setAiVeilState(stage, label, prog, veilMode).catch(() => {});
       }
     };
 
@@ -2243,7 +2245,7 @@ export async function runParallelHarvestBatch(
           let l1PreviewNav: Promise<void> | null = null;
           if (useInAppTabs) {
             const previewEng = await ensureRuntimeEngine();
-            setWorkerVeil('list', '提取列表', 'L1 极速');
+            setWorkerVeil('list', '提取列表', 'L1 极速', 'plugin');
             l1PreviewNav = previewEng.navigate(startUrl, 12_000).catch(() => {});
           }
 
@@ -2267,7 +2269,7 @@ export async function runParallelHarvestBatch(
               l1Succeeded = true;
               progress.rowCount = rows.length;
               progress.stage = `L1 列表完成 (${rows.length} 条)`;
-              setWorkerVeil('list', '提取列表', `${rows.length} 条`);
+              setWorkerVeil('list', '提取列表', `${rows.length} 条`, 'plugin');
               emitWorkerProgress();
 
               if (wantDetail && !checkAborted()) {
@@ -2289,7 +2291,7 @@ export async function runParallelHarvestBatch(
                     const dUrl = normalizeTargetUrl(row[linkKey] || '');
                     if (!dUrl) continue;
                     progress.stage = `L1 抓取正文 ${i + 1}/${detailTotal}`;
-                    setWorkerVeil('detail', '抓取文章正文', `${i + 1} / ${detailTotal}`);
+                    setWorkerVeil('detail', '抓取文章正文', `${i + 1} / ${detailTotal}`, 'plugin');
                     emitWorkerProgress();
                     const dFetch = await fetchHtmlWithSession(dUrl, 10_000);
                     if (dFetch.ok && dFetch.html) {
@@ -2333,7 +2335,7 @@ export async function runParallelHarvestBatch(
             emitWorkerProgress();
 
             const tabEngine = await ensureRuntimeEngine();
-            setWorkerVeil('observe', '正在打开目标网页');
+            setWorkerVeil('observe', '启动插件采集', undefined, 'plugin');
             await tabEngine.navigate(startUrl, 16_000);
 
             // Auto-detect expired login/QR wall even for saved 0-Token plugins!
@@ -2348,7 +2350,7 @@ export async function runParallelHarvestBatch(
 
             if (plugin.preActions?.length) {
               progress.stage = '执行前置交互动作...';
-              setWorkerVeil('observe', '执行前置动作');
+              setWorkerVeil('observe', '执行前置动作', undefined, 'plugin');
               emitWorkerProgress();
               await tabEngine.runPreActions(plugin.preActions).catch(() => {});
             } else {
@@ -2357,7 +2359,7 @@ export async function runParallelHarvestBatch(
 
             if (plugin.extract.pageType === 'article') {
               progress.stage = '提取单篇正文内容...';
-              setWorkerVeil('detail', '提取文章正文');
+              setWorkerVeil('detail', '提取文章正文', undefined, 'plugin');
               emitWorkerProgress();
               const artRes = await tabEngine.extractDetailArticle(plugin.extract, {
                 wantSummary: Boolean(plugin.extract.summarySelector),
@@ -2383,7 +2385,7 @@ export async function runParallelHarvestBatch(
               ];
             } else {
               progress.stage = '零 Token 提取列表...';
-              setWorkerVeil('list', '提取列表');
+              setWorkerVeil('list', '提取列表', undefined, 'plugin');
               emitWorkerProgress();
               let listRes = await tabEngine.executePluginExtract(plugin.extract);
               // If 0 rows, re-check if a login popup appeared after preActions!
@@ -2413,7 +2415,7 @@ export async function runParallelHarvestBatch(
                 rows = rows.slice(0, maxItemsLimit);
               }
               progress.rowCount = rows.length;
-              setWorkerVeil('list', '提取列表', `${rows.length} 条`);
+              setWorkerVeil('list', '提取列表', `${rows.length} 条`, 'plugin');
               emitWorkerProgress();
 
               if (wantDetail && rows.length > 0 && !checkAborted()) {
@@ -2435,7 +2437,7 @@ export async function runParallelHarvestBatch(
                     const dUrl = normalizeTargetUrl(row[linkKey] || '');
                     if (!dUrl) continue;
                     progress.stage = `抓取正文 ${i + 1}/${detailTotal}`;
-                    setWorkerVeil('detail', '抓取文章正文', `${i + 1} / ${detailTotal}`);
+                    setWorkerVeil('detail', '抓取文章正文', `${i + 1} / ${detailTotal}`, 'plugin');
                     emitWorkerProgress();
                     await tabEngine.navigate(dUrl, 14_000).catch(() => {});
                     const dRes = await tabEngine.extractDetailArticle(detailRule?.extract, {
@@ -2489,7 +2491,7 @@ export async function runParallelHarvestBatch(
         }
 
         const tabEngine = await ensureRuntimeEngine();
-        setWorkerVeil('observe', '正在打开目标网页');
+        setWorkerVeil('observe', '正在打开目标网页', undefined, 'ai');
         const curLiveUrl = (tabEngine.getCurrentUrl() || '').trim();
         const alreadyOnTarget =
           Boolean(target.tabId && curLiveUrl && curLiveUrl !== 'about:blank') &&
@@ -2594,7 +2596,7 @@ export async function runParallelHarvestBatch(
       progress.stage = `完成 · ${rows.length} 条${
         progress.detailCount > 0 ? `（含 ${progress.detailCount} 篇正文）` : ''
       }`;
-      setWorkerVeil('done', '采集完成', `${rows.length} 条已同步`);
+      setWorkerVeil('done', '采集完成', `${rows.length} 条已同步`, mode);
       emitWorkerProgress();
     } catch (err) {
       progress.status = 'failed';

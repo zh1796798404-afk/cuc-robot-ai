@@ -39,6 +39,7 @@ import {
   BrowserEngine,
   formatLocalDateYMD,
   normalizeTargetUrl,
+  type AiVeilMode,
   type AiVeilStage,
   type PageSequenceStep,
 } from './browserEngine';
@@ -1911,13 +1912,18 @@ export class ChatAgent {
     let parallelFailedTabIds: string[] = [];
     let coordinatorActiveTabId: string | null = this.tabManager?.getActiveTabId() || null;
     let retriedFailedTabId: string | null = null;
-    const setVeil = (stage: AiVeilStage, label?: string, progress?: string) => {
+    const setVeil = (
+      stage: AiVeilStage,
+      label?: string,
+      progress?: string,
+      mode: AiVeilMode = 'ai'
+    ) => {
       if (stage !== 'idle') {
         didActivateBrowserVeil = true;
       }
       const fn = this.browserEngine.setAiVeilState;
       if (typeof fn === 'function') {
-        void fn.call(this.browserEngine, stage, label, progress).catch(() => {});
+        void fn.call(this.browserEngine, stage, label, progress, mode).catch(() => {});
       }
     };
     const isCurrentTurnAborted = (): boolean => {
@@ -3237,7 +3243,7 @@ export class ChatAgent {
               status: 'running',
             });
 
-            setVeil('detail', '抓取文章正文', `0 / ${Math.min(maxItems, totalAvailable)}`);
+            setVeil('detail', '抓取文章正文', `0 / ${Math.min(maxItems, totalAvailable)}`, 'plugin');
             const batchRes = await this.orchestrator.runDetailBatchDirect({
               runId: ensureHarnessRunStarted(),
               linkFieldKey: optStr(args.link_field_key),
@@ -3246,7 +3252,7 @@ export class ChatAgent {
               wantSummary,
               wantComments,
               onProgress: (cur, tot) => {
-                setVeil('detail', '抓取文章正文', `${cur} / ${tot}`);
+                setVeil('detail', '抓取文章正文', `${cur} / ${tot}`, 'plugin');
                 const tierNow = this.orchestrator.getState()?.activeTier;
                 const tierLabel = tierNow === 'http_fast' ? 'L1 极速' : 'L3 浏览器';
                 this.updateTraceStep(assistantMsg, stepId, {

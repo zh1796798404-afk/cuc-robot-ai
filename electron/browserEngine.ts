@@ -19,7 +19,11 @@ import type {
   WebHarvesterPlugin,
 } from '@shared/types';
 import { isSameSiteUrl } from '@shared/pluginSchema';
-import { normalizeDateTime, pickHigherPrecisionDate } from '@shared/dateNormalizer';
+import {
+  normalizeDateTime,
+  pickHigherPrecisionDate,
+  selectBestPublishDate,
+} from '@shared/dateNormalizer';
 import { IPC_CHANNELS } from '@shared/ipc';
 import type { PageInspectionSnapshot } from './aiClient';
 import { applyRowFilters, formatLocalDateYMD } from './rowFilter';
@@ -33,6 +37,7 @@ const REGION_CAPTURE_PREFIX = '__WH_REGION__:';
 const REGION_CAPTURE_CANCEL_PREFIX = '__WH_REGION_CANCEL__:';
 
 export type AiVeilStage = 'idle' | 'observe' | 'list' | 'detail' | 'human' | 'done';
+export type AiVeilMode = 'ai' | 'plugin';
 
 const AI_VEIL_HOST_ID = '__cuc_ai_veil_host__';
 
@@ -41,6 +46,7 @@ function buildAiVeilInjectScript(payload: {
   label?: string;
   progress?: string;
   tempHidden: boolean;
+  mode?: AiVeilMode;
 }): string {
   const payloadJson = JSON.stringify(payload);
   return `((initPayload) => {
@@ -90,10 +96,12 @@ function buildAiVeilInjectScript(payload: {
         '.cuc-cap.visible{opacity:1;transform:translateX(-50%) translateY(0) scale(1);}',
         '.cuc-cap.hidden{opacity:0;transform:translateX(-50%) translateY(10px) scale(0.95);}',
         '.cuc-cap.human{border-color:rgba(251,191,36,0.34);}',
+        '.cuc-cap.plugin{border-color:rgba(52,211,153,0.34);}',
         '.cuc-cap.done{border-color:rgba(52,211,153,0.34);}',
         '.cuc-spin{width:16px;height:16px;display:inline-flex;align-items:center;justify-content:center;flex-shrink:0;color:#93b4ff;}',
         '.cuc-spin svg{width:16px;height:16px;display:block;animation:cucSpin 1.35s linear infinite;}',
         '.cuc-cap.human .cuc-spin{color:#fbbf24;}',
+        '.cuc-cap.plugin .cuc-spin{color:#34d399;}',
         '.cuc-cap.done .cuc-spin{color:#34d399;}',
         '.cuc-cap.done .cuc-spin svg{animation:none;}',
         '@keyframes cucSpin{from{transform:rotate(0deg);}to{transform:rotate(360deg);}}',
@@ -102,6 +110,7 @@ function buildAiVeilInjectScript(payload: {
         '.cuc-cap-sub{font-size:10.5px;font-weight:400;color:rgba(226,232,240,0.68);font-family:"SF Mono",ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;}',
         '.cuc-badge{margin-left:4px;padding:3px 8px;border-radius:999px;font-size:10.5px;font-weight:500;background:rgba(99,132,255,0.20);color:#c7d8ff;border:0.5px solid rgba(147,180,255,0.28);}',
         '.cuc-cap.human .cuc-badge{background:rgba(245,158,11,0.22);color:#fde68a;border-color:rgba(251,191,36,0.34);}',
+        '.cuc-cap.plugin .cuc-badge{background:rgba(16,185,129,0.22);color:#a7f3d0;border-color:rgba(52,211,153,0.36);}',
         '.cuc-cap.done .cuc-badge{background:rgba(16,185,129,0.22);color:#a7f3d0;border-color:rgba(52,211,153,0.34);}',
         /* Ego-inspired Gliding AI Ghost Cursor + Crisp Frosted Status Pill */
         '.cuc-cursor{position:fixed;top:0;left:0;z-index:2;pointer-events:none;opacity:0;will-change:transform,opacity;transition:opacity 0.28s ease;}',
@@ -109,6 +118,7 @@ function buildAiVeilInjectScript(payload: {
         '.cuc-cursor-arrow{width:20px;height:20px;display:block;filter:drop-shadow(0 3px 6px rgba(15,23,42,0.32));transform:translate(-2px,-2px);}',
         '.cuc-cursor-tag{position:absolute;top:16px;left:15px;display:inline-flex;align-items:center;gap:5px;padding:5px 11px;border-radius:10px;background:rgba(255,255,255,0.95);backdrop-filter:blur(14px);-webkit-backdrop-filter:blur(14px);border:0.5px solid rgba(15,23,42,0.09);box-shadow:0 8px 24px rgba(37,99,235,0.16),0 2px 6px rgba(15,23,42,0.10);color:#18181b;font-family:"PingFang SC",-apple-system,BlinkMacSystemFont,"SF Pro Text","Microsoft YaHei",sans-serif;font-size:12px;font-weight:500;line-height:1.2;white-space:nowrap;max-width:200px;overflow:hidden;text-overflow:ellipsis;}',
         '.cuc-cursor-ripple{position:fixed;top:0;left:0;width:30px;height:30px;margin:-15px 0 0 -15px;border-radius:50%;border:2px solid rgba(99,132,255,0.85);background:rgba(129,156,255,0.16);pointer-events:none;opacity:0;transform:scale(0.35);}',
+        '.cuc-cursor-ripple.plugin{border-color:rgba(52,211,153,0.85);background:rgba(16,185,129,0.18);}',
         '.cuc-cursor-ripple.pop{animation:cucRipple 0.62s cubic-bezier(0.16,1,0.3,1) forwards;}',
         '@keyframes cucRipple{0%{opacity:0.95;transform:scale(0.35);}100%{opacity:0;transform:scale(2.15);}}',
       ].join('');
@@ -267,7 +277,8 @@ function buildAiVeilInjectScript(payload: {
         '  float sweepLead=exp(-pow(max(0.0,distToFront)/0.045,2.0));',
         '  float sweepTail=exp(-pow(max(0.0,-distToFront)/(0.12+0.045*n2),2.0));',
         '  float sweepBand=(distToFront>=0.0?sweepLead:sweepTail)*sin(clamp(uSweep,0.0,1.0)*3.14159)*sweepActive;',
-        '  vec3 sweepCol=mix(palCobaltAurora(vUv.x*0.8+uSweep*0.6),vec3(0.95,0.985,1.0),pow(sweepBand,2.2)*0.72);',
+        '  vec3 sweepPalette=mix(palCobaltAurora(vUv.x*0.8+uSweep*0.6),palSereneEmerald(vUv.x*0.8+uSweep*0.6),clamp(uStageMix.z,0.0,1.0));',
+        '  vec3 sweepCol=mix(sweepPalette,vec3(0.95,0.985,1.0),pow(sweepBand,2.2)*0.72);',
         '  float rimBoost=sweepBand*0.55;',
         // Dual-layer velvet edge halo + crisp optical rim + corner bloom
         '  float breath=0.92+0.08*sin(uTime*1.25);',
@@ -285,7 +296,7 @@ function buildAiVeilInjectScript(payload: {
         '  vec3 edgeCol=mix(baseCol,vec3(0.93,0.97,1.0),opticalRim*(0.24+0.34*glint));',
         // Subtle stardust dot-grid illuminated ONLY along the gliding AI Ghost Cursor trail
         '  float dotAlpha=0.0;',
-        '  vec3 dotCol=palCobaltAurora(colT+0.25);',
+        '  vec3 dotCol=mix(palCobaltAurora(colT+0.25),palSereneEmerald(colT+0.25),clamp(uStageMix.z,0.0,1.0));',
         '  if(uTrailActive>0.01){',
         '    float pitch=16.0;',
         '    vec2 cell=floor(px/pitch);',
@@ -305,7 +316,8 @@ function buildAiVeilInjectScript(payload: {
         '    float twinkle=0.65+0.35*sin(uTime*3.2+hash21(cell)*6.28318);',
         '    float dotSize=mix(1.0,2.2,clamp(trailEnergy,0.0,1.0));',
         '    float dotShape=1.0-smoothstep(dotSize-0.6,dotSize+0.6,max(local.x,local.y));',
-        '    dotAlpha=dotShape*clamp(trailEnergy*0.36,0.0,0.42)*twinkle*edgeFade*uTrailActive*uStageMix.x;',
+        '    float dotStageEnable=max(uStageMix.x,uStageMix.z);',
+        '    dotAlpha=dotShape*clamp(trailEnergy*0.36,0.0,0.42)*twinkle*edgeFade*uTrailActive*dotStageEnable;',
         '  }',
         // Gentle bottom scrim grounding the Obsidian Glass HUD
         '  float bottomScrim=pow(clamp(1.0-vUv.y/0.16,0.0,1.0),2.4)*0.11*smoothstep(0.0,0.35,abs(vUv.x-0.5)<0.35?1.0:0.4);',
@@ -405,6 +417,7 @@ function buildAiVeilInjectScript(payload: {
       }
 
       let stage = initPayload.stage || 'observe';
+      let mode = initPayload.mode === 'plugin' ? 'plugin' : 'ai';
       let fadingOut = false;
       let destroyed = false;
       let rafId = 0;
@@ -414,9 +427,10 @@ function buildAiVeilInjectScript(payload: {
       let lastDarkCheck = performance.now();
 
       let alphaCur = 0;
-      let wCool = stage === 'human' || stage === 'done' ? 0 : 1;
+      const initPlugin = mode === 'plugin' && stage !== 'human';
+      let wCool = stage === 'human' || stage === 'done' || initPlugin ? 0 : 1;
       let wAmb = stage === 'human' ? 1 : 0;
-      let wEm = stage === 'done' ? 1 : 0;
+      let wEm = stage === 'done' || initPlugin ? 1 : 0;
       let doneWaveProg = 0;
       let doneWaveActive = stage === 'done';
 
@@ -445,20 +459,39 @@ function buildAiVeilInjectScript(payload: {
         rippleEl.classList.add('pop');
       }
 
-      function applyCapsule(nextStage, label, progress) {
+      function applyCapsule(nextStage, label, progress, nextMode) {
         if (nextStage === 'idle' || fadingOut) {
           capsule.classList.remove('visible');
           capsule.classList.add('hidden');
           cursorEl.classList.remove('visible');
           return;
         }
-        const text = (label && String(label).trim()) || DEFAULT_LABELS[nextStage] || 'AI 运行中';
+        const activeMode = nextMode === 'plugin' ? 'plugin' : 'ai';
+        const isPluginUi = activeMode === 'plugin' && nextStage !== 'human' && nextStage !== 'done';
+        const text =
+          (label && String(label).trim()) ||
+          DEFAULT_LABELS[nextStage] ||
+          (isPluginUi ? '本地插件运行中' : 'AI 运行中');
         const prog = progress ? String(progress).trim() : '';
         labelEl.textContent = text;
-        subEl.textContent = prog ? ('AI 正在操控网页 · ' + prog) : (nextStage === 'human' ? '请直接在本页完成登录或验证' : nextStage === 'done' ? '数据已同步至结果台' : 'AI 正在自主操控网页');
-        badgeEl.textContent = STAGE_BADGES[nextStage] || '运行中';
+        if (nextStage === 'human') {
+          subEl.textContent = prog ? ('等待人工操作 · ' + prog) : '请直接在本页完成登录或验证';
+        } else if (nextStage === 'done') {
+          subEl.textContent = prog
+            ? ((activeMode === 'plugin' ? '0-Token 本地完成 · ' : 'AI 采集完成 · ') + prog)
+            : (activeMode === 'plugin' ? '0-Token 本地插件完成 · 数据已同步' : '数据已同步至结果台');
+        } else if (isPluginUi) {
+          subEl.textContent = prog
+            ? ('0-Token 本地插件 · ' + prog)
+            : '0-Token 本地插件运行中 · 0 AI 消耗';
+        } else {
+          subEl.textContent = prog ? ('AI 正在操控网页 · ' + prog) : 'AI 正在自主操控网页';
+        }
+        badgeEl.textContent = isPluginUi ? '0 Token' : (STAGE_BADGES[nextStage] || '运行中');
         capsule.classList.toggle('human', nextStage === 'human');
         capsule.classList.toggle('done', nextStage === 'done');
+        capsule.classList.toggle('plugin', isPluginUi);
+        rippleEl.classList.toggle('plugin', isPluginUi);
         spinWrap.innerHTML = nextStage === 'done' ? CHECK_SVG : SPINNER_SVG;
         capsule.classList.remove('hidden');
         capsule.classList.add('visible');
@@ -672,9 +705,10 @@ function buildAiVeilInjectScript(payload: {
 
         const isHuman = stage === 'human';
         const isDone = stage === 'done';
-        wCool += ((isHuman || isDone ? 0 : 1) - wCool) * Math.min(1, dt * 3.2);
+        const isPlugin = mode === 'plugin' && !isHuman;
+        wCool += ((isHuman || isDone || isPlugin ? 0 : 1) - wCool) * Math.min(1, dt * 3.2);
         wAmb += ((isHuman ? 1 : 0) - wAmb) * Math.min(1, dt * 3.2);
-        wEm += ((isDone ? 1 : 0) - wEm) * Math.min(1, dt * 3.2);
+        wEm += ((isDone || isPlugin ? 1 : 0) - wEm) * Math.min(1, dt * 3.2);
 
         const focusY = 0.44 + 0.22 * Math.sin(elapsed * 0.36);
 
@@ -725,6 +759,9 @@ function buildAiVeilInjectScript(payload: {
           }
           const wasDone = stage === 'done';
           stage = nextStage;
+          if (next.mode === 'plugin' || next.mode === 'ai') {
+            mode = next.mode;
+          }
           fadingOut = false;
           if (nextStage === 'done') {
             if (!wasDone) {
@@ -737,7 +774,7 @@ function buildAiVeilInjectScript(payload: {
             doneWaveProg = 0;
             clearTimers();
           }
-          applyCapsule(nextStage, next.label, next.progress);
+          applyCapsule(nextStage, next.label, next.progress, mode);
         },
         setTempHidden(hidden) {
           if (destroyed) return;
@@ -777,7 +814,7 @@ function buildAiVeilInjectScript(payload: {
       if (stage === 'done') {
         scheduleStageTimers('done');
       }
-      applyCapsule(stage, initPayload.label, initPayload.progress);
+      applyCapsule(stage, initPayload.label, initPayload.progress, mode);
       rafId = requestAnimationFrame(renderFrame);
       return true;
     } catch {
@@ -1021,8 +1058,14 @@ export class BrowserEngine {
   private isLoading = false;
   private zoomFactor = 1.0;
   private readonly pickerPrefix = `__WH_PICK_${crypto.randomBytes(6).toString('hex')}__:`;
-  private currentVeilState: { stage: AiVeilStage; label?: string; progress?: string } = {
+  private currentVeilState: {
+    stage: AiVeilStage;
+    label?: string;
+    progress?: string;
+    mode?: AiVeilMode;
+  } = {
     stage: 'idle',
+    mode: 'ai',
   };
   private veilCleanupTimer: ReturnType<typeof setTimeout> | null = null;
   private regionCaptureActive = false;
@@ -1419,19 +1462,26 @@ export class BrowserEngine {
     );
   }
 
-  async setAiVeilState(stage: AiVeilStage, label?: string, progress?: string): Promise<void> {
+  async setAiVeilState(
+    stage: AiVeilStage,
+    label?: string,
+    progress?: string,
+    mode?: AiVeilMode
+  ): Promise<void> {
     if (this.veilCleanupTimer) {
       clearTimeout(this.veilCleanupTimer);
       this.veilCleanupTimer = null;
     }
 
-    this.currentVeilState = { stage, label, progress };
+    const resolvedMode: AiVeilMode =
+      mode ?? (stage === 'idle' ? 'ai' : this.currentVeilState.mode || 'ai');
+    this.currentVeilState = { stage, label, progress, mode: resolvedMode };
 
     if (stage === 'done') {
       this.veilCleanupTimer = setTimeout(() => {
         this.veilCleanupTimer = null;
         if (this.currentVeilState.stage === 'done') {
-          this.currentVeilState = { stage: 'idle' };
+          this.currentVeilState = { stage: 'idle', mode: 'ai' };
         }
       }, 2200);
     }
@@ -1470,6 +1520,7 @@ export class BrowserEngine {
       stage: this.currentVeilState.stage,
       label: this.currentVeilState.label,
       progress: this.currentVeilState.progress,
+      mode: this.currentVeilState.mode || 'ai',
       tempHidden: this.regionCaptureActive || this.veilTempHiddenDepth > 0,
     });
     await wc.executeJavaScript(script, true).catch(() => {});
@@ -3633,16 +3684,22 @@ export class BrowserEngine {
         .trim();
       if (author.length > 80) author = '';
 
-      const dateEl =
-        safeQuery(rule?.dateSelector) ||
-        document.querySelector('time[datetime], [itemprop="datePublished"], time, [class*="publish-time"], [class*="article-date"]');
-      let jsonLdDate = '';
+      const explicitDateEl = rule?.dateSelector ? safeQuery(rule.dateSelector) : null;
+      const fallbackDateEl = document.querySelector(
+        'time[datetime], [itemprop="datePublished"], time, [class*="publish-time"], [class*="article-date"], [class*="publish_time"], [class*="pub-time"], [class*="post-time"], [class*="create-time"]'
+      );
+      const dateEl = explicitDateEl || fallbackDateEl;
+      const jsonLdDates = [];
       try {
         const ldScripts = Array.from(document.querySelectorAll('script[type="application/ld+json"]'));
         for (const sc of ldScripts) {
           const txt = sc.textContent || '';
           const m = txt.match(/"(?:datePublished|dateCreated|uploadDate|publishDate)"\\s*:\\s*"([^"]{6,40})"/i);
-          if (m && m[1]) { jsonLdDate = m[1].trim(); break; }
+          if (m && m[1]) {
+            const val = m[1].trim();
+            if (val && !jsonLdDates.includes(val)) jsonLdDates.push(val);
+            if (jsonLdDates.length >= 4) break;
+          }
         }
       } catch {}
       const metaDateSelectors = [
@@ -3657,10 +3714,13 @@ export class BrowserEngine {
         'meta[name="date"]',
         'meta[itemprop="datePublished"]',
       ];
-      let metaDate = '';
+      const metaDates = [];
       for (const ms of metaDateSelectors) {
         const val = document.querySelector(ms)?.getAttribute('content')?.trim();
-        if (val) { metaDate = val; break; }
+        if (val && !metaDates.includes(val)) {
+          metaDates.push(val);
+          if (metaDates.length >= 4) break;
+        }
       }
       let headerClockDate = '';
       try {
@@ -3673,22 +3733,28 @@ export class BrowserEngine {
           if (labeledM) headerClockDate = labeledM[1];
         }
       } catch {}
-      const explicitElText = rule?.dateSelector ? (dateEl?.getAttribute('datetime') || dateEl?.innerText || dateEl?.textContent || '') : '';
-      const rawDateCandidates = [
-        explicitElText,
-        jsonLdDate,
-        metaDate,
-        dateEl?.getAttribute('datetime') || '',
-        dateEl?.innerText || dateEl?.textContent || '',
-        headerClockDate,
-      ]
-        .map((v) => String(v || '').replace(/\\s+/g, ' ').trim())
-        .filter((v) => v && v.length <= 80);
+      const cleanDateVal = (v) => String(v || '').replace(/\\s+/g, ' ').trim();
+      const explicitElText = explicitDateEl
+        ? cleanDateVal(explicitDateEl.getAttribute('datetime') || explicitDateEl.innerText || explicitDateEl.textContent)
+        : '';
+      const structuredDates = [
+        ...jsonLdDates,
+        ...metaDates,
+        cleanDateVal(fallbackDateEl?.getAttribute('datetime') || ''),
+      ].filter((v) => v && v.length <= 80);
+      const fallbackDates = [
+        cleanDateVal(fallbackDateEl?.innerText || fallbackDateEl?.textContent || ''),
+        cleanDateVal(headerClockDate),
+      ].filter((v) => v && v.length <= 80);
+      const rawDateInfo = {
+        explicit: explicitElText && explicitElText.length <= 80 ? explicitElText : '',
+        structured: structuredDates,
+        fallback: fallbackDates,
+      };
       const publishedAt =
-        rawDateCandidates.find((v) => /(?:19|20)\\d{2}/.test(v) && /\\d{1,2}:\\d{2}:\\d{2}/.test(v)) ||
-        rawDateCandidates.find((v) => /(?:19|20)\\d{2}/.test(v) && /\\d{1,2}:\\d{2}/.test(v)) ||
-        rawDateCandidates.find((v) => /(?:19|20)\\d{2}/.test(v)) ||
-        rawDateCandidates[0] ||
+        rawDateInfo.explicit ||
+        rawDateInfo.structured[0] ||
+        rawDateInfo.fallback[0] ||
         '';
 
       // Optional extraFields
@@ -4121,6 +4187,7 @@ export class BrowserEngine {
         title,
         author: author || undefined,
         publishedAt: publishedAt || undefined,
+        rawDateInfo,
         summary: summary || undefined,
         content: finalContent,
         markdown: finalContent,
@@ -4138,7 +4205,15 @@ export class BrowserEngine {
       };
     })(${serializedRule})`;
 
-    const mainResult = (await wc.executeJavaScript(script, true)) as DetailExtractResult;
+    type RawDetailExtractResult = DetailExtractResult & {
+      rawDateInfo?: {
+        explicit?: string;
+        structured?: string[];
+        fallback?: string[];
+      };
+    };
+
+    const mainResult = (await wc.executeJavaScript(script, true)) as RawDetailExtractResult;
 
     // Cross-frame fallback: if comments are requested and main frame found 0 comments, check loaded comment subframes (e.g. Disqus / Giscus / IT之家 iframe)
     if (wantComments && (!mainResult.comments || mainResult.comments.length === 0)) {
@@ -4170,12 +4245,24 @@ export class BrowserEngine {
       }
     }
 
-    const normMainDate = pickHigherPrecisionDate({
-      incoming: mainResult.publishedAt,
-      url: this.getCurrentUrl(),
-    });
+    const rawDateInfo = mainResult.rawDateInfo;
+    delete mainResult.rawDateInfo;
+    const normMainDate = rawDateInfo
+      ? selectBestPublishDate({
+          explicit: rawDateInfo.explicit,
+          structured: rawDateInfo.structured,
+          fallback: rawDateInfo.fallback,
+          url: this.getCurrentUrl(),
+        })
+      : pickHigherPrecisionDate({
+          incoming: mainResult.publishedAt,
+          url: this.getCurrentUrl(),
+        });
     if (normMainDate.formatted) {
       mainResult.publishedAt = normMainDate.formatted;
+    } else if (rawDateInfo) {
+      // Do not fall back to a rejected SSR crawl-clock timestamp
+      mainResult.publishedAt = undefined;
     } else if (mainResult.publishedAt) {
       mainResult.publishedAt = normalizeDateTime(mainResult.publishedAt).formatted || mainResult.publishedAt;
     }

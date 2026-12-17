@@ -16,6 +16,7 @@ import { fetchWithSystemProxy } from './systemProxy';
 import {
   normalizeDateTime,
   pickHigherPrecisionDate,
+  selectBestPublishDate,
 } from '@shared/dateNormalizer';
 
 const FALLBACK_DESKTOP_UA =
@@ -1006,25 +1007,15 @@ export function extractDetailFromHtml(
     }
   }
 
-  // Pick highest-precision normalized timestamp across explicit rule, JSON-LD, <meta>, <time datetime>, element text, header clock & URL!
-  const dateCandidates = [
-    rule?.dateSelector ? $dateEl?.attr('datetime') : '',
-    rule?.dateSelector ? $dateEl?.text() : '',
-    jsonLdDate,
-    metaDate,
-    $dateEl?.attr('datetime'),
-    $dateEl?.text(),
-    headerClockDate,
-  ].filter((v): v is string => Boolean(v && v.trim() && v.trim().length <= 80));
-
-  let bestDate = pickHigherPrecisionDate({ url: baseUrl });
-  for (const cand of dateCandidates) {
-    const res = pickHigherPrecisionDate({ existing: bestDate.formatted, incoming: cand, url: baseUrl });
-    if (res.precision > bestDate.precision || (res.precision === bestDate.precision && !bestDate.formatted)) {
-      bestDate = res;
-    }
-  }
-  const publishedAt = bestDate.formatted || (dateCandidates[0] ? normalizeDateTime(dateCandidates[0]).formatted : '');
+  const explicitDateText =
+    rule?.dateSelector ? ($dateEl?.attr('datetime') || $dateEl?.text() || '') : '';
+  const bestDate = selectBestPublishDate({
+    explicit: explicitDateText,
+    structured: [jsonLdDate, metaDate, $dateEl?.attr('datetime')],
+    fallback: [$dateEl?.text(), headerClockDate],
+    url: baseUrl,
+  });
+  const publishedAt = bestDate.formatted || '';
 
   // Extra fields
   const extraFields: Record<string, string> = {};

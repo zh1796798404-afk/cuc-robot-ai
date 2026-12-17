@@ -96,11 +96,11 @@ function preprocessRawDateText(raw: string): string {
     )
     .trim();
 
-  // Strip trailing IP location / source tags commonly seen on Xiaohongshu/Weibo (e.g. "昨天 21:12 北京", "08-03 浙江")
+  // Strip trailing IP location / source tags commonly seen on Xiaohongshu/Weibo (e.g. "昨天 21:12 北京", "08-03 浙江", "12-16 IP属地：北京")
   // NEVER strip Chinese relative time units like "天前", "周前", "个月前", "小时前", "分钟前"!
   s = s
     .replace(
-      /\s+(?:来自\s*\S+|(?:北京|上海|天津|重庆|河北|山西|辽宁|吉林|黑龙江|江苏|浙江|安徽|福建|江西|山东|河南|湖北|湖南|广东|海南|四川|贵州|云南|陕西|甘肃|青海|台湾|内蒙古|广西|西藏|宁夏|新疆|香港|澳门|中国香港|中国澳门|中国台湾|美国|英国|日本|韩国|新加坡|加拿大|澳大利亚|德国|法国)(?:省|市)?)$/,
+      /\s+(?:IP\s*属地\s*[:：]?\s*\S+|来自\s*\S+|(?:北京|上海|天津|重庆|河北|山西|辽宁|吉林|黑龙江|江苏|浙江|安徽|福建|江西|山东|河南|湖北|湖南|广东|海南|四川|贵州|云南|陕西|甘肃|青海|台湾|内蒙古|广西|西藏|宁夏|新疆|香港|澳门|中国香港|中国澳门|中国台湾|美国|英国|日本|韩国|新加坡|加拿大|澳大利亚|德国|法国)(?:省|市)?)$/i,
       ''
     )
     .trim();
@@ -435,6 +435,150 @@ function extractClockOnlyMatch(raw?: string): { hh: number; mm: number; ss?: num
   return { hh, mm, ss };
 }
 
+const EXPLICIT_NOW_RE = /(?:刚刚|刚才|just\s+now|moments?\s+ago|\d+\s*(?:秒钟?前|sec(?:ond)?s?\s*ago|s\s*ago\b))/i;
+
+function parseFormattedLocalDate(formatted?: string): Date | null {
+  if (!formatted) return null;
+  const m = formatted.match(/^(\d{4})-(\d{2})-(\d{2})(?:\s+(\d{2}):(\d{2})(?::(\d{2}))?)?$/);
+  if (!m) return null;
+  const dt = new Date(
+    Number(m[1]),
+    Number(m[2]) - 1,
+    Number(m[3]),
+    m[4] ? Number(m[4]) : 12,
+    m[5] ? Number(m[5]) : 0,
+    m[6] ? Number(m[6]) : 0
+  );
+  return Number.isNaN(dt.getTime()) ? null : dt;
+}
+
+/**
+ * Detects SSR/SPA page-render clock timestamps (exact to the second, within ±120s of crawl time `now`)
+ * that are NOT explicitly labeled "刚刚 / just now / N seconds ago".
+ * Prevents fake current-clock <meta>/JSON-LD/header timestamps from overwriting real historical publish dates.
+ */
+export function isLikelyCrawlClockDate(
+  raw?: string,
+  formatted?: string,
+  now = new Date()
+): boolean {
+  if (!formatted) return false;
+  if (raw && EXPLICIT_NOW_RE.test(String(raw))) return false;
+  if (!/^\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}$/.test(formatted)) return false;
+  const parsed = parseFormattedLocalDate(formatted);
+  if (!parsed) return false;
+  return Math.abs(now.getTime() - parsed.getTime()) <= 120_000;
+}
+
+/**
+ * Select the most trustworthy, highest-precision publish date across explicit DOM selector,
+ * structured metadata (JSON-LD / <meta> / <time datetime>), fallback text, and URL date hints.
+ */
+export function selectBestPublishDate(params: {
+  explicit?: string;
+  structured?: Array<string | undefined>;
+  fallback?: Array<string | undefined>;
+  url?: string;
+  now?: Date;
+}): NormalizedDateResult {
+  const now = params.now || new Date();
+  const fromUrl = extractDateFromUrl(params.url);
+
+  const evalCandidate = (
+    raw?: string
+  ): { raw: string; norm: NormalizedDateResult; isClockNoise: boolean; absDiffMs: number } | null => {
+    const clean = String(raw || '').replace(/\s+/g, ' ').trim();
+    if (!clean || clean.length > 80) return null;
+    let norm: NormalizedDateResult;
+    if (fromUrl && fromUrl.precision === 3) {
+      const clock = extractClockOnlyMatch(clean);
+      if (clock) {
+        norm =
+          clock.ss !== undefined
+            ? {
+                formatted: `${fromUrl.formatted} ${pad2(clock.hh)}:${pad2(clock.mm)}:${pad2(clock.ss)}`,
+                precision: 5,
+              }
+            : {
+                formatted: `${fromUrl.formatted} ${pad2(clock.hh)}:${pad2(clock.mm)}`,
+                precision: 4,
+              };
+      } else {
+        norm = normalizeDateTime(clean, now);
+      }
+    } else {
+      norm = normalizeDateTime(clean, now);
+    }
+    if (!norm.formatted || norm.precision <= 0) return null;
+    const parsed = parseFormattedLocalDate(norm.formatted);
+    const absDiffMs = parsed ? Math.abs(now.getTime() - parsed.getTime()) : Number.POSITIVE_INFINITY;
+    return {
+      raw: clean,
+      norm,
+      isClockNoise: isLikelyCrawlClockDate(clean, norm.formatted, now),
+      absDiffMs,
+    };
+  };
+
+  const explicitEval = evalCandidate(params.explicit);
+  const structEvals = (params.structured || [])
+    .map(evalCandidate)
+    .filter((x): x is NonNullable<typeof x> => Boolean(x));
+  const fallbackEvals = (params.fallback || [])
+    .map(evalCandidate)
+    .filter((x): x is NonNullable<typeof x> => Boolean(x));
+
+  const nonNoisePool = [
+    ...(explicitEval && !explicitEval.isClockNoise ? [explicitEval] : []),
+    ...structEvals.filter((e) => !e.isClockNoise),
+    ...fallbackEvals.filter((e) => !e.isClockNoise),
+  ];
+
+  // If explicit selector (e.g. .note-content span.date -> "昨天 13:22 北京") matched cleanly,
+  // trust it as anchor: only upgrade to higher-precision structured metadata on the same publish window (±36h)
+  if (explicitEval && !explicitEval.isClockNoise) {
+    let best = explicitEval.norm;
+    const anchorDt = parseFormattedLocalDate(best.formatted);
+    for (const st of structEvals) {
+      if (st.isClockNoise || st.norm.precision <= best.precision) continue;
+      const stDt = parseFormattedLocalDate(st.norm.formatted);
+      if (anchorDt && stDt) {
+        const diffMs = Math.abs(stDt.getTime() - anchorDt.getTime());
+        if (diffMs > 36 * 3_600_000) continue; // Disagrees with explicit visible date by >36h -> ignore stale/render meta!
+      }
+      best = st.norm;
+    }
+    return best;
+  }
+
+  // Otherwise pick the highest-precision non-clock-noise candidate (preferring structured over fallback on ties)
+  if (nonNoisePool.length > 0) {
+    let best = nonNoisePool[0].norm;
+    for (let i = 1; i < nonNoisePool.length; i += 1) {
+      const c = nonNoisePool[i].norm;
+      if (c.precision > best.precision) {
+        best = c;
+      }
+    }
+    if (fromUrl && fromUrl.precision > best.precision) {
+      best = fromUrl;
+    }
+    return best;
+  }
+
+  if (fromUrl && fromUrl.precision > 0) {
+    return fromUrl;
+  }
+
+  // Last resort: trust an explicit selector match, or a structured/fallback timestamp older than 45s.
+  // Never fabricate a publish time from an unverified SSR/SPA render-clock within ±45s of crawl time.
+  if (explicitEval) {
+    return explicitEval.norm;
+  }
+  const nonInstant = [...structEvals, ...fallbackEvals].find((e) => e.absDiffMs > 45_000);
+  return nonInstant ? nonInstant.norm : { formatted: '', precision: 0 };
+}
+
 /**
  * Given an existing list-page date, a newly fetched detail-page date, and an optional article URL,
  * return the normalized timestamp with the HIGHEST precision (second > minute > day > month > year).
@@ -469,12 +613,22 @@ export function pickHigherPrecisionDate(params: {
   const cur = normalizeWithUrlClockHint(params.existing);
   const inc = normalizeWithUrlClockHint(params.incoming);
 
+  const curIsNoise = isLikelyCrawlClockDate(params.existing, cur.formatted, now);
+  const incIsNoise = isLikelyCrawlClockDate(params.incoming, inc.formatted, now);
+
   let best = cur;
-  if (inc.formatted && (inc.precision > best.precision || (inc.precision === best.precision && !best.formatted))) {
-    best = inc;
-  } else if (inc.formatted && inc.precision >= best.precision && inc.precision >= 4) {
-    // Prefer detail page exact timestamp on same high precision tie
-    best = inc;
+  if (inc.formatted) {
+    if (incIsNoise && cur.formatted && cur.precision >= 3 && !curIsNoise) {
+      // Never let a fake SSR crawl-clock timestamp overwrite a genuine historical date!
+      best = cur;
+    } else if (curIsNoise && !incIsNoise && inc.precision >= 3) {
+      best = inc;
+    } else if (inc.precision > best.precision || (inc.precision === best.precision && !best.formatted)) {
+      best = inc;
+    } else if (inc.precision >= best.precision && inc.precision >= 4) {
+      // Prefer detail page exact timestamp on same high precision tie
+      best = inc;
+    }
   }
 
   if (fromUrl && fromUrl.precision > best.precision) {
