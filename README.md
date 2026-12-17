@@ -11,10 +11,10 @@
 
 <p>
   <a href="https://github.com/zh1796798404-afk/cuc-robot-ai/releases/latest">
-    <img src="https://img.shields.io/badge/Release-v1.0.0--beta.1-0064FA?style=for-the-badge&logo=github&logoColor=white" alt="Latest Release" />
+    <img src="https://img.shields.io/badge/Release-v1.0.1-0064FA?style=for-the-badge&logo=github&logoColor=white" alt="Latest Release" />
   </a>
   <a href="https://github.com/zh1796798404-afk/cuc-robot-ai/releases/latest">
-    <img src="https://img.shields.io/badge/macOS-Apple%20Silicon%20(26MB)-1C1F23?style=for-the-badge&logo=apple&logoColor=white" alt="macOS Download" />
+    <img src="https://img.shields.io/badge/macOS-Apple%20Silicon%20(30MB)-1C1F23?style=for-the-badge&logo=apple&logoColor=white" alt="macOS Download" />
   </a>
   <a href="https://github.com/zh1796798404-afk/cuc-robot-ai/releases/latest">
     <img src="https://img.shields.io/badge/Windows-10%20%2F%2011%20x64%20(42MB)-0078D4?style=for-the-badge&logo=windows11&logoColor=white" alt="Windows Download" />
@@ -43,8 +43,8 @@
 
 | 操作系统 | 适用环境 | 安装包体积 | 直接下载 |
 | :--- | :--- | :---: | :---: |
-| **macOS** | macOS 12+（Apple Silicon M1 / M2 / M3 / M4） | `26 MB` | [⬇️ **下载 Mac 版 (.dmg)**](https://github.com/zh1796798404-afk/cuc-robot-ai/releases/latest/download/cuc-robot-AI-v1.0.0-beta.1-macOS-arm64.dmg) |
-| **Windows** | Windows 10 / 11（x64 & ARM64，免管理员安装） | `42 MB` | [⬇️ **下载 Win 版 (.exe)**](https://github.com/zh1796798404-afk/cuc-robot-ai/releases/latest/download/cuc-robot-AI-v1.0.0-beta.1-Windows-x64-setup.exe) |
+| **macOS** | macOS 12+（Apple Silicon M1 / M2 / M3 / M4） | `30 MB` | [⬇️ **下载 Mac 版 (.dmg)**](https://github.com/zh1796798404-afk/cuc-robot-ai/releases/latest/download/cuc-robot-AI-v1.0.1-macOS-arm64.dmg) |
+| **Windows** | Windows 10 / 11（x64 & ARM64，免管理员安装） | `42 MB` | [⬇️ **下载 Win 版 (.exe)**](https://github.com/zh1796798404-afk/cuc-robot-ai/releases/latest/download/cuc-robot-AI-v1.0.1-Windows-x64-setup.exe) |
 
 <details>
 <summary>💡 首次安装系统安全提示说明（Mac / Windows 未签名独立软件通用指引）</summary>

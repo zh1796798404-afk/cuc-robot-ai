@@ -482,7 +482,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             className="h-5 w-5 rounded-[5px] object-cover"
           />
           <span className="font-medium text-[#1c1f23]">cuc robot AI版</span>
-          <span className="font-mono-code">v1.0beta</span>
+          <span className="font-mono-code">v1.0.1</span>
         </div>
         <span>Mac (WKWebView) / Windows (Edge WebView2)</span>
       </div>

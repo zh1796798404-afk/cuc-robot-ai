@@ -1,7 +1,7 @@
 {
   "name": "cuc-robot-ai",
   "productName": "cuc robot AI版",
-  "version": "1.0.0-beta.1",
+  "version": "1.0.1",
   "author": "cuc robot AI",
   "description": "cuc robot AI版 — 轻便多模态对话浏览器采集助手与零 Token 插件生态",
   "main": "dist-electron/main.cjs",

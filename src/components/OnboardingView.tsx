@@ -277,7 +277,7 @@ export const OnboardingView: React.FC<OnboardingViewProps> = ({
           />
           <span className="text-[13px] font-semibold text-[#1c1f23]">cuc robot AI版</span>
           <span className="text-[11px] font-mono-code px-1.5 py-[2px] rounded-[4px] bg-[rgba(28,31,35,0.06)] text-[rgba(28,31,35,0.58)]">
-            v1.0beta
+            v1.0.1
           </span>
         </div>
 

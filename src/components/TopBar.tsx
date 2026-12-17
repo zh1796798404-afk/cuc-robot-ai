@@ -59,7 +59,7 @@ export const TopBar: React.FC<TopBarProps> = ({
             cuc robot AI版
           </span>
           <span className="text-[11px] font-mono-code leading-none px-1.5 py-[3px] rounded-[4px] bg-[rgba(28,31,35,0.06)] text-[rgba(28,31,35,0.62)] whitespace-nowrap">
-            v1.0beta
+            v1.0.1
           </span>
         </div>
 

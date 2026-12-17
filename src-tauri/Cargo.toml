@@ -1,6 +1,6 @@
 [package]
 name = "cuc-robot-ai"
-version = "1.0.0-beta.1"
+version = "1.0.1"
 description = "cuc robot AI版 — 原生双端轻量多模态 AI 采集助手与零 Token 插件生态"
 authors = ["cuc robot AI"]
 edition = "2021"
