@@ -11,7 +11,7 @@
 
 <p>
   <a href="https://github.com/zh1796798404-afk/cuc-robot-ai/releases/latest">
-    <img src="https://img.shields.io/github/v/release/zh1796798404-afk/cuc-robot-ai?include_prereleases&style=for-the-badge&color=0064FA&label=最新版本" alt="Latest Release" />
+    <img src="https://img.shields.io/badge/Release-v1.0.0--beta.1-0064FA?style=for-the-badge&logo=github&logoColor=white" alt="Latest Release" />
   </a>
   <a href="https://github.com/zh1796798404-afk/cuc-robot-ai/releases/latest">
     <img src="https://img.shields.io/badge/macOS-Apple%20Silicon%20(26MB)-1C1F23?style=for-the-badge&logo=apple&logoColor=white" alt="macOS Download" />
@@ -41,10 +41,10 @@
 
 > **开箱即用，无需安装 Python、Node.js 或任何浏览器插件！** 基于 **Tauri v2** 原生壳直连 macOS `WKWebView` / Windows `Edge WebView2`，安装包仅为传统 Electron 工具的 **1/5**。
 
-| 操作系统 | 安装包文件 | 体积 | 适用环境 | 直接下载 |
-| :--- | :--- | :---: | :--- | :---: |
-| **macOS** | `cuc-robot-AI-v1.0.0-beta.1-macOS-arm64.dmg` | `~26 MB` | macOS 12+（Apple Silicon M1/M2/M3/M4） | [⬇️ 下载 Mac 版](https://github.com/zh1796798404-afk/cuc-robot-ai/releases/latest/download/cuc-robot-AI-v1.0.0-beta.1-macOS-arm64.dmg) |
-| **Windows** | `cuc-robot-AI-v1.0.0-beta.1-Windows-x64-setup.exe` | `~42 MB` | Windows 10 / 11（x64 & ARM64 均可，免管理员安装） | [⬇️ 下载 Win 版](https://github.com/zh1796798404-afk/cuc-robot-ai/releases/latest/download/cuc-robot-AI-v1.0.0-beta.1-Windows-x64-setup.exe) |
+| 操作系统 | 适用环境 | 安装包体积 | 直接下载 |
+| :--- | :--- | :---: | :---: |
+| **macOS** | macOS 12+（Apple Silicon M1 / M2 / M3 / M4） | `26 MB` | [⬇️ **下载 Mac 版 (.dmg)**](https://github.com/zh1796798404-afk/cuc-robot-ai/releases/latest/download/cuc-robot-AI-v1.0.0-beta.1-macOS-arm64.dmg) |
+| **Windows** | Windows 10 / 11（x64 & ARM64，免管理员安装） | `42 MB` | [⬇️ **下载 Win 版 (.exe)**](https://github.com/zh1796798404-afk/cuc-robot-ai/releases/latest/download/cuc-robot-AI-v1.0.0-beta.1-Windows-x64-setup.exe) |
 
 <details>
 <summary>💡 首次安装系统安全提示说明（Mac / Windows 未签名独立软件通用指引）</summary>
