@@ -2789,26 +2789,40 @@ export class BrowserEngine {
         return parts.length > 0 ? parts : [sel];
       }
 
-      function queryBestFieldElement(scope, sel, attr) {
+      function queryBestFieldElement(scope, sel, attr, regexStr) {
         if (!scope || !sel) return null;
         const mode = typeof attr === 'string' && attr.trim() ? attr.trim() : 'text';
+        let fieldRe = null;
+        if (regexStr && typeof regexStr === 'string' && regexStr.trim()) {
+          try { fieldRe = new RegExp(regexStr.trim(), 'i'); } catch { fieldRe = null; }
+        }
         const parts = splitTopLevelSelectors(sel);
         let firstMatched = null;
-        for (const part of parts) {
+        let firstNonEmpty = null;
+        for (const rawPart of parts) {
+          const wantLast = /:last$/i.test(rawPart);
+          const part = wantLast ? rawPart.replace(/:last$/i, '').trim() : rawPart;
+          if (!part) continue;
           let matches = [];
           try { matches = Array.from(scope.querySelectorAll(part)); } catch { continue; }
           if (matches.length === 0) continue;
+          if (wantLast) matches = matches.slice().reverse();
           if (!firstMatched) firstMatched = matches[0];
-          const limit = Math.min(matches.length, 12);
+          const limit = Math.min(matches.length, 20);
           for (let i = 0; i < limit; i++) {
             const cand = matches[i];
             const val = readAttr(cand, mode).trim();
             if (!val) continue;
             if (mode === 'href' && (/^javascript:/i.test(val) || val === '#')) continue;
-            return cand;
+            if (!firstNonEmpty) firstNonEmpty = cand;
+            if (fieldRe) {
+              if (fieldRe.test(val)) return cand;
+            } else {
+              return cand;
+            }
           }
         }
-        return firstMatched;
+        return firstNonEmpty || firstMatched;
       }
 
       const rows = [];
@@ -2833,11 +2847,11 @@ export class BrowserEngine {
               if (!sub) {
                 target = sib;
               } else {
-                target = queryBestFieldElement(sib, sub, field.attr);
+                target = queryBestFieldElement(sib, sub, field.attr, field.regex);
               }
             }
           } else {
-            target = queryBestFieldElement(item, sel, field.attr);
+            target = queryBestFieldElement(item, sel, field.attr, field.regex);
           }
           const rawVal = readAttr(target, field.attr);
           const cleanVal = applyTransform(rawVal, field.transform);

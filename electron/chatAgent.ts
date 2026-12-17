@@ -62,7 +62,7 @@ import {
 } from './aiClient';
 import { localStore } from './store';
 
-const MAX_HARNESS_STEPS = 16;
+const MAX_HARNESS_STEPS = 20;
 
 function stripThinkingTags(raw: string): string {
   if (!raw) return '';
@@ -473,12 +473,17 @@ const HARNESS_TOOLS: HarnessToolDefinition[] = [
                 selector: {
                   type: 'string',
                   description:
-                    '相对于 item_selector 的子选择器，元素本身用 ":self"；若某字段位于相邻下一个兄弟行（如双行表格 tr.athing 的下一行 tr），可用 "+ <子选择器>"（如 "+ a[href*=\'item?id=\']"）',
+                    '相对于 item_selector 的子选择器，元素本身用 ":self"；若某字段位于相邻下一个兄弟行（如双行表格 tr.athing 的下一行 tr），可用 "+ <子选择器>"；若同容器有多个同名子标签且需取最后一个，可在末尾加 ":last"（如 "+ .subline a[href^=\'item?id=\']:last"）',
                 },
                 attr: { type: 'string', description: 'text | href | src | title | alt | class 或任意只读属性' },
                 transform: {
                   type: 'string',
                   enum: ['trim', 'number', 'absolute_url', 'collapse_whitespace'],
+                },
+                regex: {
+                  type: 'string',
+                  description:
+                    '可选正则：当 selector 命中多个子元素时，优先选中文本匹配该正则的那个节点（如 "\\d+\\s*comment|discuss|评论" 用于精准区分评论数与时间链接）',
                 },
               },
               required: ['key', 'label', 'selector'],
@@ -877,7 +882,7 @@ const HARNESS_TOOLS: HarnessToolDefinition[] = [
     function: {
       name: 'refine_current_data',
       description:
-        '对指定采集结果（默认用户当前正在看的结果或最新结果）执行二次清洗/删空行/筛选/翻译/格式统一，并将修改持久化回「结果」工作台。',
+        '对指定采集结果（默认用户当前正在看的结果或最新结果）执行二次清洗/删空行/筛选/翻译/格式统一，并将修改持久化回「结果」工作台。注意：若首次采集过程中发现某字段选择器抓偏了列，请直接修正 extract_list 选择器（支持 + 兄弟行、:last 末尾匹配与 regex 正则筛选）重采，不要用本工具做慢速重写！',
       parameters: {
         type: 'object',
         properties: {
@@ -1176,8 +1181,10 @@ ${scheduleLines}
    - 当用户明确指定采集条数（如「前 20 条」「前 10 篇」）时，在 \`extract_list\` 和 \`batch_extract_details\` 中务必传入相同的 \`max_items\`；**注意「热门评论（取 top3）」是指每篇评论条数 \`max_comments: 3\`，不是把帖子条数缩成 3 条！**
    - 当用户要求「发布时间」而列表页只有相对时间或缺失时间时，务必在详情页找到精确时间选择器并通过 \`batch_extract_details\` 的 \`date_selector\` 传入——系统会自动统一格式化为 \`YYYY-MM-DD HH:mm:ss\`（无法精确到秒则降级为 \`YYYY-MM-DD HH:mm\` / \`YYYY-MM-DD\`）。
    - 当用户指定「今天」「今日」时，在 \`extract_list\` 中设置 \`row_filters: [{ field: "时间字段或*", operator: "is_today" }]\` 并核对样例。
-4. **需要「摘要」「正文」或「评论」时，先探查详情页并调用 \`batch_extract_details\`**：
-   - 列表提取筛选完成后，如果用户要求提取「摘要」「正文」「全文」「详情」或「评论/回复」，先调用 \`open_and_inspect_detail(0)\` 打开第 1 篇详情页观察结构（折叠「展开」按钮、正文容器、评论区），确认后立即调用 \`batch_extract_details\` 以纯本地 0-Token 批量完成提取（**严禁在详情页检视状态下调用 \`extract_list\` 覆盖主列表**）。
+4. **需要「摘要」「正文」或「评论」时，高效完成详情提取**：
+   - 列表提取筛选完成后，先调 \`open_and_inspect_detail(0)\` 看第 1 篇详情页；若快照中的 \`[ArticleCandidate]\` 已有正文容器（len ≥ 200），**请立刻调用 \`batch_extract_details\`**（它已内置 JSON-LD / \`<time datetime>\` 精确时间识别与正文智能抽取，**无需先调多次 \`inspect_dom\` 去找时间或正文选择器**！）。
+   - \`batch_extract_details\` 成功返回全部正文后，**直接向用户汇报结果即可，无需再调 \`list_results\` / \`inspect_result\` / \`inspect_dom\` 反复复查**！
+   - 列表字段选择器遇到同容器多链接（如成对相邻 \`<tr>\` 表格中的时间与评论链接）时，善用 \`extract_list\` 的 \`+ \` 兄弟行选择器、\`:last\` 末尾匹配或 \`regex\`（例如 \`"\\\\d+\\\\s*comment|discuss|评论"\`）一步精准提取，避免抓偏后反复清洗。
 5. **提取为空或不完整时自主排查（\`inspect_dom\`）**：遇到 0 条、正文过短或评论为 0 时，调用 \`inspect_dom\` 穿透开放 Shadow DOM / iframe 并触发懒加载，找到真实选择器后重试。
 6. **遇验证码 / 人机验证 / 扫码登录，一律就地 \`ask_human\`**：只要遇到扫码登录、滑块、验证码、Cloudflare/DataDome 等人机验证，立刻调用 \`ask_human(reason)\` 强提醒用户在左侧内置浏览器手动完成后继续（严禁对验证码使用 \`click_visual_point\`）。
 7. **非标准视觉按钮可用 \`click_visual_point\` 兜底**：仅在常规按钮找不到 DOM \`uid\` 时使用。
@@ -1847,10 +1854,16 @@ export class ChatAgent {
     }
 
     const userTextRaw = userMsg.text || '';
-    const userTextWithoutNegations = userTextRaw.replace(
-      /(?:不用|不要|无需|不需要|不抓|不采|跳过|免)[^，。；！？,\.;!\?]{0,12}(?:详情页?|正文|全文|摘要|评论|回复)/gi,
-      ' '
-    );
+    const userTextWithoutNegations = userTextRaw
+      .replace(
+        /(?:不用|不要|无需|不需要|不抓|不采|跳过|免)[^，。；！？,\.;!\?]{0,12}(?:详情页?|正文|全文|摘要|评论|回复)/gi,
+        ' '
+      )
+      // Count-only list metrics like "评论数 / 回复数 / comment count" do NOT require opening detail pages for comment threads
+      .replace(
+        /(?:评论|回复|留言)数量?|(?:comment|reply|replies)\s*counts?|number\s+of\s+comments?/gi,
+        ' '
+      );
     const userWantsDetail =
       /正文|全文|摘要|详情|文章内容|详细内容|评论|回复|留言|detail|article|summary|content|comment/i.test(
         userTextWithoutNegations
@@ -2139,6 +2152,24 @@ export class ChatAgent {
           role: 'user',
           content: '已接近最大步骤上限，请不要再调用工具，直接基于目前已获取的信息向用户做出简洁清晰的总结汇报。',
         });
+      } else if (
+        step >= 8 &&
+        step < MAX_HARNESS_STEPS - 2 &&
+        userWantsDetail &&
+        !hasExtractedDetails &&
+        !enteredDetailInspection
+      ) {
+        const curBudgetSt = this.orchestrator.getState();
+        if (
+          curBudgetSt &&
+          curBudgetSt.rows.length > 0 &&
+          detectLinkFieldKey(curBudgetSt.columns, curBudgetSt.rows, undefined, curBudgetSt.url)
+        ) {
+          payloadMessages.push({
+            role: 'user',
+            content: `【步数预算提醒】当前已执行 ${step}/${MAX_HARNESS_STEPS} 步，主列表已成功提取 ${curBudgetSt.rows.length} 条含链接数据。请停止继续反复滚动或探测列表，立刻调用 open_and_inspect_detail(0) 随后 batch_extract_details 补齐正文，避免耗尽步数导致未采正文！`,
+          });
+        }
       }
 
       let stepRes;
@@ -3091,7 +3122,7 @@ export class ChatAgent {
                 maxPagination: 0,
                 maxBodyChars: 2000,
                 modeHint:
-                  '已进入详情页检视：如有折叠“展开”按钮可先 click_element 点开看效果；如需采集评论请查看 [CommentsCandidate] / [ScrollContainers]，并立即调用 batch_extract_details（需要评论时传 want_comments: true，可一并传 comment_container_selector / comment_item_selector / comment_scroll_selector / expand_replies_selector）批量提取全部目标文章的正文与评论（严禁调 extract_list 覆盖主列表）。',
+                  '已进入详情页检视：batch_extract_details 已内置 JSON-LD / <time datetime> / meta 精确到秒发布时间识别与正文智能提取！若上方 [ArticleCandidate] 已有正文容器（len >= 200）且无需排查缺失评论区，请**直接调用 batch_extract_details** 批量提取（不要先调多次 inspect_dom 找时间或正文选择器）；如有折叠“展开”按钮可传 expand_button_text；仅当需要评论区且未见 [CommentsCandidate] 时再调 inspect_dom。严禁调 extract_list 覆盖主列表！',
               })}`;
             }
           } else if (toolName === 'batch_extract_details') {

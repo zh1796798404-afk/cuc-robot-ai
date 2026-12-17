@@ -39,8 +39,15 @@ const DEFAULT_NOISE_SELECTORS = [
   '[class*="site-header"]',
   '[class*="page-header"]',
   '[class*="index_header"]',
+  '[class*="header_"]',
   '[class*="headerWrap"]',
   '[class*="header-wrap"]',
+  '[class*="site-logo"]',
+  '[class*="brand-logo"]',
+  '[class*="download-app"]',
+  '[class*="qrcode"]',
+  'a[href="/"] > img[alt*="logo" i]',
+  'img[src*="logo" i]',
   '.ad',
   '.advertisement',
   '[class*="related"]',
@@ -480,12 +487,25 @@ export function extractListFromHtml(
   const queryBestCheerioTarget = (
     $scope: cheerio.Cheerio<AnyNode>,
     sel: string,
-    attr: string | undefined
+    attr: string | undefined,
+    regexStr?: string
   ): cheerio.Cheerio<AnyNode> => {
     const mode = typeof attr === 'string' && attr.trim() ? attr.trim() : 'text';
+    let fieldRe: RegExp | null = null;
+    if (regexStr && typeof regexStr === 'string' && regexStr.trim()) {
+      try {
+        fieldRe = new RegExp(regexStr.trim(), 'i');
+      } catch {
+        fieldRe = null;
+      }
+    }
     const parts = splitTopLevelSelectors(sel);
     let firstMatched: cheerio.Cheerio<AnyNode> | null = null;
-    for (const part of parts) {
+    let firstNonEmpty: cheerio.Cheerio<AnyNode> | null = null;
+    for (const rawPart of parts) {
+      const wantLast = /:last$/i.test(rawPart);
+      const part = wantLast ? rawPart.replace(/:last$/i, '').trim() : rawPart;
+      if (!part) continue;
       let $matches: cheerio.Cheerio<AnyNode>;
       try {
         $matches = $scope.find(part);
@@ -493,17 +513,26 @@ export function extractListFromHtml(
         continue;
       }
       if ($matches.length === 0) continue;
-      if (!firstMatched) firstMatched = $matches.first();
-      const limit = Math.min($matches.length, 12);
-      for (let i = 0; i < limit; i++) {
-        const $cand = $matches.eq(i);
+      const total = $matches.length;
+      const indices: number[] = [];
+      for (let i = 0; i < Math.min(total, 20); i++) {
+        indices.push(wantLast ? total - 1 - i : i);
+      }
+      if (!firstMatched) firstMatched = $matches.eq(indices[0]);
+      for (const idx of indices) {
+        const $cand = $matches.eq(idx);
         const val = readCheerioAttr($cand, mode).trim();
         if (!val) continue;
         if (mode === 'href' && (/^javascript:/i.test(val) || val === '#')) continue;
-        return $cand;
+        if (!firstNonEmpty) firstNonEmpty = $cand;
+        if (fieldRe) {
+          if (fieldRe.test(val)) return $cand;
+        } else {
+          return $cand;
+        }
       }
     }
-    return firstMatched || $scope.find('__invalid_selector__');
+    return firstNonEmpty || firstMatched || $scope.find('__invalid_selector__');
   };
 
   items.each((_idx, el) => {
@@ -529,13 +558,13 @@ export function extractListFromHtml(
           if (!sub) {
             $target = $sib;
           } else {
-            $target = queryBestCheerioTarget($sib, sub, field.attr);
+            $target = queryBestCheerioTarget($sib, sub, field.attr, field.regex);
           }
         } else {
           $target = $item.find('__invalid_selector__');
         }
       } else {
-        $target = queryBestCheerioTarget($item, sel, field.attr);
+        $target = queryBestCheerioTarget($item, sel, field.attr, field.regex);
       }
       const rawVal = readCheerioAttr($target, field.attr);
       const cleanVal = applyTransform(rawVal, field.transform, baseUrl);

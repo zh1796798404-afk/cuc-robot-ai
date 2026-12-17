@@ -911,7 +911,11 @@ async function runWorkerAiAgentLoop(params: {
   const promptText =
     (target.prompt || '').trim() ||
     `采集当前页面的核心列表或正文内容，最多 ${maxItemsLimit} 条`;
-  const wantCommentsInPrompt = /评论|热评|回复|comment/i.test(promptText);
+  const promptWithoutCounts = promptText.replace(
+    /(?:评论|回复|留言)数量?|(?:comment|reply|replies)\s*counts?|number\s+of\s+comments?/gi,
+    ' '
+  );
+  const wantCommentsInPrompt = /评论|热评|回复|comment/i.test(promptWithoutCounts);
   const effectiveCommentLimit = commentLimit || 10;
 
   const systemPrompt = `你是运行在主窗口独立并发标签页中的全功能自主浏览器采集 Agent（与单页主 Harness 同等能力）。
@@ -1293,6 +1297,7 @@ async function runWorkerAiAgentLoop(params: {
                       ? String(f.transform)
                       : 'trim'
                 ) as PluginFieldRule['transform'],
+                ...(typeof f.regex === 'string' && f.regex.trim() ? { regex: f.regex.trim() } : {}),
               }));
             const rawRowFilters = Array.isArray(args.row_filters) ? args.row_filters : undefined;
             const rowFilters: PluginRowFilter[] | undefined = rawRowFilters
@@ -1458,7 +1463,7 @@ async function runWorkerAiAgentLoop(params: {
                 maxPagination: 0,
                 maxBodyChars: 1900,
                 modeHint:
-                  '已进入详情页检视：请据此调用 batch_extract_details（可传 content_selector / date_selector / expand_button_text / remove_selectors / comment_*）批量提取全部目标文章的正文与评论，严禁再调 extract_list 覆盖主列表！',
+                  '已进入详情页检视：batch_extract_details 已内置 JSON-LD / <time datetime> 精确时间与正文智能识别！若上方 [ArticleCandidate] 已有正文容器（len >= 200）且无需排查评论区，请直接调用 batch_extract_details 批量提取（无需额外调 inspect_dom），严禁再调 extract_list 覆盖主列表！',
               })}`;
             }
           }

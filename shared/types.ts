@@ -1,9 +1,10 @@
 export interface PluginFieldRule {
   key: string;
   label: string;
-  selector: string; // CSS selector relative to itemSelector, or ":self"
+  selector: string; // CSS selector relative to itemSelector, ":self", "+ <subSelector>", or trailing ":last"
   attr?: 'text' | 'href' | 'src' | 'title' | 'alt' | 'class' | (string & {});
   transform?: 'trim' | 'number' | 'absolute_url' | 'collapse_whitespace';
+  regex?: string; // Optional regex filter to pick the matching candidate when selector matches multiple nodes
 }
 
 export interface PluginPreAction {
