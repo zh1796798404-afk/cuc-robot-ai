@@ -15,6 +15,7 @@ import type {
   ExportDataRequest,
   HarvestHistoryItem,
   HarvestRunState,
+  RefineProgressEvent,
   ScheduleTask,
   StartHarvestRequest,
   WebHarvesterPlugin,
@@ -109,6 +110,7 @@ export const App: React.FC = () => {
 
   // Selected result runId in multi-task Result workbench
   const [selectedResultRunId, setSelectedResultRunId] = useState<string | null>(null);
+  const [refineProgress, setRefineProgress] = useState<RefineProgressEvent | null>(null);
 
   // Resizable & collapsible right AI Chat panel state (persisted locally)
   const [chatWidth, setChatWidth] = useState<number>(() => {
@@ -468,6 +470,14 @@ export const App: React.FC = () => {
       }
     });
 
+    const unsubRefineProgress = api.onRefineProgress?.((prog) => {
+      if (prog.phase === 'done' || prog.phase === 'error') {
+        setRefineProgress(null);
+      } else {
+        setRefineProgress(prog);
+      }
+    });
+
     return () => {
       mounted = false;
       unsubHarvest();
@@ -478,6 +488,7 @@ export const App: React.FC = () => {
       unsubSchedules();
       unsubRegion();
       unsubWorkspaceSync?.();
+      unsubRefineProgress?.();
       api.setBrowserVisible(false).catch(() => {});
     };
   }, [applyBrowserTabsState, pushToast, refreshHistory, refreshPlugins]);
@@ -1335,6 +1346,7 @@ export const App: React.FC = () => {
 
   const handleRefineRows = useCallback(
     async (params: {
+      runId?: string;
       instruction: string;
       columns: ColumnDef[];
       rows: Record<string, string>[];
@@ -1342,20 +1354,49 @@ export const App: React.FC = () => {
       const api = window.harvesterAPI;
       if (!api) return { ok: false, error: '桌面接口未就绪' };
       try {
+        setRefineProgress({
+          runId: params.runId,
+          phase: 'meta',
+          current: 0,
+          total: 1,
+          message: '正在分析清洗意图...',
+        });
         const res = await api.refineRows(params);
+        setRefineProgress(null);
         if (res.ok) {
+          void refreshHistory();
           pushToast('success', '数据微调完成', res.note);
         } else {
           pushToast('error', '数据微调失败', res.error);
         }
         return res;
       } catch (err) {
+        setRefineProgress(null);
         const msg = err instanceof Error ? err.message : String(err);
         pushToast('error', '数据微调失败', msg);
         return { ok: false, error: msg };
       }
     },
-    [pushToast]
+    [pushToast, refreshHistory]
+  );
+
+  const handleRestoreOriginal = useCallback(
+    async (runId: string) => {
+      const api = window.harvesterAPI;
+      if (!api?.restoreHistoryOriginal) return;
+      try {
+        const res = await api.restoreHistoryOriginal(runId);
+        if (res.ok) {
+          void refreshHistory();
+          pushToast('success', '已恢复为原始采集数据');
+        } else {
+          pushToast('error', '恢复失败', res.error);
+        }
+      } catch (err) {
+        pushToast('error', '恢复失败', err instanceof Error ? err.message : String(err));
+      }
+    },
+    [pushToast, refreshHistory]
   );
 
   const handleCopyText = useCallback(
@@ -1639,6 +1680,8 @@ export const App: React.FC = () => {
         currentPage: 1,
         columns: item.columns,
         rows: item.rows,
+        refinedNote: item.refinedNote,
+        hasOriginalBackup: Boolean(item.originalSnapshot),
         article: item.article,
         draftPlugin: item.draftPlugin,
         tokenUsage: item.tokenUsage,
@@ -1679,6 +1722,10 @@ export const App: React.FC = () => {
         currentPage: harvestState.currentPage,
         columns: harvestState.columns,
         rows: harvestState.rows,
+        refinedNote: harvestState.refinedNote || existingHistory?.refinedNote,
+        hasOriginalBackup: Boolean(
+          harvestState.originalSnapshot || existingHistory?.hasOriginalBackup
+        ),
         article: harvestState.article,
         draftPlugin: harvestState.draftPlugin,
         tokenUsage: harvestState.tokenUsage,
@@ -1879,6 +1926,8 @@ export const App: React.FC = () => {
               onOpenPackageModal={(draft) => setPackagingDraft(draft)}
               onExportData={handleExportData}
               onRefineRows={handleRefineRows}
+              onRestoreOriginal={handleRestoreOriginal}
+              refineProgress={refineProgress}
               onCopyText={handleCopyText}
             />
           )}

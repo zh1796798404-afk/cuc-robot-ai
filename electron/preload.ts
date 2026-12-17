@@ -13,6 +13,7 @@ import type {
   ExportDataRequest,
   HarvestRunState,
   PickedElementInfo,
+  RefineProgressEvent,
   ScheduleTask,
   SendChatMessageRequest,
   StartHarvestRequest,
@@ -30,10 +31,21 @@ const api: HarvesterAPI = {
   openExternalUrl: (url: string) =>
     ipcRenderer.invoke(IPC_CHANNELS.OS_OPEN_EXTERNAL, url),
   refineRows: (params: {
+    runId?: string;
     instruction: string;
     columns: ColumnDef[];
     rows: Record<string, string>[];
   }) => ipcRenderer.invoke(IPC_CHANNELS.AI_REFINE_ROWS, params),
+  onRefineProgress: (cb: (progress: RefineProgressEvent) => void) => {
+    const listener = (_event: Electron.IpcRendererEvent, progress: RefineProgressEvent) =>
+      cb(progress);
+    ipcRenderer.on(IPC_CHANNELS.AI_REFINE_PROGRESS_EVENT, listener);
+    return () => {
+      ipcRenderer.removeListener(IPC_CHANNELS.AI_REFINE_PROGRESS_EVENT, listener);
+    };
+  },
+  restoreHistoryOriginal: (runId: string) =>
+    ipcRenderer.invoke(IPC_CHANNELS.HISTORY_RESTORE_ORIGINAL, runId),
 
   // Browser
   setBrowserBounds: (bounds: BrowserBounds) =>

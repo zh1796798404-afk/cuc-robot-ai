@@ -195,6 +195,9 @@ export async function initTauriBridgeIfNeeded(): Promise<void> {
     testAiConnection: (settings) => callRpc('testAiConnection', settings),
     openExternalUrl: (url) => callRpc('openExternalUrl', url),
     refineRows: (params) => callRpc('refineRows', params),
+    onRefineProgress: (cb) =>
+      addListener(IPC_CHANNELS.AI_REFINE_PROGRESS_EVENT, cb as (p: unknown) => void),
+    restoreHistoryOriginal: (runId) => callRpc('restoreHistoryOriginal', runId),
 
     // Browser
     setBrowserBounds: (bounds) => callRpc('setBrowserBounds', bounds),

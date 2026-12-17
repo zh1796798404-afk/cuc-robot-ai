@@ -681,16 +681,47 @@ export class HarvestOrchestrator {
     usageDelta?: TokenUsage
   ): HarvestRunState | null {
     if (!this.state) return null;
+    if (!this.state.originalSnapshot) {
+      this.state.originalSnapshot = {
+        columns: this.state.columns.map((c) => ({ ...c })),
+        rows: this.state.rows.map((r) => ({ ...r })),
+      };
+    }
     this.state.columns = columns.map((c) => ({ ...c }));
     this.state.rows = rows.map((r) => ({ ...r }));
+    this.state.refinedNote = note || '已完成数据清洗';
     if (usageDelta) {
       this.state.tokenUsage = addUsage(this.state.tokenUsage, usageDelta);
     }
     this.state.steps.push(
-      makeStep('success', '已完成对话数据清洗', note || `当前共 ${rows.length} 条记录`)
+      makeStep('success', '已完成数据清洗', note || `当前共 ${rows.length} 条记录`)
     );
     this.emitState();
-    this.saveStateToHistory(this.state);
+    const updated = localStore.applyRefinedToHistory(
+      this.state.runId,
+      this.state.columns,
+      this.state.rows,
+      this.state.refinedNote
+    );
+    if (!updated) {
+      this.saveStateToHistory(this.state);
+    }
+    return cloneState(this.state);
+  }
+
+  /**
+   * Restore original pre-refinement columns/rows if the active harvest state matches runId.
+   */
+  restoreOriginalRows(runId: string): HarvestRunState | null {
+    if (!this.state || this.state.runId !== runId || !this.state.originalSnapshot) {
+      return null;
+    }
+    const { columns, rows } = this.state.originalSnapshot;
+    this.state.columns = columns.map((c) => ({ ...c }));
+    this.state.rows = rows.map((r) => ({ ...r }));
+    delete this.state.refinedNote;
+    delete this.state.originalSnapshot;
+    this.emitState();
     return cloneState(this.state);
   }
 
@@ -4045,6 +4076,7 @@ export class HarvestOrchestrator {
       this.browserEngine.getCurrentTitle() ||
       state.url;
 
+    const existingHist = localStore.getHistory().find((h) => h.runId === state.runId);
     const item: HarvestHistoryItem = {
       runId: state.runId,
       url: state.url,
@@ -4059,6 +4091,12 @@ export class HarvestOrchestrator {
       finishedAt: state.finishedAt,
       columns: state.columns,
       rows: state.rows,
+      ...(state.refinedNote || existingHist?.refinedNote
+        ? { refinedNote: state.refinedNote || existingHist?.refinedNote }
+        : {}),
+      ...(state.originalSnapshot || existingHist?.originalSnapshot
+        ? { originalSnapshot: state.originalSnapshot || existingHist?.originalSnapshot }
+        : {}),
       article: state.article,
       draftPlugin: state.draftPlugin,
     };

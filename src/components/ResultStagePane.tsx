@@ -24,6 +24,7 @@ import type {
   ColumnDef,
   EnrichDetailRequest,
   ExportDataRequest,
+  RefineProgressEvent,
   WebHarvesterPlugin,
 } from '@shared/types';
 import { ResultDataPane } from './ResultDataPane';
@@ -54,6 +55,7 @@ interface ResultStagePaneProps {
   onOpenPackageModal: (plugin: WebHarvesterPlugin) => void;
   onExportData: (req: ExportDataRequest) => Promise<void>;
   onRefineRows: (params: {
+    runId?: string;
     instruction: string;
     columns: ColumnDef[];
     rows: Record<string, string>[];
@@ -64,6 +66,8 @@ interface ResultStagePaneProps {
     note?: string;
     error?: string;
   }>;
+  onRestoreOriginal?: (runId: string) => Promise<void>;
+  refineProgress?: RefineProgressEvent | null;
   onCopyText: (text: string, label?: string) => void;
 }
 
@@ -190,6 +194,8 @@ export const ResultStagePane: React.FC<ResultStagePaneProps> = ({
   onOpenPackageModal,
   onExportData,
   onRefineRows,
+  onRestoreOriginal,
+  refineProgress,
   onCopyText,
 }) => {
   const [listCollapsed, setListCollapsed] = useState(false);
@@ -209,7 +215,8 @@ export const ResultStagePane: React.FC<ResultStagePaneProps> = ({
     };
   }, [deletingItem, onDeleteModalOpenChange]);
 
-  const [refinedOverride, setRefinedOverride] = useState<{
+  // Optimistic local fallback only for unsaved/in-flight refinements; persisted snapshot always wins on sync!
+  const [optimisticRefined, setOptimisticRefined] = useState<{
     runId: string;
     columns: ColumnDef[];
     rows: Record<string, string>[];
@@ -225,6 +232,14 @@ export const ResultStagePane: React.FC<ResultStagePaneProps> = ({
     return items[0];
   }, [items, selectedRunId]);
 
+  // Clear optimistic cache once persisted snapshot updates from history/workspace sync
+  useEffect(() => {
+    if (!optimisticRefined || !snapshot) return;
+    if (snapshot.runId === optimisticRefined.runId && snapshot.refinedNote) {
+      setOptimisticRefined(null);
+    }
+  }, [optimisticRefined, snapshot]);
+
   const filteredItems = useMemo(() => {
     const q = listSearch.trim().toLowerCase();
     if (!q) return items;
@@ -237,24 +252,31 @@ export const ResultStagePane: React.FC<ResultStagePaneProps> = ({
     );
   }, [items, listSearch]);
 
+  const useOptimistic = Boolean(
+    snapshot && optimisticRefined && optimisticRefined.runId === snapshot.runId
+  );
+
   const activeColumns = useMemo(() => {
     if (!snapshot) return [];
-    if (refinedOverride && refinedOverride.runId === snapshot.runId) {
-      return refinedOverride.columns;
+    if (useOptimistic && optimisticRefined) {
+      return optimisticRefined.columns;
     }
     return snapshot.columns;
-  }, [snapshot, refinedOverride]);
+  }, [snapshot, useOptimistic, optimisticRefined]);
 
   const activeRows = useMemo(() => {
     if (!snapshot) return [];
-    if (refinedOverride && refinedOverride.runId === snapshot.runId) {
-      return refinedOverride.rows;
+    if (useOptimistic && optimisticRefined) {
+      return optimisticRefined.rows;
     }
     return snapshot.rows;
-  }, [snapshot, refinedOverride]);
+  }, [snapshot, useOptimistic, optimisticRefined]);
+
+  const activeRefinedNote =
+    (useOptimistic && optimisticRefined?.note) || snapshot?.refinedNote;
 
   const isRefined = Boolean(
-    snapshot && refinedOverride && refinedOverride.runId === snapshot.runId
+    snapshot && (useOptimistic || snapshot.hasOriginalBackup || snapshot.refinedNote)
   );
 
   const linkDetection = useMemo(
@@ -325,8 +347,8 @@ export const ResultStagePane: React.FC<ResultStagePaneProps> = ({
     setIsDeleting(true);
     try {
       await onDeleteResult(targetRunId);
-      if (refinedOverride?.runId === targetRunId) {
-        setRefinedOverride(null);
+      if (optimisticRefined?.runId === targetRunId) {
+        setOptimisticRefined(null);
       }
       setDeletingItem(null);
     } finally {
@@ -730,16 +752,27 @@ export const ResultStagePane: React.FC<ResultStagePaneProps> = ({
           snapshot={snapshot}
           activeColumns={activeColumns}
           activeRows={activeRows}
-          refinedNote={refinedOverride?.note}
+          refinedNote={activeRefinedNote}
           isRefined={isRefined}
+          canRestoreOriginal={Boolean(snapshot?.hasOriginalBackup || useOptimistic)}
+          refineProgress={
+            refineProgress && (!refineProgress.runId || refineProgress.runId === snapshot?.runId)
+              ? refineProgress
+              : null
+          }
           compactHeader
           readingDetail={readingDetail}
           onChangeReadingDetail={onChangeReadingDetail}
           onApplyRefined={(cols, rows, note) => {
             if (!snapshot) return;
-            setRefinedOverride({ runId: snapshot.runId, columns: cols, rows, note });
+            setOptimisticRefined({ runId: snapshot.runId, columns: cols, rows, note });
           }}
-          onUndoRefined={() => setRefinedOverride(null)}
+          onUndoRefined={() => {
+            setOptimisticRefined(null);
+            if (snapshot?.runId && onRestoreOriginal) {
+              void onRestoreOriginal(snapshot.runId);
+            }
+          }}
           onRefineRows={onRefineRows}
           onCopyText={onCopyText}
         />

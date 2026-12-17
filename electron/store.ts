@@ -4,6 +4,7 @@ import path from 'node:path';
 import type {
   AppSettings,
   ChatSession,
+  ColumnDef,
   HarvestHistoryItem,
   ScheduleTask,
   WebHarvesterPlugin,
@@ -275,6 +276,41 @@ class LocalStore {
     history[idx] = updated;
     this.writeJson('history.json', history);
     return updated;
+  }
+
+  applyRefinedToHistory(
+    runId: string,
+    columns: ColumnDef[],
+    rows: Record<string, string>[],
+    note?: string
+  ): HarvestHistoryItem | null {
+    return this.updateHistoryItem(runId, (item) => ({
+      ...item,
+      originalSnapshot: item.originalSnapshot || {
+        columns: item.columns.map((c) => ({ ...c })),
+        rows: item.rows.map((r) => ({ ...r })),
+      },
+      columns: columns.map((c) => ({ ...c })),
+      rows: rows.map((r) => ({ ...r })),
+      rowCount: rows.length,
+      refinedNote: note || item.refinedNote || '已完成数据清洗',
+    }));
+  }
+
+  restoreHistoryOriginal(runId: string): HarvestHistoryItem | null {
+    return this.updateHistoryItem(runId, (item) => {
+      if (!item.originalSnapshot) return item;
+      const { columns, rows } = item.originalSnapshot;
+      const next: HarvestHistoryItem = {
+        ...item,
+        columns: columns.map((c) => ({ ...c })),
+        rows: rows.map((r) => ({ ...r })),
+        rowCount: rows.length,
+      };
+      delete next.refinedNote;
+      delete next.originalSnapshot;
+      return next;
+    });
   }
 
   getChatSessions(): ChatSession[] {

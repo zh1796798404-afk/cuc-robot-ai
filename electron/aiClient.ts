@@ -470,7 +470,7 @@ interface ChatCompletionResult {
 async function callChatCompletion(
   settings: AppSettings,
   messages: Array<{ role: 'system' | 'user' | 'assistant'; content: unknown }>,
-  options?: { maxTokens?: number; temperature?: number }
+  options?: { maxTokens?: number; temperature?: number; timeoutMs?: number }
 ): Promise<ChatCompletionResult> {
   if (!settings.apiBaseUrl || !settings.apiKey) {
     throw new Error('尚未配置大模型 Base URL 或 API Key，请先在右上角「设置」中填写。');
@@ -483,6 +483,7 @@ async function callChatCompletion(
   const modelName = settings.model || 'deepseek-flash';
   const maxTokens = options?.maxTokens ?? 4096;
   const temperature = options?.temperature ?? 0.1;
+  const timeoutMs = options?.timeoutMs ?? 90_000;
 
   const body = useAnthropic
     ? buildAnthropicMessagesPayload({
@@ -511,7 +512,7 @@ async function callChatCompletion(
 
   const invokeOnce = async (): Promise<ChatCompletionResult> => {
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 90_000);
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
 
     try {
       const resp = await fetchWithSystemProxy(endpoint, {
@@ -907,61 +908,149 @@ JSON 输出格式：
   };
 }
 
-export async function refineRowsWithAi(params: {
+const BODY_COL_KEY_RE = /^(content|detailcontent|fulltext|article|markdown|body)$/i;
+const BODY_COL_LABEL_RE = /正文|全文/;
+const COMMENTS_COL_KEY_RE = /^(comments|commentstext|comment_text)$/i;
+const COMMENTS_COL_LABEL_RE = /评论内容|评论区|热评/;
+
+export interface RefineIntentPlan {
+  targetLongCols: string[];
+  skipMetaStep: boolean;
+  wantsGlobalOrder: boolean;
+}
+
+/**
+ * Classifies whether a user's AI-clean instruction intends to transform long body/comment columns
+ * (and whether metadata columns can be skipped for a fast body-only parallel pass).
+ */
+export function classifyRefineIntent(
+  instruction: string,
+  columns: ColumnDef[],
+  rows: Record<string, string>[]
+): RefineIntentPlan {
+  const inst = (instruction || '').trim();
+  const bodyCols = columns
+    .filter((c) => BODY_COL_KEY_RE.test(c.key) || BODY_COL_LABEL_RE.test(c.label || ''))
+    .filter((c) => rows.some((r) => String(r?.[c.key] ?? '').trim().length > 0))
+    .map((c) => c.key);
+
+  const commentsCols = columns
+    .filter((c) => COMMENTS_COL_KEY_RE.test(c.key) || COMMENTS_COL_LABEL_RE.test(c.label || ''))
+    .filter((c) => rows.some((r) => String(r?.[c.key] ?? '').trim().length > 0))
+    .map((c) => c.key);
+
+  const deleteBody = /(?:删除|去掉|移除|隐藏|删掉)\s*(?:正文|全文|content)/i.test(inst);
+  const excludeBody =
+    deleteBody ||
+    /不(?:要|用|需)?(?:翻译|处理|改|动|修改|重写|润色)(?:正文|全文)|保留(?:英文|原|原始)?(?:正文|全文)|(?:只|仅)(?:翻译|清洗|处理|修改|格式化|保留|提取|去重|排序)(?:标题|摘要|分类|时间|作者|数字|价格|链接|非正文)/i.test(
+      inst
+    );
+  const explicitBody =
+    !deleteBody &&
+    /正文|全文|文章内容|正文内容|详细内容|detailcontent|fulltext|\bcontent\b|\bbody\b/i.test(inst);
+  const wholeTableTranslateOrRewrite =
+    !excludeBody &&
+    /(?:翻译|译成|译为|翻成|转成中文|转为中文|转成英文|中文化|英文化|translate)/i.test(inst);
+
+  const wantsCommentsRewrite =
+    !/(?:删除|去掉|移除|删掉)\s*评论/i.test(inst) &&
+    /评论|热评|comment/i.test(inst) &&
+    /(?:翻译|译成|译为|翻成|润色|改写|总结|精简|清洗|translate)/i.test(inst);
+
+  const targetLongCols: string[] = [];
+  if ((explicitBody || wholeTableTranslateOrRewrite) && !excludeBody) {
+    targetLongCols.push(...bodyCols);
+  }
+  if (wantsCommentsRewrite || (wholeTableTranslateOrRewrite && /全部|所有|整张?表|所有列/i.test(inst))) {
+    for (const ck of commentsCols) {
+      if (!targetLongCols.includes(ck)) targetLongCols.push(ck);
+    }
+  }
+
+  const mentionsOtherColsOrTableOps =
+    /(?:删除|去掉|移除|过滤|筛选|只保留|保留.*行|排序|倒序|升序|去重|新增|添加|加一列|合并|拆分|重命名|格式|时间|日期|链接|价格|数字|排名|标题|摘要|分类|作者|全部|所有|每一列|整张?表|顺便|连同)/i.test(
+      inst
+    );
+
+  const skipMetaStep =
+    targetLongCols.length > 0 && explicitBody && !mentionsOtherColsOrTableOps;
+
+  const wantsGlobalOrder =
+    /(?:排序|倒序|升序|去重|合并|汇总|前\s*\d+\s*条|top\s*\d+)/i.test(inst);
+
+  return {
+    targetLongCols,
+    skipMetaStep,
+    wantsGlobalOrder,
+  };
+}
+
+/**
+ * Splits an extra-long article cleanly on paragraph boundaries so each chunk stays safely inside
+ * a single LLM output window without losing Markdown formatting.
+ */
+export function splitLongTextChunks(text: string, maxChars = 6500): string[] {
+  const clean = String(text || '');
+  if (clean.length <= maxChars) return [clean];
+  const paragraphs = clean.split(/\n{2,}/);
+  const chunks: string[] = [];
+  let buf = '';
+  for (const para of paragraphs) {
+    if (para.length > maxChars) {
+      if (buf.trim()) {
+        chunks.push(buf.trim());
+        buf = '';
+      }
+      // Split oversized single paragraph by lines or sentence boundaries
+      let remaining = para;
+      while (remaining.length > maxChars) {
+        let cut = remaining.lastIndexOf('\n', maxChars);
+        if (cut < maxChars * 0.4) cut = remaining.lastIndexOf('. ', maxChars);
+        if (cut < maxChars * 0.4) cut = remaining.lastIndexOf('。', maxChars);
+        if (cut < maxChars * 0.4) cut = maxChars;
+        else cut += 1;
+        chunks.push(remaining.slice(0, cut).trim());
+        remaining = remaining.slice(cut).trim();
+      }
+      if (remaining) buf = remaining;
+      continue;
+    }
+    const candidate = buf ? `${buf}\n\n${para}` : para;
+    if (candidate.length > maxChars && buf.trim()) {
+      chunks.push(buf.trim());
+      buf = para;
+    } else {
+      buf = candidate;
+    }
+  }
+  if (buf.trim()) chunks.push(buf.trim());
+  return chunks.length > 0 ? chunks : [clean];
+}
+
+function addTokenUsage(a: TokenUsage, b?: TokenUsage): TokenUsage {
+  if (!b) return a;
+  return {
+    promptTokens: a.promptTokens + (b.promptTokens || 0),
+    completionTokens: a.completionTokens + (b.completionTokens || 0),
+    totalTokens: a.totalTokens + (b.totalTokens || 0),
+    aiCalls: a.aiCalls + (b.aiCalls || 0),
+  };
+}
+
+async function runMetadataTableBatch(params: {
   settings: AppSettings;
   instruction: string;
   columns: ColumnDef[];
   rows: Record<string, string>[];
+  strippedCols: Set<string>;
 }): Promise<{ columns: ColumnDef[]; rows: Record<string, string>[]; note: string; usage: TokenUsage }> {
-  const { settings, instruction, columns, rows } = params;
-  const limitedRows = rows.slice(0, 80);
-
-  const wantsRewriteBody = /正文|全文|重写文章|改写文章|翻译正文|精简正文|修改正文|删除正文/i.test(
-    instruction || ''
-  );
-
-  // Detect long full-text body columns so we strip them before LLM (avoiding JSON truncation)
-  // and losslessly re-attach the original full text afterwards.
-  const BODY_KEY_RE = /^(content|detailcontent|fulltext|article|markdown|body)$/i;
-  const BODY_LABEL_RE = /正文|全文/;
-  const strippedCols = new Set<string>();
-
-  if (!wantsRewriteBody) {
-    for (const col of columns) {
-      const isBodyCol = BODY_KEY_RE.test(col.key) || BODY_LABEL_RE.test(col.label || '');
-      const maxLen = limitedRows.reduce(
-        (mx, r) => Math.max(mx, String(r?.[col.key] ?? '').length),
-        0
-      );
-      if ((isBodyCol && maxLen > 400) || maxLen > 1200) {
-        const explicitlyMentionedNonBody =
-          !isBodyCol &&
-          Boolean(
-            (col.label && instruction.includes(col.label)) ||
-              (col.key && new RegExp(`\\b${col.key}\\b`, 'i').test(instruction))
-          );
-        if (!explicitlyMentionedNonBody) {
-          strippedCols.add(col.key);
-        }
-      }
-    }
-    for (const fallbackKey of ['content', 'detailContent']) {
-      const maxLen = limitedRows.reduce(
-        (mx, r) => Math.max(mx, String(r?.[fallbackKey] ?? '').length),
-        0
-      );
-      if (maxLen > 400) {
-        strippedCols.add(fallbackKey);
-      }
-    }
-  }
-
+  const { settings, instruction, columns, rows, strippedCols } = params;
   const hasStrippedLongContent = strippedCols.size > 0;
   const origById = new Map<string, Record<string, string>>();
   const origByUrl = new Map<string, Record<string, string>>();
   const origByTitle = new Map<string, Record<string, string>>();
 
-  const rowsForLlm = limitedRows.map((row, idx) => {
+  const rowsForLlm = rows.map((row, idx) => {
     const idStr = String(idx);
     origById.set(idStr, row);
 
@@ -994,7 +1083,7 @@ export async function refineRowsWithAi(params: {
     ? `\n重要对齐规则：
 - 输入每行带有临时对齐键 "_rowId"，长正文列已以 "[已省略原文 N 字，保留该列]" 占位；
 - 请在返回 rows 的每一行中务必原样保留 "_rowId" 字段（columns 数组中不要添加 "_rowId"）；
-- 请保留长正文列不要删除，单元格直接保持占位文本即可，系统会在解析后按 "_rowId" 自动无损还原完整正文！`
+- 请保留长正文列不要删除，单元格直接保持占位文本即可，系统会按 "_rowId" 自动还原或交由长正文并发引擎独立处理！`
     : '';
 
   const systemPrompt = `你是数据清洗助手。用户会给你一组采集到的表格数据和一个中文微调指令（例如过滤、格式化数字、去重、翻译、新增摘要列等）。
@@ -1023,7 +1112,7 @@ export async function refineRowsWithAi(params: {
         ),
       },
     ],
-    { maxTokens: 8192, temperature: 0.1 }
+    { maxTokens: 8192, temperature: 0.1, timeoutMs: 110_000 }
   );
 
   const parsed = extractJsonObject(completion.content) as {
@@ -1040,7 +1129,6 @@ export async function refineRowsWithAi(params: {
     safeCols = [...columns];
   }
 
-  // Ensure stripped long-content columns were not accidentally dropped by the LLM
   if (hasStrippedLongContent) {
     for (const origCol of columns) {
       if (strippedCols.has(origCol.key) && !safeCols.some((c) => c.key === origCol.key)) {
@@ -1069,8 +1157,8 @@ export async function refineRowsWithAi(params: {
     if (rawTitle && origByTitle.has(rawTitle)) {
       return origByTitle.get(rawTitle);
     }
-    if (outTotal === limitedRows.length) {
-      return limitedRows[outIdx];
+    if (outTotal === rows.length) {
+      return rows[outIdx];
     }
     return undefined;
   };
@@ -1107,6 +1195,293 @@ export async function refineRowsWithAi(params: {
     columns: safeCols,
     rows: safeRows,
     usage: completion.usage,
+  };
+}
+
+async function transformLongCellWithAi(params: {
+  settings: AppSettings;
+  instruction: string;
+  colLabel: string;
+  rowTitle?: string;
+  text: string;
+}): Promise<{ text: string; usage: TokenUsage }> {
+  const { settings, instruction, colLabel, rowTitle, text } = params;
+  const chunks = splitLongTextChunks(text, 7000);
+  let totalUsage: TokenUsage = {
+    promptTokens: 0,
+    completionTokens: 0,
+    totalTokens: 0,
+    aiCalls: 0,
+  };
+  const outParts: string[] = [];
+
+  const systemPrompt = `你是专业的多语种编辑与长正文处理助手。请严格按用户要求处理下方单篇「${colLabel}」内容（例如精准翻译、润色、改写或提炼）。
+严格遵守以下输出规则：
+1. 直接输出处理后的完整文本本身，保留原有 Markdown 标题层级、段落空行与列表结构；
+2. 严禁添加任何开场白、说明、注脚、JSON 外壳或 \`\`\`markdown 代码围栏；
+3. 翻译或改写时务必逐段完整处理，严禁跳段、缩写或省略原文内容。`;
+
+  for (let i = 0; i < chunks.length; i += 1) {
+    const partHint = chunks.length > 1 ? `（第 ${i + 1}/${chunks.length} 段）` : '';
+    const titleLine = rowTitle ? `文章标题参考：${rowTitle}\n` : '';
+    const completion = await callChatCompletion(
+      settings,
+      [
+        { role: 'system', content: systemPrompt },
+        {
+          role: 'user',
+          content: `处理要求：${instruction}\n${titleLine}待处理「${colLabel}」${partHint}：\n\n${chunks[i]}`,
+        },
+      ],
+      { maxTokens: 8192, temperature: 0.15, timeoutMs: 120_000 }
+    );
+    totalUsage = addTokenUsage(totalUsage, completion.usage);
+    let cleaned = (completion.content || '').trim();
+    // Strip accidental outer markdown code fence if model still added one
+    if (/^```(?:markdown|md|text)?\s*\n/i.test(cleaned) && /\n```\s*$/.test(cleaned)) {
+      cleaned = cleaned.replace(/^```(?:markdown|md|text)?\s*\n/i, '').replace(/\n```\s*$/, '').trim();
+    }
+    outParts.push(cleaned || chunks[i]);
+  }
+
+  return {
+    text: outParts.join('\n\n'),
+    usage: totalUsage,
+  };
+}
+
+export async function refineRowsWithAi(params: {
+  settings: AppSettings;
+  instruction: string;
+  columns: ColumnDef[];
+  rows: Record<string, string>[];
+  onProgress?: (progress: {
+    phase: 'meta' | 'body' | 'done';
+    current: number;
+    total: number;
+    message: string;
+  }) => void;
+}): Promise<{ columns: ColumnDef[]; rows: Record<string, string>[]; note: string; usage: TokenUsage }> {
+  const { settings, instruction, columns, rows, onProgress } = params;
+  let totalUsage: TokenUsage = {
+    promptTokens: 0,
+    completionTokens: 0,
+    totalTokens: 0,
+    aiCalls: 0,
+  };
+
+  if (!rows || rows.length === 0) {
+    return { columns: [...columns], rows: [], note: '暂无可清洗数据', usage: totalUsage };
+  }
+
+  const intent = classifyRefineIntent(instruction, columns, rows);
+
+  // Track A always strips long body/comment columns (>400 chars) so tabular JSON never truncates!
+  const strippedCols = new Set<string>();
+  for (const col of columns) {
+    const isLongStructuredCol =
+      BODY_COL_KEY_RE.test(col.key) ||
+      BODY_COL_LABEL_RE.test(col.label || '') ||
+      COMMENTS_COL_KEY_RE.test(col.key) ||
+      COMMENTS_COL_LABEL_RE.test(col.label || '');
+    const maxLen = rows.reduce((mx, r) => Math.max(mx, String(r?.[col.key] ?? '').length), 0);
+    if ((isLongStructuredCol && maxLen > 400) || maxLen > 1200) {
+      const explicitlyMentionedNonBody =
+        !isLongStructuredCol &&
+        Boolean(
+          (col.label && instruction.includes(col.label)) ||
+            (col.key && new RegExp(`\\b${col.key}\\b`, 'i').test(instruction))
+        );
+      if (!explicitlyMentionedNonBody) {
+        strippedCols.add(col.key);
+      }
+    }
+  }
+  for (const fallbackKey of ['content', 'detailContent']) {
+    const maxLen = rows.reduce(
+      (mx, r) => Math.max(mx, String(r?.[fallbackKey] ?? '').length),
+      0
+    );
+    if (maxLen > 400) {
+      strippedCols.add(fallbackKey);
+    }
+  }
+
+  // Track A: Metadata / Tabular Columns (chunked safely so rows > 80 are NEVER silently dropped!)
+  let workingCols: ColumnDef[] = columns.map((c) => ({ ...c }));
+  let workingRows: Record<string, string>[] = rows.map((r) => ({ ...r }));
+  let metaNote = '';
+
+  if (!intent.skipMetaStep) {
+    const batchSize = intent.wantsGlobalOrder ? 120 : 40;
+    const totalBatches = Math.max(1, Math.ceil(rows.length / batchSize));
+    if (totalBatches === 1) {
+      onProgress?.({
+        phase: 'meta',
+        current: 0,
+        total: 1,
+        message:
+          intent.targetLongCols.length > 0
+            ? '正在处理表格元数据列（稍后将并发处理正文）...'
+            : '正在执行表格 AI 清洗...',
+      });
+      const res = await runMetadataTableBatch({
+        settings,
+        instruction,
+        columns: workingCols,
+        rows: workingRows,
+        strippedCols,
+      });
+      workingCols = res.columns;
+      workingRows = res.rows;
+      metaNote = res.note;
+      totalUsage = addTokenUsage(totalUsage, res.usage);
+      onProgress?.({
+        phase: 'meta',
+        current: 1,
+        total: 1,
+        message: '表格元数据列处理完成',
+      });
+    } else {
+      const mergedRows: Record<string, string>[] = [];
+      let chosenCols: ColumnDef[] | null = null;
+      for (let b = 0; b < totalBatches; b += 1) {
+        onProgress?.({
+          phase: 'meta',
+          current: b,
+          total: totalBatches,
+          message: `正在分批清洗表格（第 ${b + 1}/${totalBatches} 批）...`,
+        });
+        const slice = rows.slice(b * batchSize, (b + 1) * batchSize);
+        const res = await runMetadataTableBatch({
+          settings,
+          instruction,
+          columns: chosenCols || workingCols,
+          rows: slice,
+          strippedCols,
+        });
+        if (!chosenCols) chosenCols = res.columns;
+        mergedRows.push(...res.rows);
+        if (!metaNote) metaNote = res.note;
+        totalUsage = addTokenUsage(totalUsage, res.usage);
+      }
+      workingCols = chosenCols || workingCols;
+      workingRows = mergedRows;
+    }
+  }
+
+  // Track B: Concurrent Per-Article Markdown/Text Engine for Long Body Columns (NO 8192 JSON cliff!)
+  const activeLongCols = intent.targetLongCols.filter((k) =>
+    workingCols.some((c) => c.key === k)
+  );
+  let bodyNote = '';
+
+  if (activeLongCols.length > 0 && workingRows.length > 0) {
+    type BodyJob = { rowIdx: number; colKey: string; colLabel: string; text: string; title: string };
+    const jobs: BodyJob[] = [];
+    for (let rIdx = 0; rIdx < workingRows.length; rIdx += 1) {
+      const row = workingRows[rIdx];
+      const titlePreview = String(row.title || row[workingCols[0]?.key || ''] || `第 ${rIdx + 1} 条`)
+        .replace(/\s+/g, ' ')
+        .trim()
+        .slice(0, 22);
+      for (const colKey of activeLongCols) {
+        const rawText = String(row?.[colKey] ?? '').trim();
+        if (!rawText) continue;
+        const colLabel = workingCols.find((c) => c.key === colKey)?.label || colKey;
+        jobs.push({ rowIdx: rIdx, colKey, colLabel, text: rawText, title: titlePreview });
+      }
+    }
+
+    if (jobs.length > 0) {
+      const totalJobs = jobs.length;
+      let doneJobs = 0;
+      let succeededJobs = 0;
+      const failedRowNums: number[] = [];
+      let lastBodyErr = '';
+      const concurrency = Math.min(3, totalJobs);
+      let cursor = 0;
+
+      onProgress?.({
+        phase: 'body',
+        current: 0,
+        total: totalJobs,
+        message: `正在并发处理长正文（0/${totalJobs} 篇）...`,
+      });
+
+      const worker = async () => {
+        while (true) {
+          const jobIdx = cursor++;
+          if (jobIdx >= totalJobs) break;
+          const job = jobs[jobIdx];
+          try {
+            const res = await transformLongCellWithAi({
+              settings,
+              instruction,
+              colLabel: job.colLabel,
+              rowTitle: job.title,
+              text: job.text,
+            });
+            workingRows[job.rowIdx] = {
+              ...workingRows[job.rowIdx],
+              [job.colKey]: res.text,
+            };
+            totalUsage = addTokenUsage(totalUsage, res.usage);
+            succeededJobs += 1;
+          } catch (err) {
+            failedRowNums.push(job.rowIdx + 1);
+            lastBodyErr = err instanceof Error ? err.message : String(err);
+          } finally {
+            doneJobs += 1;
+            onProgress?.({
+              phase: 'body',
+              current: doneJobs,
+              total: totalJobs,
+              message: `正在并发处理长正文（${doneJobs}/${totalJobs} 篇）...`,
+            });
+          }
+        }
+      };
+
+      await Promise.all(Array.from({ length: concurrency }, () => worker()));
+
+      if (succeededJobs === 0 && intent.skipMetaStep) {
+        throw new Error(`长正文处理失败：${lastBodyErr || '模型调用异常'}`);
+      }
+
+      const colNames = activeLongCols
+        .map((k) => workingCols.find((c) => c.key === k)?.label || k)
+        .join('、');
+      bodyNote =
+        failedRowNums.length > 0
+          ? `已并发完成 ${succeededJobs}/${totalJobs} 篇「${colNames}」处理（第 ${Array.from(new Set(failedRowNums)).join('、')} 条保留原文）`
+          : `已并发完成 ${succeededJobs} 篇「${colNames}」全文处理`;
+    }
+  }
+
+  let finalNote = metaNote || '已完成数据清洗';
+  if (bodyNote) {
+    if (intent.skipMetaStep || !metaNote) {
+      finalNote = bodyNote;
+    } else {
+      // Clean out any stale placeholder remark from Track A's note now that Track B actually processed the body!
+      const cleanedMeta = metaNote.replace(/[，,。;；]?\s*正文列[^，,。;；]*占位[^，,。;；]*/g, '').trim();
+      finalNote = cleanedMeta ? `${cleanedMeta}；${bodyNote}` : bodyNote;
+    }
+  }
+
+  onProgress?.({
+    phase: 'done',
+    current: 1,
+    total: 1,
+    message: finalNote,
+  });
+
+  return {
+    note: finalNote,
+    columns: workingCols,
+    rows: workingRows,
+    usage: totalUsage,
   };
 }
 

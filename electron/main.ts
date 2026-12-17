@@ -150,11 +150,13 @@ function registerIpcHandlers(): void {
     async (
       _event,
       params: {
+        runId?: string;
         instruction: string;
         columns: ColumnDef[];
         rows: Record<string, string>[];
       }
     ) => {
+      const runId = typeof params.runId === 'string' && params.runId.trim() ? params.runId.trim() : undefined;
       try {
         const settings = localStore.getSettings();
         const result = await refineRowsWithAi({
@@ -162,7 +164,34 @@ function registerIpcHandlers(): void {
           instruction: params.instruction,
           columns: params.columns,
           rows: params.rows,
+          onProgress: (prog) => {
+            if (mainWindow && !mainWindow.isDestroyed()) {
+              mainWindow.webContents.send(IPC_CHANNELS.AI_REFINE_PROGRESS_EVENT, {
+                runId,
+                ...prog,
+              });
+            }
+          },
         });
+        if (runId) {
+          const liveState = orchestrator.getState();
+          if (liveState && liveState.runId === runId) {
+            orchestrator.applyRefinedRows(
+              result.columns,
+              result.rows,
+              result.note,
+              result.usage
+            );
+          } else {
+            localStore.applyRefinedToHistory(runId, result.columns, result.rows, result.note);
+          }
+          if (mainWindow && !mainWindow.isDestroyed()) {
+            mainWindow.webContents.send(IPC_CHANNELS.WORKSPACE_SYNC_EVENT, {
+              refreshHistory: true,
+              selectResultRunId: runId,
+            });
+          }
+        }
         return {
           ok: true,
           columns: result.columns,
@@ -177,6 +206,20 @@ function registerIpcHandlers(): void {
       }
     }
   );
+  ipcMain.handle(IPC_CHANNELS.HISTORY_RESTORE_ORIGINAL, (_event, rawRunId: string) => {
+    const runId = String(rawRunId || '').trim();
+    if (!runId) return { ok: false, error: '缺少结果 ID' };
+    const restored = localStore.restoreHistoryOriginal(runId);
+    orchestrator.restoreOriginalRows(runId);
+    if (!restored) return { ok: false, error: '未找到可恢复的历史记录' };
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send(IPC_CHANNELS.WORKSPACE_SYNC_EVENT, {
+        refreshHistory: true,
+        selectResultRunId: runId,
+      });
+    }
+    return { ok: true };
+  });
 
   // Browser control (proxied cleanly via BrowserTabManager)
   ipcMain.handle(IPC_CHANNELS.BROWSER_SET_BOUNDS, (_event, bounds: BrowserBounds) => {

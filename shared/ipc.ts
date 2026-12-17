@@ -12,6 +12,7 @@ import type {
   HarvestHistoryItem,
   HarvestRunState,
   PickedElementInfo,
+  RefineProgressEvent,
   ScheduleTask,
   SendChatMessageRequest,
   StartHarvestRequest,
@@ -25,6 +26,8 @@ export const IPC_CHANNELS = {
   SETTINGS_SAVE: 'settings:save',
   AI_TEST_CONNECTION: 'ai:testConnection',
   AI_REFINE_ROWS: 'ai:refineRows',
+  AI_REFINE_PROGRESS_EVENT: 'ai:refineProgressEvent',
+  HISTORY_RESTORE_ORIGINAL: 'history:restoreOriginal',
   OS_OPEN_EXTERNAL: 'os:openExternal',
 
   // Browser control
@@ -109,6 +112,7 @@ export interface HarvesterAPI {
   ) => Promise<{ ok: boolean; message: string; latencyMs: number }>;
   openExternalUrl: (url: string) => Promise<{ ok: boolean; error?: string }>;
   refineRows: (params: {
+    runId?: string;
     instruction: string;
     columns: ColumnDef[];
     rows: Record<string, string>[];
@@ -119,6 +123,8 @@ export interface HarvesterAPI {
     note?: string;
     error?: string;
   }>;
+  onRefineProgress?: (cb: (progress: RefineProgressEvent) => void) => () => void;
+  restoreHistoryOriginal?: (runId: string) => Promise<{ ok: boolean; error?: string }>;
 
   // Browser
   setBrowserBounds: (bounds: BrowserBounds) => Promise<void>;

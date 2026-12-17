@@ -883,7 +883,7 @@ const HARNESS_TOOLS: HarnessToolDefinition[] = [
     function: {
       name: 'refine_current_data',
       description:
-        '对指定采集结果（默认用户当前正在看的结果或最新结果）执行二次清洗/删空行/筛选/翻译/格式统一，并将修改持久化回「结果」工作台。注意：若首次采集过程中发现某字段选择器抓偏了列，请直接修正 extract_list 选择器（支持 + 兄弟行、:last 末尾匹配与 regex 正则筛选）重采，不要用本工具做慢速重写！',
+        '对指定采集结果（默认用户当前正在看的结果或最新结果）执行二次清洗/删空行/筛选/整表或长正文并发翻译/润色/格式统一，并将修改持久化回「结果」工作台（自动保留原始快照支持一键恢复）。注意：若首次采集过程中发现某字段选择器抓偏了列，请直接修正 extract_list 选择器重采，不要用本工具做慢速重写！',
       parameters: {
         type: 'object',
         properties: {
@@ -3577,7 +3577,7 @@ export class ChatAgent {
               };
             } else {
               const completeness = summarizeFieldCompleteness(target.columns, target.rows);
-              const maxCellLen = includeBody ? 1800 : 260;
+              const maxCellLen = includeBody ? (limit <= 6 ? 4500 : 2400) : 260;
               const rowsSlice = target.rows.slice(offset, offset + limit).map((row, idx) => {
                 const formatted: Record<string, string | number> = { _rowIndex: offset + idx };
                 for (const [k, v] of Object.entries(row || {})) {
@@ -3965,6 +3965,11 @@ export class ChatAgent {
                 instruction,
                 columns: target.columns,
                 rows: target.rows,
+                onProgress: (prog) => {
+                  this.updateTraceStep(assistantMsg, stepId, {
+                    detail: prog.message,
+                  });
+                },
               });
               totalUsage = addUsage(totalUsage, refined.usage);
               assistantMsg.tokenDelta = totalUsage.totalTokens;
@@ -3976,20 +3981,21 @@ export class ChatAgent {
                   refined.note,
                   refined.usage
                 );
+              } else {
+                localStore.applyRefinedToHistory(
+                  target.runId,
+                  refined.columns,
+                  refined.rows,
+                  refined.note
+                );
               }
-              localStore.updateHistoryItem(target.runId, (item) => ({
-                ...item,
-                columns: refined.columns.map((c) => ({ ...c })),
-                rows: refined.rows.map((r) => ({ ...r })),
-                rowCount: refined.rows.length,
-              }));
               this.emitWorkspaceSync({
                 refreshHistory: true,
                 selectResultRunId: target.runId,
               });
               this.updateTraceStep(assistantMsg, stepId, {
                 status: 'done',
-                detail: `「${target.title.slice(0, 18)}」剩余 ${refined.rows.length} 条记录`,
+                detail: `${refined.note}（共 ${refined.rows.length} 条）`,
               });
               toolResultObj = {
                 ok: true,

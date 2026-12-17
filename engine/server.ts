@@ -163,23 +163,79 @@ const handlers: Record<string, ApiHandler> = {
     return { ok: true };
   },
   refineRows: async ([params]) => {
+    const startedAt = Date.now();
+    const p = params as {
+      runId?: string;
+      instruction: string;
+      columns: ColumnDef[];
+      rows: Record<string, string>[];
+    };
+    const runId = typeof p.runId === 'string' && p.runId.trim() ? p.runId.trim() : undefined;
+    logEngine(
+      `refineRows start runId=${runId || '-'} rows=${p.rows?.length || 0} instruction="${(p.instruction || '').slice(0, 60)}"`
+    );
     try {
-      const p = params as {
-        instruction: string;
-        columns: ColumnDef[];
-        rows: Record<string, string>[];
-      };
       const settings = localStore.getSettings();
       const refined = await refineRowsWithAi({
         settings,
         instruction: p.instruction,
         columns: p.columns,
         rows: p.rows,
+        onProgress: (prog) => {
+          broadcastEvent(IPC_CHANNELS.AI_REFINE_PROGRESS_EVENT, {
+            runId,
+            ...prog,
+          });
+        },
       });
+      if (runId) {
+        const liveState = orchestrator.getState();
+        if (liveState && liveState.runId === runId) {
+          orchestrator.applyRefinedRows(
+            refined.columns,
+            refined.rows,
+            refined.note,
+            refined.usage
+          );
+        } else {
+          localStore.applyRefinedToHistory(runId, refined.columns, refined.rows, refined.note);
+        }
+        broadcastEvent(IPC_CHANNELS.WORKSPACE_SYNC_EVENT, {
+          refreshHistory: true,
+          selectResultRunId: runId,
+        });
+      }
+      logEngine(
+        `refineRows done runId=${runId || '-'} rows=${refined.rows.length} tokens=${refined.usage.totalTokens} elapsed=${Date.now() - startedAt}ms`
+      );
       return { ok: true, columns: refined.columns, rows: refined.rows, note: refined.note };
     } catch (err) {
-      return { ok: false, error: err instanceof Error ? err.message : String(err) };
+      const msg = err instanceof Error ? err.message : String(err);
+      logEngine(`refineRows error runId=${runId || '-'} elapsed=${Date.now() - startedAt}ms err=${msg}`);
+      broadcastEvent(IPC_CHANNELS.AI_REFINE_PROGRESS_EVENT, {
+        runId,
+        phase: 'error',
+        current: 0,
+        total: 0,
+        message: msg,
+      });
+      return { ok: false, error: msg };
     }
+  },
+  restoreHistoryOriginal: ([rawRunId]) => {
+    const runId = String(rawRunId || '').trim();
+    if (!runId) return { ok: false, error: '缺少结果 ID' };
+    const restored = localStore.restoreHistoryOriginal(runId);
+    orchestrator.restoreOriginalRows(runId);
+    if (!restored) {
+      return { ok: false, error: '未找到可恢复的历史记录' };
+    }
+    broadcastEvent(IPC_CHANNELS.WORKSPACE_SYNC_EVENT, {
+      refreshHistory: true,
+      selectResultRunId: runId,
+    });
+    logEngine(`restoreHistoryOriginal runId=${runId} rows=${restored.rows.length}`);
+    return { ok: true };
   },
 
   // Browser (proxied cleanly to active tab via BrowserTabManager)

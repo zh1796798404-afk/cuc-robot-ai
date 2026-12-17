@@ -47,6 +47,8 @@ export interface ResultSnapshot {
   currentPage: number;
   columns: ColumnDef[];
   rows: Record<string, string>[];
+  refinedNote?: string;
+  hasOriginalBackup?: boolean;
   article?: ArticleResult;
   draftPlugin?: WebHarvesterPlugin;
   tokenUsage: TokenUsage;

@@ -195,6 +195,11 @@ export interface HarvestRunState {
   steps: HarvestStepLog[];
   columns: ColumnDef[];
   rows: Record<string, string>[];
+  refinedNote?: string;
+  originalSnapshot?: {
+    columns: ColumnDef[];
+    rows: Record<string, string>[];
+  };
   article?: ArticleResult;
   draftPlugin?: WebHarvesterPlugin;
   tokenUsage: TokenUsage;
@@ -217,8 +222,21 @@ export interface HarvestHistoryItem {
   finishedAt?: string;
   columns: ColumnDef[];
   rows: Record<string, string>[];
+  refinedNote?: string;
+  originalSnapshot?: {
+    columns: ColumnDef[];
+    rows: Record<string, string>[];
+  };
   article?: ArticleResult;
   draftPlugin?: WebHarvesterPlugin;
+}
+
+export interface RefineProgressEvent {
+  runId?: string;
+  phase: 'meta' | 'body' | 'done' | 'error';
+  current: number;
+  total: number;
+  message: string;
 }
 
 export interface StartHarvestRequest {

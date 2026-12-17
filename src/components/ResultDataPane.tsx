@@ -19,7 +19,7 @@ import {
   IconArticle,
   IconEdit2Stroked,
 } from '@douyinfe/semi-icons';
-import type { ColumnDef } from '@shared/types';
+import type { ColumnDef, RefineProgressEvent } from '@shared/types';
 import { isDateColumnDef } from '@shared/dateNormalizer';
 import { MarkdownPreview } from './MarkdownPreview';
 import {
@@ -35,12 +35,15 @@ interface ResultDataPaneProps {
   activeRows: Record<string, string>[];
   refinedNote?: string;
   isRefined: boolean;
+  canRestoreOriginal?: boolean;
+  refineProgress?: RefineProgressEvent | null;
   compactHeader?: boolean;
   readingDetail: DetailReaderItem | null;
   onChangeReadingDetail: (item: DetailReaderItem | null) => void;
   onApplyRefined: (columns: ColumnDef[], rows: Record<string, string>[], note?: string) => void;
   onUndoRefined: () => void;
   onRefineRows: (params: {
+    runId?: string;
     instruction: string;
     columns: ColumnDef[];
     rows: Record<string, string>[];
@@ -278,6 +281,8 @@ export const ResultDataPane: React.FC<ResultDataPaneProps> = ({
   activeRows,
   refinedNote,
   isRefined,
+  canRestoreOriginal = false,
+  refineProgress = null,
   compactHeader = false,
   readingDetail,
   onChangeReadingDetail,
@@ -291,6 +296,7 @@ export const ResultDataPane: React.FC<ResultDataPaneProps> = ({
   const [refineOpen, setRefineOpen] = useState(false);
   const [refineInput, setRefineInput] = useState('');
   const [isRefining, setIsRefining] = useState(false);
+  const [refineError, setRefineError] = useState<string | null>(null);
 
   useEffect(() => {
     if (!snapshot) return;
@@ -301,6 +307,7 @@ export const ResultDataPane: React.FC<ResultDataPaneProps> = ({
     }
     setSearchQuery('');
     setRefineInput('');
+    setRefineError(null);
     setRefineOpen(false);
   }, [snapshot?.runId, snapshot?.source]);
 
@@ -506,8 +513,10 @@ export const ResultDataPane: React.FC<ResultDataPaneProps> = ({
     e.preventDefault();
     if (!refineInput.trim() || isRefining || activeRows.length === 0) return;
     setIsRefining(true);
+    setRefineError(null);
     try {
       const res = await onRefineRows({
+        runId: snapshot?.runId,
         instruction: refineInput.trim(),
         columns: activeColumns,
         rows: activeRows,
@@ -515,7 +524,12 @@ export const ResultDataPane: React.FC<ResultDataPaneProps> = ({
       if (res.ok && res.columns && res.rows) {
         onApplyRefined(res.columns, res.rows, res.note);
         setRefineInput('');
+        setRefineError(null);
+      } else {
+        setRefineError(res.error || 'AI 清洗未能完成，请重试或检查模型配置');
       }
+    } catch (err) {
+      setRefineError(err instanceof Error ? err.message : String(err));
     } finally {
       setIsRefining(false);
     }
@@ -630,48 +644,79 @@ export const ResultDataPane: React.FC<ResultDataPaneProps> = ({
       {viewMode === 'table' ? (
         <div className="flex-1 min-h-0 flex flex-col overflow-hidden">
           {/* On-demand AI Data Refinement Bar (collapsed by default for a calmer, cleaner table) */}
-          {activeRows.length > 0 && (refineOpen || isRefined) && (
+          {activeRows.length > 0 && (refineOpen || isRefined || isRefining || Boolean(refineError)) && (
             <div
-              className="shrink-0 px-4 py-2 bg-[#fcfcfd] flex flex-wrap items-center gap-2 animate-subtle-in"
+              className="shrink-0 px-4 py-2 bg-[#fcfcfd] flex flex-col gap-1.5 animate-subtle-in"
               style={{ borderBottom: '1px solid var(--semi-color-border, rgba(28,31,35,0.08))' }}
             >
-              <form onSubmit={handleRefineSubmit} className="flex-1 min-w-[260px] flex items-center gap-2">
-                <Input
-                  size="small"
-                  value={refineInput}
-                  onChange={(val) => setRefineInput(val)}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter' && isImeComposingKeyEvent(e)) {
-                      e.preventDefault();
-                    }
-                  }}
-                  placeholder="AI 微调数据：例如“去掉空白行”、“提取纯数字价格”、“按排名倒序”"
-                  style={{ flex: 1 }}
-                />
-                <Button
-                  htmlType="submit"
-                  size="small"
-                  theme="light"
-                  type="primary"
-                  loading={isRefining}
-                  disabled={!refineInput.trim()}
-                >
-                  微调
-                </Button>
-              </form>
-
-              {isRefined && (
-                <div className="flex items-center gap-2 shrink-0 text-[12px] text-[rgba(28,31,35,0.62)]">
-                  <span>已应用微调{refinedNote ? `：${refinedNote}` : ''}</span>
-                  <Button
+              <div className="flex flex-wrap items-center gap-2">
+                <form onSubmit={handleRefineSubmit} className="flex-1 min-w-[260px] flex items-center gap-2">
+                  <Input
                     size="small"
-                    theme="borderless"
-                    type="tertiary"
-                    icon={<IconUndo size="small" />}
-                    onClick={onUndoRefined}
+                    value={refineInput}
+                    onChange={(val) => {
+                      setRefineInput(val);
+                      if (refineError) setRefineError(null);
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' && isImeComposingKeyEvent(e)) {
+                        e.preventDefault();
+                      }
+                    }}
+                    placeholder="AI 清洗或翻译：例如“全部翻译成中文”、“正文内容也要翻译出来”、“去重并提取纯数字”"
+                    style={{ flex: 1 }}
+                  />
+                  <Button
+                    htmlType="submit"
+                    size="small"
+                    theme="light"
+                    type="primary"
+                    loading={isRefining}
+                    disabled={!refineInput.trim()}
                   >
-                    恢复原始
+                    {isRefining ? '处理中' : '微调'}
                   </Button>
+                </form>
+
+                {isRefined && !isRefining && (
+                  <div className="flex items-center gap-2 shrink-0 text-[12px] text-[rgba(28,31,35,0.62)] max-w-full">
+                    <span className="truncate max-w-[460px]" title={refinedNote || '已应用微调'}>
+                      已应用微调{refinedNote ? `：${refinedNote}` : ''}
+                    </span>
+                    {canRestoreOriginal && (
+                      <Button
+                        size="small"
+                        theme="borderless"
+                        type="tertiary"
+                        icon={<IconUndo size="small" />}
+                        onClick={onUndoRefined}
+                      >
+                        恢复原始
+                      </Button>
+                    )}
+                  </div>
+                )}
+              </div>
+
+              {isRefining && refineProgress?.message && (
+                <div className="flex items-center gap-2 text-[12px] text-[#0064fa]">
+                  <span className="inline-block w-1.5 h-1.5 rounded-full bg-[#0064fa] animate-pulse shrink-0" />
+                  <span className="truncate">{refineProgress.message}</span>
+                </div>
+              )}
+
+              {!isRefining && refineError && (
+                <div className="flex items-center justify-between gap-2 text-[12px] text-[#d92d20] bg-[#fef3f2] border border-[#fecdca] rounded-md px-2.5 py-1">
+                  <span className="truncate" title={refineError}>
+                    清洗失败：{refineError}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setRefineError(null)}
+                    className="text-[11px] text-[#b42318] hover:underline shrink-0 cursor-pointer"
+                  >
+                    关闭
+                  </button>
                 </div>
               )}
             </div>
